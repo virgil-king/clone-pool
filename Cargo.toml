@@ -1,0 +1,12 @@
+[package]
+name = "clone-pool"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pool of reusable git clones with commit-addressed allocation and release"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
