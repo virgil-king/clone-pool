@@ -27,11 +27,27 @@ library in as a dependency.
 ## Non-goals
 
 - Modifying kbtz to depend on the new crate. That is a separate task.
-- Persistent / cross-machine pools, locking for concurrent access, or
-  remote pool storage. The pool is a directory of files; concurrency is
-  the caller's problem.
+- Cross-machine / NFS pools. Locking uses `flock(2)`, which is a
+  same-host primitive; pools on network filesystems are unsupported.
+- Windows support. Locking uses a POSIX primitive; non-unix targets
+  don't compile.
 - Publishing to crates.io or adding CI. The repo is local-only for now
   (no GitHub remote).
+
+## Concurrency
+
+Multiple processes may use the same pool safely. Each repo's recycled
+slots directory holds a hidden `.lock` file; mutating operations
+(`allocate`, `release`) acquire an exclusive advisory `flock` on it
+before scanning or renaming slots, and release it when the operation
+returns. The lock is file-descriptor-scoped, so it's released
+automatically on process death.
+
+`clean` is exclusive with respect to itself and to `allocate` / `release`
+(it also takes the lock), but because it removes the clones directory
+including the lock file, callers should ensure no other operations are
+pending on the same repo when `clean` runs. Read-only operations
+(`status`, `validate`) don't lock — they return a best-effort snapshot.
 
 ## Source
 

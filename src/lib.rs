@@ -4,9 +4,43 @@
 //! per-repo directory. The pool is commit-addressed: allocation requires a
 //! base commit ID, and validation checks for specific commit IDs.
 
+use std::fs::File;
 use std::io;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// RAII exclusive lock on a recycled-clones directory.
+///
+/// Acquired by [`allocate`], [`release`], and [`clean_clones`] to serialize
+/// their scan-and-rename work against concurrent callers in other processes.
+/// Uses `flock(2)` advisory locking — same-host only, not NFS-safe. The lock
+/// is released automatically on drop (including on process death, since it's
+/// tied to the underlying file descriptor).
+struct PoolLock {
+    _file: File,
+}
+
+impl PoolLock {
+    /// Acquire an exclusive lock on `pool_clones_dir`. Blocks until the lock
+    /// is available. Creates the directory and `.lock` file if needed.
+    fn acquire(pool_clones_dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(pool_clones_dir)?;
+        let lock_path = pool_clones_dir.join(".lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        // SAFETY: `file` owns the fd for the call's duration.
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { _file: file })
+    }
+}
 
 fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
     let output = Command::new("git").args(args).current_dir(dir).output()?;
@@ -146,12 +180,16 @@ pub fn clones_dir(pool_dir: &Path, repo_name: &str) -> PathBuf {
 /// Tries recycled clones first. If a recycled clone doesn't have the commit,
 /// fetches it from `pool_template` (local, fast). Falls back to a fresh clone
 /// if no recycled slots exist.
+///
+/// Holds an exclusive `flock` on `pool_clones_dir` for the duration of the
+/// call, so concurrent allocators and releasers on the same pool serialize.
 pub fn allocate(
     pool_clones_dir: &Path,
     pool_template: &Path,
     dest: &Path,
     base_commit: &str,
 ) -> io::Result<()> {
+    let _lock = PoolLock::acquire(pool_clones_dir)?;
     if let Some(slot_path) = take_free_slot(pool_clones_dir, base_commit)? {
         std::fs::rename(&slot_path, dest)?;
         if let Err(e) = prepare_clone(dest, pool_template, base_commit) {
@@ -210,6 +248,9 @@ pub fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
 /// Fails if the clone has uncommitted changes to tracked files. Untracked
 /// files are cleaned up automatically. On success, resets and moves to a
 /// free slot.
+///
+/// Holds an exclusive `flock` on `pool_clones_dir` while choosing the slot
+/// index and renaming, so concurrent releases get distinct slots.
 pub fn release(clone_dir: &Path, pool_clones_dir: &Path) -> io::Result<()> {
     if has_uncommitted_changes(clone_dir)? {
         return Err(io::Error::new(
@@ -223,11 +264,26 @@ pub fn release(clone_dir: &Path, pool_clones_dir: &Path) -> io::Result<()> {
     run_git(clone_dir, &["reset", "--hard", "HEAD"])?;
     run_git(clone_dir, &["clean", "-fdx"])?;
 
-    std::fs::create_dir_all(pool_clones_dir)?;
+    let _lock = PoolLock::acquire(pool_clones_dir)?;
     let slot = next_slot_index(pool_clones_dir)?;
     let dest = pool_clones_dir.join(slot.to_string());
     std::fs::rename(clone_dir, &dest)?;
     Ok(())
+}
+
+/// Remove all recycled slots for a named repo in the pool.
+///
+/// Takes the pool lock for the repo, then removes the entire
+/// `<pool_dir>/<name>-clones/` directory (lock file included).
+/// Callers must ensure no other processes are mid-op on the same repo;
+/// this operation destroys the shared lock file.
+pub fn clean_clones(pool_dir: &Path, name: &str) -> io::Result<()> {
+    let cd = clones_dir(pool_dir, name);
+    if !cd.exists() {
+        return Ok(());
+    }
+    let _lock = PoolLock::acquire(&cd)?;
+    std::fs::remove_dir_all(&cd)
 }
 
 /// Validate that repo clones are clean and contain expected commits.
@@ -747,5 +803,93 @@ mod tests {
         // Now ensure_pool_branch should fetch feature-x.
         let sha = ensure_pool_branch(&template, &source_url(&source), Some("feature-x")).unwrap();
         assert!(has_commit(&template, &sha).unwrap());
+    }
+
+    // --- Concurrency tests ---
+
+    #[test]
+    fn concurrent_releases_produce_distinct_slots() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let cd = Arc::new(tmp.path().join("clones"));
+
+        // Pre-create N clones that the threads will release in parallel.
+        let n: u32 = 8;
+        let mut clones = Vec::new();
+        for i in 0..n {
+            let clone = tmp.path().join(format!("c{i}"));
+            clone_local(&template, &clone).unwrap();
+            clones.push(clone);
+        }
+
+        let mut handles = Vec::new();
+        for clone in clones {
+            let cd = Arc::clone(&cd);
+            handles.push(thread::spawn(move || release(&clone, &cd)));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+
+        // Every release must have produced a distinct numeric slot.
+        let mut slot_nums: Vec<u32> = std::fs::read_dir(&*cd)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()))
+            .collect();
+        slot_nums.sort();
+        assert_eq!(slot_nums, (0..n).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn concurrent_allocates_get_distinct_clones() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = Arc::new(create_template(tmp.path(), &source));
+        let commit = Arc::new(head_commit(&template));
+        let cd = Arc::new(tmp.path().join("clones"));
+        let dest_root = Arc::new(tmp.path().join("dests"));
+        std::fs::create_dir_all(&*dest_root).unwrap();
+
+        // Pre-fill the pool so the allocators race on the shared slots.
+        let n: u32 = 6;
+        for i in 0..n {
+            let clone = tmp.path().join(format!("seed{i}"));
+            clone_local(&template, &clone).unwrap();
+            release(&clone, &cd).unwrap();
+        }
+
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let template = Arc::clone(&template);
+            let commit = Arc::clone(&commit);
+            let cd = Arc::clone(&cd);
+            let dest_root = Arc::clone(&dest_root);
+            handles.push(thread::spawn(move || {
+                let dest = dest_root.join(format!("d{i}"));
+                allocate(&cd, &template, &dest, &commit).map(|_| dest)
+            }));
+        }
+
+        let mut dests = Vec::new();
+        for h in handles {
+            dests.push(h.join().unwrap().unwrap());
+        }
+
+        // Every allocation succeeded with a distinct destination, and all
+        // slots are now empty.
+        let unique: std::collections::HashSet<_> = dests.iter().cloned().collect();
+        assert_eq!(unique.len(), n as usize);
+        for d in &dests {
+            assert_eq!(head_commit(d), *commit);
+        }
+        assert!(take_free_slot(&cd, "deadbeef").unwrap().is_none());
     }
 }

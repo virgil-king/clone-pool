@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clone_pool::{
-    allocate, clones_dir, discard_changes, ensure_branch, release, resolve_commit, shallow_clone,
-    validate_clones,
+    allocate, clean_clones, clones_dir, discard_changes, ensure_branch, release, resolve_commit,
+    shallow_clone, validate_clones,
 };
 
 #[derive(Parser)]
@@ -274,18 +274,13 @@ fn cmd_clean(pool_dir: &Path, name: Option<&str>) -> Result<(), CliError> {
         )));
     }
     match name {
-        Some(n) => {
-            let cd = clones_dir(pool_dir, n);
-            if cd.exists() {
-                std::fs::remove_dir_all(&cd)?;
-            }
-        }
+        Some(n) => clean_clones(pool_dir, n)?,
         None => {
             for entry in std::fs::read_dir(pool_dir)? {
                 let entry = entry?;
                 let fname = entry.file_name().to_string_lossy().to_string();
-                if fname.ends_with("-clones") {
-                    std::fs::remove_dir_all(entry.path())?;
+                if let Some(repo_name) = fname.strip_suffix("-clones") {
+                    clean_clones(pool_dir, repo_name)?;
                 }
             }
         }
