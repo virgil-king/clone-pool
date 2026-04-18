@@ -3,12 +3,28 @@
 //! Manages a pool of recycled git clones stored as numbered slots under a
 //! per-repo directory. The pool is commit-addressed: allocation requires a
 //! base commit ID, and validation checks for specific commit IDs.
+//!
+//! # Allocation records
+//!
+//! Alongside the `<repo>-clones/` recycled-slot directory the pool
+//! maintains `<repo>-allocated/`: each live allocation writes a
+//! `<slot_id>.json` record there with `{pid, dest_path, allocated_at,
+//! base_commit}`. `release` removes the record; [`reclaim_orphans`]
+//! walks the directory, finds records whose PID is no longer alive,
+//! force-cleans the stranded clone, and returns the slot to the
+//! recycled pool. This is pure crash safety — a belt-and-braces
+//! counterpart to the RAII release path.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 /// RAII exclusive lock on a recycled-clones directory.
 ///
@@ -321,6 +337,14 @@ pub fn write_pool_anchor(pool_clones_dir: &Path, commit: &str) -> io::Result<()>
 ///
 /// Holds an exclusive `flock` on `pool_clones_dir` for the duration of the
 /// call, so concurrent allocators and releasers on the same pool serialize.
+///
+/// On success writes an allocation record at
+/// `<pool_dir>/<repo>-allocated/<slot_id>.json` so that a later
+/// [`reclaim_orphans`] pass can return the clone to the pool if the
+/// owning process dies before [`release`] runs. The record is
+/// best-effort: if writing it fails after the clone has already been
+/// materialized, the error is returned but the clone is left in place
+/// (the caller can still release it manually).
 pub fn allocate(
     pool_clones_dir: &Path,
     pool_template: &Path,
@@ -339,44 +363,50 @@ pub fn allocate(
             let _ = std::fs::remove_dir_all(dest);
             return Err(e);
         }
-        return Ok(());
-    }
-    // Check the bare retain repo for the requested commit before falling back
-    // to a fresh template clone. This handles the AskManager yield path: after
-    // a yield, the WIP commit lives in `.retained.git` rather than in any slot
-    // or the template. Without this check, allocate would fall through to
-    // `clone_local + reset_to` which fails with "fatal: reference is not a
-    // tree" for a SHA that doesn't exist in the template.
-    let retain_repo = pool_clones_dir.join(".retained.git");
-    if retain_repo.exists() && has_commit(&retain_repo, base_commit)? {
-        // Clone a fresh working tree from the template so `dest` has a full
-        // remote-tracking setup, then fetch the retained commit from the bare
-        // retain repo into it and check out at `base_commit`.
-        clone_local(pool_template, dest)?;
-        let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
-        })?;
-        if let Err(e) = (|| -> io::Result<()> {
-            // Fetch all retained objects from the bare repo into the clone.
-            // Using a wildcard refspec ensures we get all refs in one shot,
-            // including the specific SHA we need.
-            run_git(
-                dest,
-                &["fetch", retain_repo_str, "+refs/retained/*:refs/retained/*"],
-            )?;
-            reset_to(dest, base_commit)
-        })() {
-            let _ = std::fs::remove_dir_all(dest);
-            return Err(e);
+    } else {
+        // Check the bare retain repo for the requested commit before falling
+        // back to a fresh template clone. This handles the AskManager yield
+        // path: after a yield, the WIP commit lives in `.retained.git` rather
+        // than in any slot or the template. Without this check, allocate would
+        // fall through to `clone_local + reset_to` which fails with "fatal:
+        // reference is not a tree" for a SHA that doesn't exist in the
+        // template.
+        let retain_repo = pool_clones_dir.join(".retained.git");
+        if retain_repo.exists() && has_commit(&retain_repo, base_commit)? {
+            // Clone a fresh working tree from the template so `dest` has a full
+            // remote-tracking setup, then fetch the retained commit from the
+            // bare retain repo into it and check out at `base_commit`.
+            clone_local(pool_template, dest)?;
+            let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
+            })?;
+            if let Err(e) = (|| -> io::Result<()> {
+                // Fetch all retained objects from the bare repo into the clone.
+                // Using a wildcard refspec ensures we get all refs in one shot,
+                // including the specific SHA we need.
+                run_git(
+                    dest,
+                    &["fetch", retain_repo_str, "+refs/retained/*:refs/retained/*"],
+                )?;
+                reset_to(dest, base_commit)
+            })() {
+                let _ = std::fs::remove_dir_all(dest);
+                return Err(e);
+            }
+        } else {
+            // No recycled clones and no retain repo hit — clone fresh from
+            // template.
+            clone_local(pool_template, dest)?;
+            if let Err(e) = reset_to(dest, base_commit) {
+                let _ = std::fs::remove_dir_all(dest);
+                return Err(e);
+            }
         }
-        return Ok(());
     }
-    // No recycled clones and no retain repo hit — clone fresh from template
-    clone_local(pool_template, dest)?;
-    if let Err(e) = reset_to(dest, base_commit) {
-        let _ = std::fs::remove_dir_all(dest);
-        return Err(e);
-    }
+    // Record the allocation while still holding the pool lock so that
+    // a concurrent `reclaim_orphans` either sees the record or sees
+    // the slot still in `-clones/`, never both.
+    write_allocation_record(pool_clones_dir, dest, base_commit)?;
     Ok(())
 }
 
@@ -453,6 +483,10 @@ pub fn release(clone_dir: &Path, pool_clones_dir: &Path) -> io::Result<()> {
     let slot = next_slot_index(pool_clones_dir)?;
     let dest = pool_clones_dir.join(slot.to_string());
     std::fs::rename(clone_dir, &dest)?;
+    // Best-effort: drop the allocation record now that the clone is
+    // back in the recycled pool. We do this while still holding the
+    // lock so `reclaim_orphans` never sees a phantom entry.
+    remove_allocation_record(pool_clones_dir, clone_dir);
     Ok(())
 }
 
@@ -694,6 +728,233 @@ fn take_free_slot(pool_clones_dir: &Path, preferred_commit: &str) -> io::Result<
         }
     }
     Ok(fallback)
+}
+
+// ---------------------------------------------------------------
+// Allocation records
+// ---------------------------------------------------------------
+
+/// On-disk allocation record. One JSON file per live clone sits
+/// under `<pool_dir>/<repo>-allocated/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllocationRecord {
+    /// PID of the process holding the allocation. Used by
+    /// [`reclaim_orphans`] to detect dead owners.
+    pub pid: u32,
+    /// Path the clone was materialized at.
+    pub dest_path: PathBuf,
+    /// Seconds since the Unix epoch, at allocation time. Informational;
+    /// callers can use it for age-based cleanup.
+    pub allocated_at: u64,
+    /// Base commit the clone was allocated against.
+    pub base_commit: String,
+}
+
+/// Schema version embedded in every written record. Bumped if the
+/// envelope structure changes; a mismatch on read yields an error.
+pub const ALLOCATION_RECORD_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AllocationEnvelope {
+    schema_version: u32,
+    #[serde(flatten)]
+    record: AllocationRecord,
+}
+
+/// Directory holding live-allocation records for a given clones dir.
+/// Derived by stripping the `-clones` suffix from the final path
+/// component and replacing it with `-allocated` — `pool_dir/foo-clones`
+/// → `pool_dir/foo-allocated`. Paths without that suffix fall back to
+/// `<pool_clones_dir>.allocated` so the convention stays unambiguous.
+pub fn allocated_dir(pool_clones_dir: &Path) -> PathBuf {
+    let parent = pool_clones_dir.parent();
+    let name = pool_clones_dir.file_name().and_then(|s| s.to_str());
+    match (parent, name) {
+        (Some(parent), Some(name)) if name.ends_with("-clones") => {
+            let repo = &name[..name.len() - "-clones".len()];
+            parent.join(format!("{}-allocated", repo))
+        }
+        _ => pool_clones_dir.with_extension("allocated"),
+    }
+}
+
+/// Derive the per-allocation slot id from the destination path. Hash
+/// is stable for a given absolute path, so re-allocating to the same
+/// destination (which shouldn't happen under normal use, but might
+/// under a crash + retry) overwrites the prior record.
+fn slot_id_for(dest: &Path) -> String {
+    let canonical = std::fs::canonicalize(dest)
+        .ok()
+        .unwrap_or_else(|| dest.to_path_buf());
+    let mut hasher = DefaultHasher::new();
+    canonical.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Atomically write an allocation record for `dest`. Creates the
+/// allocated dir on first use. Tempfile + rename keeps the file
+/// torn-free for any concurrent reader.
+fn write_allocation_record(
+    pool_clones_dir: &Path,
+    dest: &Path,
+    base_commit: &str,
+) -> io::Result<()> {
+    let alloc_dir = allocated_dir(pool_clones_dir);
+    std::fs::create_dir_all(&alloc_dir)?;
+    let slot = slot_id_for(dest);
+    let target = alloc_dir.join(format!("{}.json", slot));
+
+    let envelope = AllocationEnvelope {
+        schema_version: ALLOCATION_RECORD_SCHEMA_VERSION,
+        record: AllocationRecord {
+            pid: std::process::id(),
+            dest_path: dest.to_path_buf(),
+            allocated_at: now_unix_secs(),
+            base_commit: base_commit.to_string(),
+        },
+    };
+    let bytes = serde_json::to_vec_pretty(&envelope)
+        .map_err(|e| io::Error::other(format!("serializing allocation record: {e}")))?;
+
+    let tmp = alloc_dir.join(format!(".{}.json.tmp-{}", slot, std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+/// Remove the record for a clone at `dest`. Best-effort; missing
+/// records (eg. from a pool that predates this version) are ignored.
+fn remove_allocation_record(pool_clones_dir: &Path, dest: &Path) {
+    let alloc_dir = allocated_dir(pool_clones_dir);
+    let slot = slot_id_for(dest);
+    let _ = std::fs::remove_file(alloc_dir.join(format!("{}.json", slot)));
+}
+
+/// Check whether `pid` is a live process on the current host. On
+/// Linux the presence of `/proc/<pid>` is the check; on platforms
+/// without `/proc` (and in tests that need a deterministic answer)
+/// this is the only primitive consumers need.
+///
+/// Treats any filesystem error other than NotFound as "alive" so a
+/// false positive (not reclaiming a genuinely live clone) is
+/// preferred to a false negative (reclaiming a clone whose owner is
+/// still running).
+pub fn is_process_alive(pid: u32) -> bool {
+    match std::fs::metadata(format!("/proc/{pid}")) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// Read a single allocation record. Returns an error for malformed or
+/// schema-mismatched files so the caller can decide whether to skip
+/// or surface the failure.
+fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
+    let bytes = std::fs::read(path)?;
+    let env: AllocationEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::other(format!("parsing allocation record {}: {e}", path.display()))
+    })?;
+    if env.schema_version != ALLOCATION_RECORD_SCHEMA_VERSION {
+        return Err(io::Error::other(format!(
+            "allocation record {} has schema_version {} (expected {})",
+            path.display(),
+            env.schema_version,
+            ALLOCATION_RECORD_SCHEMA_VERSION,
+        )));
+    }
+    Ok(env.record)
+}
+
+/// Walk every known allocation record and reclaim those whose owning
+/// PID is no longer alive.
+///
+/// For each orphan: the clone at `dest_path` is force-cleaned
+/// (`git reset --hard HEAD` + `git clean -fdx`, same sanitization as
+/// [`release`]), renamed into a fresh recycled slot under
+/// `pool_clones_dir`, and the allocation record removed. Live
+/// allocations are left untouched.
+///
+/// Returns the count of reclaimed clones. Errors are propagated — a
+/// partial pass is possible (earlier orphans reclaimed before a later
+/// failure).
+///
+/// Safe to call multiple times; holds the same exclusive `flock` as
+/// [`allocate`] and [`release`] so it never races them.
+pub fn reclaim_orphans(pool_clones_dir: &Path) -> io::Result<usize> {
+    let alloc_dir = allocated_dir(pool_clones_dir);
+    if !alloc_dir.exists() {
+        return Ok(0);
+    }
+    // Serialize with concurrent allocate/release on the same pool.
+    let _lock = PoolLock::acquire(pool_clones_dir)?;
+
+    let mut reclaimed = 0usize;
+    for entry in std::fs::read_dir(&alloc_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        // Skip the tempfiles write_allocation_record leaves on partial writes.
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") || name.starts_with('.') {
+            continue;
+        }
+        let record = match read_allocation_record(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                // Corrupt or schema-mismatched records are left in
+                // place for manual inspection rather than silently
+                // dropped. Surface them so operators see them.
+                return Err(e);
+            }
+        };
+        if is_process_alive(record.pid) {
+            continue;
+        }
+        reclaim_one(pool_clones_dir, &record)?;
+        let _ = std::fs::remove_file(&path);
+        reclaimed += 1;
+    }
+    Ok(reclaimed)
+}
+
+/// Force-clean a stranded clone at `record.dest_path` and rename it
+/// into a fresh recycled slot.
+fn reclaim_one(pool_clones_dir: &Path, record: &AllocationRecord) -> io::Result<()> {
+    let dest = &record.dest_path;
+    if !dest.exists() {
+        // Clone already gone (maybe the owner got as far as renaming
+        // but not as far as clearing the record). Nothing to recycle.
+        return Ok(());
+    }
+    // Match `release`'s sanitization. We bypass the
+    // `has_uncommitted_changes` check because the clone might be
+    // dirty — that's the whole point of reclaim.
+    run_git(dest, &["reset", "--hard", "HEAD"])?;
+    run_git(dest, &["clean", "-fdx"])?;
+
+    std::fs::create_dir_all(pool_clones_dir)?;
+    let slot = next_slot_index(pool_clones_dir)?;
+    let slot_path = pool_clones_dir.join(slot.to_string());
+    std::fs::rename(dest, &slot_path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1786,5 +2047,358 @@ mod tests {
 
         release(&clone, &cd).unwrap();
         assert!(cd.join("0").exists());
+    }
+    use std::process::Stdio;
+
+    /// Helper: return the allocation-records directory for a clones dir.
+    fn allocated(cd: &Path) -> PathBuf {
+        allocated_dir(cd)
+    }
+
+    /// Count `.json` allocation-record files under `allocated_dir`.
+    fn count_records(alloc_dir: &Path) -> usize {
+        if !alloc_dir.exists() {
+            return 0;
+        }
+        std::fs::read_dir(alloc_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|s| s.ends_with(".json") && !s.starts_with('.'))
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    #[test]
+    fn allocated_dir_strips_clones_suffix() {
+        let path = Path::new("/pool/myrepo-clones");
+        assert_eq!(allocated_dir(path), Path::new("/pool/myrepo-allocated"));
+    }
+
+    #[test]
+    fn allocated_dir_falls_back_for_non_clones_name() {
+        let path = Path::new("/pool/something");
+        assert_eq!(allocated_dir(path), Path::new("/pool/something.allocated"));
+    }
+
+    #[test]
+    fn allocate_writes_record_with_current_pid() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("myrepo-clones");
+
+        let dest = tmp.path().join("live");
+        allocate(&cd, &template, &dest, &commit).unwrap();
+
+        let alloc = allocated(&cd);
+        assert_eq!(count_records(&alloc), 1);
+
+        let mut entries = std::fs::read_dir(&alloc)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1);
+        let path = entries.pop().unwrap().path();
+        let record = read_allocation_record(&path).unwrap();
+        assert_eq!(record.pid, std::process::id());
+        assert_eq!(record.base_commit, commit);
+        assert_eq!(
+            std::fs::canonicalize(&record.dest_path).unwrap(),
+            std::fs::canonicalize(&dest).unwrap(),
+        );
+        assert!(record.allocated_at > 0);
+    }
+
+    #[test]
+    fn release_removes_allocation_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("myrepo-clones");
+
+        let dest = tmp.path().join("live");
+        allocate(&cd, &template, &dest, &commit).unwrap();
+        assert_eq!(count_records(&allocated(&cd)), 1);
+
+        release(&dest, &cd).unwrap();
+        assert_eq!(count_records(&allocated(&cd)), 0);
+    }
+
+    #[test]
+    fn is_process_alive_current_pid_is_alive() {
+        assert!(is_process_alive(std::process::id()));
+    }
+
+    #[test]
+    fn is_process_alive_impossible_pid_is_dead() {
+        // u32::MAX / 4 is far outside the default pid_max range.
+        assert!(!is_process_alive(u32::MAX / 4));
+    }
+
+    #[test]
+    fn reclaim_orphans_skips_live_allocations() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("myrepo-clones");
+
+        let dest = tmp.path().join("live");
+        allocate(&cd, &template, &dest, &commit).unwrap();
+
+        let count = reclaim_orphans(&cd).unwrap();
+        assert_eq!(count, 0);
+        // Allocation and record both still present.
+        assert!(dest.exists());
+        assert_eq!(count_records(&allocated(&cd)), 1);
+    }
+
+    /// Helper: write an allocation record by hand with an arbitrary
+    /// PID. Used by the orphan-reclaim tests — we can't easily
+    /// arrange for `allocate` itself to run under a dead PID.
+    fn write_record_with_pid(pool_clones_dir: &Path, dest: &Path, commit: &str, pid: u32) {
+        let alloc_dir = allocated_dir(pool_clones_dir);
+        std::fs::create_dir_all(&alloc_dir).unwrap();
+        let slot = slot_id_for(dest);
+        let target = alloc_dir.join(format!("{}.json", slot));
+        let envelope = AllocationEnvelope {
+            schema_version: ALLOCATION_RECORD_SCHEMA_VERSION,
+            record: AllocationRecord {
+                pid,
+                dest_path: dest.to_path_buf(),
+                allocated_at: now_unix_secs(),
+                base_commit: commit.to_string(),
+            },
+        };
+        std::fs::write(&target, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+    }
+
+    /// Helper: spawn a short-lived child process, return its PID
+    /// after waiting for it to exit. The returned PID is guaranteed
+    /// not alive (at least until the kernel reuses it — in practice
+    /// this is fine in a test harness).
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn reclaim_orphans_reclaims_dead_owner() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("myrepo-clones");
+
+        // Materialize a clone that we'll pretend a dead process owned.
+        let dest = tmp.path().join("orphan");
+        clone_local(&template, &dest).unwrap();
+        let dead = dead_pid();
+        write_record_with_pid(&cd, &dest, &commit, dead);
+
+        let count = reclaim_orphans(&cd).unwrap();
+        assert_eq!(count, 1);
+        assert!(!dest.exists(), "clone must be renamed back into the pool");
+        assert_eq!(count_records(&allocated(&cd)), 0);
+        // Exactly one slot showed up in `-clones/`.
+        let slot_count: usize = std::fs::read_dir(&cd)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().unwrap().is_dir())
+            .count();
+        assert_eq!(slot_count, 1);
+    }
+
+    #[test]
+    fn reclaim_orphans_force_cleans_dirty_clone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("myrepo-clones");
+
+        let dest = tmp.path().join("dirty-orphan");
+        clone_local(&template, &dest).unwrap();
+
+        // Seed an uncommitted modification + an untracked file. A
+        // plain `release` would refuse to reclaim this clone — the
+        // point of this test is that `reclaim_orphans` does.
+        std::fs::write(dest.join("README.md"), "modified").unwrap();
+        std::fs::write(dest.join("scratch.bin"), "junk").unwrap();
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+
+        write_record_with_pid(&cd, &dest, &commit, dead_pid());
+
+        let count = reclaim_orphans(&cd).unwrap();
+        assert_eq!(count, 1);
+
+        // The reclaimed slot must be clean, containing only the
+        // original tree.
+        let slots: Vec<_> = std::fs::read_dir(&cd)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().unwrap().is_dir())
+            .collect();
+        assert_eq!(slots.len(), 1);
+        let slot = slots.into_iter().next().unwrap().path();
+        assert!(is_clean(&slot).unwrap(), "reclaimed slot must be clean");
+        assert!(
+            !slot.join("scratch.bin").exists(),
+            "untracked file must be cleaned"
+        );
+        let readme = std::fs::read_to_string(slot.join("README.md")).unwrap();
+        assert_eq!(readme, "# Test\n", "tracked modifications must be reverted");
+    }
+
+    #[test]
+    fn reclaim_orphans_mixed_live_and_dead() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("myrepo-clones");
+
+        // Live allocation through the real API.
+        let live = tmp.path().join("live");
+        allocate(&cd, &template, &live, &commit).unwrap();
+
+        // Three hand-crafted dead orphans.
+        for i in 0..3 {
+            let dest = tmp.path().join(format!("orphan-{i}"));
+            clone_local(&template, &dest).unwrap();
+            write_record_with_pid(&cd, &dest, &commit, dead_pid());
+        }
+
+        let count = reclaim_orphans(&cd).unwrap();
+        assert_eq!(count, 3);
+        // Live allocation untouched.
+        assert!(live.exists());
+        assert_eq!(count_records(&allocated(&cd)), 1);
+        let slot_count = std::fs::read_dir(&cd)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().unwrap().is_dir())
+            .count();
+        assert_eq!(slot_count, 3);
+    }
+
+    #[test]
+    fn reclaim_orphans_with_no_records_dir_is_ok() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cd = tmp.path().join("myrepo-clones");
+        std::fs::create_dir_all(&cd).unwrap();
+        let count = reclaim_orphans(&cd).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn reclaim_orphans_handles_vanished_clone_dest() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("myrepo-clones");
+
+        // Hand-write a record whose `dest_path` doesn't exist on
+        // disk — eg. an allocation whose owner crashed after clearing
+        // the clone but before clearing its record. The reclaim
+        // should drop the record without erroring.
+        let phantom = tmp.path().join("ghost");
+        write_record_with_pid(&cd, &phantom, &commit, dead_pid());
+
+        let count = reclaim_orphans(&cd).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(count_records(&allocated(&cd)), 0);
+    }
+
+    #[test]
+    fn reclaim_orphans_errors_on_schema_mismatch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cd = tmp.path().join("myrepo-clones");
+        let alloc = allocated_dir(&cd);
+        std::fs::create_dir_all(&alloc).unwrap();
+        let record = serde_json::json!({
+            "schema_version": ALLOCATION_RECORD_SCHEMA_VERSION + 1,
+            "pid": 1,
+            "dest_path": "/nope",
+            "allocated_at": 0,
+            "base_commit": "00",
+        });
+        std::fs::write(alloc.join("bogus.json"), record.to_string()).unwrap();
+
+        let err = reclaim_orphans(&cd).unwrap_err();
+        assert!(
+            err.to_string().contains("schema_version"),
+            "expected schema_version error, got: {err}",
+        );
+    }
+
+    #[test]
+    fn slot_id_is_stable_per_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let p = tmp.path().join("clone-xyz");
+        std::fs::create_dir_all(&p).unwrap();
+        let a = slot_id_for(&p);
+        let b = slot_id_for(&p);
+        assert_eq!(a, b);
+        let q = tmp.path().join("different");
+        std::fs::create_dir_all(&q).unwrap();
+        assert_ne!(slot_id_for(&p), slot_id_for(&q));
+    }
+
+    #[test]
+    fn allocate_and_reclaim_concurrent_allocations_do_not_corrupt_pool() {
+        // Regression guard: `reclaim_orphans` takes the same pool
+        // lock as `allocate` / `release`. A reclaim pass that
+        // interleaves with a real allocation must still leave the
+        // pool in a consistent state.
+        use std::sync::Arc;
+        use std::thread;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = Arc::new(create_template(tmp.path(), &source));
+        let commit = Arc::new(head_commit(&template));
+        let cd = Arc::new(tmp.path().join("myrepo-clones"));
+
+        let n: u32 = 4;
+        // Pre-seed N dead-owner orphans.
+        for i in 0..n {
+            let d = tmp.path().join(format!("orph-{i}"));
+            clone_local(&template, &d).unwrap();
+            write_record_with_pid(&cd, &d, &commit, dead_pid());
+        }
+
+        let cd_reclaim = Arc::clone(&cd);
+        let reclaim_handle = thread::spawn(move || reclaim_orphans(&cd_reclaim));
+
+        let cd_live = Arc::clone(&cd);
+        let tpl = Arc::clone(&template);
+        let sha = Arc::clone(&commit);
+        let dest = tmp.path().join("live-allocated");
+        let live_handle = thread::spawn(move || allocate(&cd_live, &tpl, &dest, &sha));
+
+        let reclaimed = reclaim_handle.join().unwrap().unwrap();
+        live_handle.join().unwrap().unwrap();
+
+        assert_eq!(reclaimed, n as usize);
+        // One live record after the dust settles.
+        assert_eq!(count_records(&allocated(&cd)), 1);
     }
 }
