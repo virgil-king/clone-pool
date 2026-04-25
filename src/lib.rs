@@ -291,6 +291,28 @@ pub fn clones_dir(pool_dir: &Path, repo_name: &str) -> PathBuf {
     pool_dir.join(format!("{}-clones", repo_name))
 }
 
+fn anchor_path(pool_clones_dir: &Path) -> PathBuf {
+    pool_clones_dir.join(".anchor")
+}
+
+/// Read the pool anchor — a commit that every clone allocated from this
+/// pool's template must contain. Used by [`release`] to detect a clone that
+/// was misrouted to the wrong pool. Returns `None` if no anchor file exists.
+pub fn read_pool_anchor(pool_clones_dir: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(anchor_path(pool_clones_dir)) {
+        Ok(s) => Ok(Some(s.trim().to_string())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Set the pool anchor commit. Creates `pool_clones_dir` if missing.
+/// Overwrites any existing anchor.
+pub fn write_pool_anchor(pool_clones_dir: &Path, commit: &str) -> io::Result<()> {
+    std::fs::create_dir_all(pool_clones_dir)?;
+    std::fs::write(anchor_path(pool_clones_dir), commit)
+}
+
 /// Allocate a clone that contains `base_commit`, checked out to that commit.
 ///
 /// Tries recycled clones first. If a recycled clone doesn't have the commit,
@@ -306,6 +328,10 @@ pub fn allocate(
     base_commit: &str,
 ) -> io::Result<()> {
     let _lock = PoolLock::acquire(pool_clones_dir)?;
+    if read_pool_anchor(pool_clones_dir)?.is_none() {
+        let head = resolve_commit(pool_template, "HEAD")?;
+        write_pool_anchor(pool_clones_dir, &head)?;
+    }
     if let Some(slot_path) = take_free_slot(pool_clones_dir, base_commit)? {
         std::fs::rename(&slot_path, dest)?;
         if let Err(e) = prepare_clone(dest, pool_template, base_commit) {
@@ -406,6 +432,19 @@ pub fn release(clone_dir: &Path, pool_clones_dir: &Path) -> io::Result<()> {
                 clone_dir.display()
             ),
         ));
+    }
+    if let Some(anchor) = read_pool_anchor(pool_clones_dir)? {
+        if !has_commit(clone_dir, &anchor)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "clone at {} does not contain pool anchor commit {} \
+                     (likely released to the wrong pool — clone has unrelated history)",
+                    clone_dir.display(),
+                    anchor
+                ),
+            ));
+        }
     }
     run_git(clone_dir, &["reset", "--hard", "HEAD"])?;
     run_git(clone_dir, &["clean", "-fdx"])?;
@@ -1618,5 +1657,134 @@ mod tests {
             msg.contains("cannot resolve ref"),
             "error should use the standard 'cannot resolve ref' prefix; got: {msg}"
         );
+    }
+
+    // --- Pool anchor / misrouted-release defense ---
+
+    #[test]
+    fn pool_anchor_roundtrip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cd = tmp.path().join("clones");
+
+        // Absent before any write.
+        assert_eq!(read_pool_anchor(&cd).unwrap(), None);
+
+        // Write creates the dir if needed and persists the value.
+        write_pool_anchor(&cd, "abc123").unwrap();
+        assert_eq!(read_pool_anchor(&cd).unwrap(), Some("abc123".into()));
+
+        // Subsequent writes overwrite.
+        write_pool_anchor(&cd, "def456").unwrap();
+        assert_eq!(read_pool_anchor(&cd).unwrap(), Some("def456".into()));
+    }
+
+    #[test]
+    fn allocate_initializes_anchor_to_template_head() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("clones");
+
+        assert_eq!(read_pool_anchor(&cd).unwrap(), None);
+
+        let dest = tmp.path().join("first");
+        allocate(&cd, &template, &dest, &commit).unwrap();
+
+        assert_eq!(read_pool_anchor(&cd).unwrap(), Some(commit));
+    }
+
+    #[test]
+    fn allocate_does_not_overwrite_existing_anchor() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("clones");
+
+        write_pool_anchor(&cd, "preset-anchor").unwrap();
+
+        let dest = tmp.path().join("first");
+        allocate(&cd, &template, &dest, &commit).unwrap();
+
+        assert_eq!(read_pool_anchor(&cd).unwrap(), Some("preset-anchor".into()));
+    }
+
+    #[test]
+    fn release_rejects_clone_from_unrelated_repo() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Pool A: backed by source A. Add a marker commit so source A's HEAD
+        // is a distinct SHA — the test helper produces an "initial" commit
+        // whose contents would coincidentally match across the two unrelated
+        // sources, defeating the check.
+        let dir_a = tmp.path().join("a");
+        fs::create_dir(&dir_a).unwrap();
+        let source_a = create_source_repo(&dir_a);
+        let work_a = dir_a.join("source-work");
+        fs::write(work_a.join("a-only.txt"), "marker for A").unwrap();
+        run_git(&work_a, &["add", "."]).unwrap();
+        run_git(&work_a, &["commit", "--no-verify", "-m", "a-marker"]).unwrap();
+        run_git(&work_a, &["push"]).unwrap();
+        let template_a = create_template(&dir_a, &source_a);
+        let commit_a = head_commit(&template_a);
+        let cd_a = tmp.path().join("clones_a");
+        // Allocate once so the pool's anchor is set to template A's HEAD.
+        let warmup = tmp.path().join("warmup");
+        allocate(&cd_a, &template_a, &warmup, &commit_a).unwrap();
+        release(&warmup, &cd_a).unwrap();
+
+        // Source B: an unrelated repo. Clone B and try to release it into pool A.
+        let dir_b = tmp.path().join("b");
+        fs::create_dir(&dir_b).unwrap();
+        let source_b = create_source_repo(&dir_b);
+        let unrelated = tmp.path().join("unrelated");
+        clone_local(&source_b, &unrelated).unwrap();
+
+        let err = release(&unrelated, &cd_a).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("anchor"),
+            "error should mention anchor, got: {}",
+            err
+        );
+        // Clone must not be moved on rejection.
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn release_accepts_related_clone_after_anchor_set() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let commit = head_commit(&template);
+        let cd = tmp.path().join("clones");
+
+        // First allocate sets the anchor; release returns the clone.
+        let s1 = tmp.path().join("s1");
+        allocate(&cd, &template, &s1, &commit).unwrap();
+        release(&s1, &cd).unwrap();
+
+        // A fresh allocate + release on the same pool must still succeed.
+        let s2 = tmp.path().join("s2");
+        allocate(&cd, &template, &s2, &commit).unwrap();
+        release(&s2, &cd).unwrap();
+    }
+
+    #[test]
+    fn release_without_anchor_is_permissive() {
+        // Back-compat: pools created without going through `allocate` (e.g. by
+        // external callers managing clones manually) have no anchor file, and
+        // `release` must not block them.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+
+        let cd = tmp.path().join("clones");
+        assert_eq!(read_pool_anchor(&cd).unwrap(), None);
+
+        release(&clone, &cd).unwrap();
+        assert!(cd.join("0").exists());
     }
 }

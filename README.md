@@ -25,6 +25,7 @@ A pool directory holds one or more named repos. For each `<name>`:
 <pool-dir>/
 ├── <name>/           # template (shallow clone from the source URL)
 └── <name>-clones/    # recycled slots, numbered 0, 1, 2, ...
+    ├── .anchor       # commit SHA every released clone must contain
     ├── 0/
     ├── 1/
     └── ...
@@ -32,8 +33,12 @@ A pool directory holds one or more named repos. For each `<name>`:
 
 Allocating a clone moves a slot from `<name>-clones/` to your destination
 path (or fresh-clones from the template if no slots are free) and checks
-out the requested commit. Releasing puts the clone back as a new
-numbered slot after verifying there are no tracked uncommitted changes.
+out the requested commit. The first allocate writes `.anchor` (the
+template's HEAD at that moment); subsequent releases verify the clone
+contains that commit, so a clone misrouted to the wrong pool is rejected
+instead of silently parked as a recycled slot. Releasing then puts the
+clone back as a new numbered slot after verifying there are no tracked
+uncommitted changes.
 
 ## Quickstart
 
