@@ -88,9 +88,82 @@ pub fn has_commit(dir: &Path, commit: &str) -> io::Result<bool> {
     Ok(output.status.success())
 }
 
-/// Resolve a ref (branch name, tag, HEAD, etc.) to a commit SHA in a repo.
+/// Returns true when `revspec` should be treated as a *moving* ref —
+/// branch name, tag, `HEAD`, `refs/heads/X`, `master@{upstream}`, etc. —
+/// i.e. the kind whose tip can advance on the upstream and therefore
+/// needs a fetch before resolution. Returns false only for things that
+/// look like a fixed commit SHA.
+///
+/// Heuristic: a revspec is treated as an immutable SHA iff it consists
+/// of 7..=40 lowercase hex characters. Everything else — including
+/// ambiguous cases like tags, which can technically be force-updated —
+/// is "moving". This is conservative: a redundant fetch on an immutable
+/// name costs one local round-trip; missing a fetch on a moving name
+/// leaves the pool silently stale.
+pub fn is_moving_ref(revspec: &str) -> bool {
+    let len = revspec.len();
+    if !(7..=40).contains(&len) {
+        return true;
+    }
+    !revspec
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Environment variable that, when set to `1`, suppresses the
+/// per-acquisition fetch in [`resolve_commit`]. Tests that drive
+/// `resolve_commit` against a fixed local repository (no upstream to
+/// refresh from) opt in by setting this; production code never sets it.
+pub const SKIP_FETCH_ENV: &str = "CLONE_POOL_SKIP_FETCH";
+
+fn skip_fetch() -> bool {
+    std::env::var_os(SKIP_FETCH_ENV).is_some_and(|v| v == "1")
+}
+
+/// Resolve a ref (branch name, tag, `HEAD`, full or abbreviated SHA,
+/// etc.) to a commit SHA in `dir`.
+///
+/// **Side effect for moving refs:** when `refspec` is not a SHA-shaped
+/// string (see [`is_moving_ref`]), this function first runs
+/// `git -C <dir> fetch origin <refspec>` so the local view of the ref
+/// matches the upstream's current tip before resolving. SHA-shaped
+/// refspecs skip the fetch — by definition they cannot move.
+///
+/// This is the choke point that keeps the pool template's branch tips
+/// in lockstep with their upstream. Without it, a pool template only
+/// learns about new commits when someone manually fetches.
+///
+/// Failure modes:
+/// - Ref doesn't exist on origin → `git fetch` fails; the upstream's
+///   stderr (e.g. "couldn't find remote ref X") is propagated verbatim.
+/// - Network / origin error → propagated.
+/// - Fetch succeeds but `rev-parse` cannot resolve the ref → propagated.
+///
+/// Tests can set the [`SKIP_FETCH_ENV`] environment variable to `1` to
+/// suppress the fetch (e.g. when operating against a fixed local repo
+/// with no real origin).
 pub fn resolve_commit(dir: &Path, refspec: &str) -> io::Result<String> {
-    git_output(dir, &["rev-parse", refspec])
+    if is_moving_ref(refspec) && !skip_fetch() {
+        // Plain `git fetch origin <ref>` updates `FETCH_HEAD` to the
+        // upstream's current tip but does *not* fast-forward the local
+        // `refs/heads/<ref>` view, so a follow-up `git rev-parse <ref>`
+        // would still see the stale tip. Resolve through `FETCH_HEAD`
+        // instead — that's exactly the SHA the upstream just reported.
+        //
+        // `<ref>` here is whatever the caller passed (branch, HEAD,
+        // tag, refs/heads/X, etc.); git's fetch semantics handle each
+        // form and surface upstream errors verbatim (e.g.
+        // "couldn't find remote ref X").
+        run_git(dir, &["fetch", "origin", refspec])?;
+        return git_output(
+            dir,
+            &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+        );
+    }
+    // `--verify ...^{commit}` ensures the result actually names an
+    // existing commit object, not just a 40-hex string `git rev-parse`
+    // would otherwise echo verbatim.
+    git_output(dir, &["rev-parse", "--verify", &format!("{refspec}^{{commit}}")])
 }
 
 /// Reset a clone to a clean state at a specific commit, then clean untracked files.
@@ -426,8 +499,11 @@ mod tests {
         template
     }
 
+    /// Local HEAD lookup that bypasses the `resolve_commit` fetch,
+    /// for tests that want the in-memory HEAD of a repo whose origin
+    /// may have diverged from it.
     fn head_commit(dir: &Path) -> String {
-        resolve_commit(dir, "HEAD").unwrap()
+        git_output(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap()
     }
 
     #[test]
@@ -892,4 +968,128 @@ mod tests {
         }
         assert!(take_free_slot(&cd, "deadbeef").unwrap().is_none());
     }
+
+    // --- is_moving_ref classification ---
+
+    #[test]
+    fn is_moving_ref_classifies_sha_as_immutable() {
+        // Full 40-char SHA.
+        assert!(!is_moving_ref("0123456789abcdef0123456789abcdef01234567"));
+        // Abbreviated 7-char SHA — git's minimum unique prefix.
+        assert!(!is_moving_ref("abcdef0"));
+        // 12-char abbreviated SHA.
+        assert!(!is_moving_ref("0123456789ab"));
+    }
+
+    #[test]
+    fn is_moving_ref_classifies_branches_and_refs_as_moving() {
+        assert!(is_moving_ref("dev"));
+        assert!(is_moving_ref("main"));
+        assert!(is_moving_ref("HEAD"));
+        assert!(is_moving_ref("refs/heads/feature"));
+        assert!(is_moving_ref("master@{upstream}"));
+        // Tags are treated as moving (lightweight tags can be force-updated).
+        assert!(is_moving_ref("v1.2.3"));
+        // Mixed-case (uppercase) hex isn't recognized as a SHA.
+        assert!(is_moving_ref("ABCDEF0"));
+        // Too short to be a valid abbreviated SHA.
+        assert!(is_moving_ref("abc"));
+        // Too long (more than 40 hex chars) — not a SHA.
+        assert!(is_moving_ref(
+            "0123456789abcdef0123456789abcdef0123456789a"
+        ));
+        // Hex-looking but contains a non-hex char.
+        assert!(is_moving_ref("abcdefg"));
+    }
+
+    // --- resolve_commit fetch behavior ---
+
+    /// Set up a source repo plus a clone of it, return both paths.
+    /// The clone has `origin` pointing at the source.
+    fn source_and_clone(tmp: &Path) -> (PathBuf, PathBuf) {
+        let source = create_source_repo(tmp);
+        let clone = tmp.join("template");
+        clone_local(&source, &clone).unwrap();
+        (source, clone)
+    }
+
+    /// Advance the source's default branch by one commit and return
+    /// the new SHA. Done via the `source-work` checkout
+    /// `create_source_repo` left behind.
+    fn advance_source(tmp: &Path) -> String {
+        let work = tmp.join("source-work");
+        fs::write(work.join("advance.txt"), "advance").unwrap();
+        run_git(&work, &["add", "."]).unwrap();
+        run_git(&work, &["commit", "--no-verify", "-m", "advance"]).unwrap();
+        run_git(&work, &["push"]).unwrap();
+        git_output(&work, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn resolve_commit_fetches_for_moving_ref() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_source, clone) = source_and_clone(tmp.path());
+
+        // Determine the default branch of the clone.
+        let branch = git_output(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
+        let stale = git_output(&clone, &["rev-parse", &branch]).unwrap();
+
+        // Advance origin so the clone's local view of the branch is now
+        // stale relative to upstream.
+        let new_sha = advance_source(tmp.path());
+        assert_ne!(stale, new_sha);
+
+        // resolve_commit must fetch from origin and return the fresh SHA.
+        let resolved = resolve_commit(&clone, &branch).unwrap();
+        assert_eq!(resolved, new_sha);
+    }
+
+    #[test]
+    fn resolve_commit_does_not_fetch_for_sha() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_source, clone) = source_and_clone(tmp.path());
+
+        let branch = git_output(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
+        let original_sha = git_output(&clone, &["rev-parse", &branch]).unwrap();
+
+        // Advance origin: clone is now stale.
+        let new_sha = advance_source(tmp.path());
+        assert_ne!(original_sha, new_sha);
+
+        // Resolving the original SHA must NOT fetch (otherwise a network
+        // failure on origin would break SHA-only acquisitions). We prove
+        // "no fetch" by breaking origin and confirming resolution still
+        // works.
+        run_git(&clone, &["remote", "set-url", "origin", "/no/such/path"]).unwrap();
+
+        let resolved = resolve_commit(&clone, &original_sha).unwrap();
+        assert_eq!(resolved, original_sha);
+
+        // Conversely, the new SHA isn't in the clone yet (we broke origin
+        // before fetching), so even though no fetch happens, rev-parse
+        // simply fails — confirming the SHA path doesn't try to fetch.
+        let err = resolve_commit(&clone, &new_sha).unwrap_err();
+        assert!(format!("{err}").contains("rev-parse"));
+    }
+
+    #[test]
+    fn resolve_commit_propagates_missing_remote_ref_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_source, clone) = source_and_clone(tmp.path());
+
+        let err = resolve_commit(&clone, "no-such-branch-xyz").unwrap_err();
+        let msg = format!("{err}");
+        // git's exact wording across versions: "couldn't find remote
+        // ref" — capture verbatim and propagate.
+        assert!(
+            msg.contains("couldn't find remote ref") || msg.contains("Couldn't find remote ref"),
+            "expected upstream's missing-ref error, got: {msg}"
+        );
+    }
+
+    // The SKIP_FETCH_ENV override is exercised end-to-end by council's
+    // real_repos tests, which drive resolve_commit through
+    // `build_repo_ref` against a freshly `git init`'d repo (no origin).
+    // We don't unit-test it here because env vars are process-global
+    // and would race against the parallel resolve_commit tests above.
 }
