@@ -272,7 +272,41 @@ pub fn allocate(
         }
         return Ok(());
     }
-    // No recycled clones — clone fresh from template
+    // Check the bare retain repo for the requested commit before falling back
+    // to a fresh template clone. This handles the AskManager yield path: after
+    // a yield, the WIP commit lives in `.retained.git` rather than in any slot
+    // or the template. Without this check, allocate would fall through to
+    // `clone_local + reset_to` which fails with "fatal: reference is not a
+    // tree" for a SHA that doesn't exist in the template.
+    let retain_repo = pool_clones_dir.join(".retained.git");
+    if retain_repo.exists() && has_commit(&retain_repo, base_commit)? {
+        // Clone a fresh working tree from the template so `dest` has a full
+        // remote-tracking setup, then fetch the retained commit from the bare
+        // retain repo into it and check out at `base_commit`.
+        clone_local(pool_template, dest)?;
+        let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
+        })?;
+        if let Err(e) = (|| -> io::Result<()> {
+            // Fetch all retained objects from the bare repo into the clone.
+            // Using a wildcard refspec ensures we get all refs in one shot,
+            // including the specific SHA we need.
+            run_git(
+                dest,
+                &[
+                    "fetch",
+                    retain_repo_str,
+                    "+refs/retained/*:refs/retained/*",
+                ],
+            )?;
+            reset_to(dest, base_commit)
+        })() {
+            let _ = std::fs::remove_dir_all(dest);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    // No recycled clones and no retain repo hit — clone fresh from template
     clone_local(pool_template, dest)?;
     if let Err(e) = reset_to(dest, base_commit) {
         let _ = std::fs::remove_dir_all(dest);
@@ -388,9 +422,13 @@ pub fn validate_clones(session_dir: &Path, repos: &[(&str, &str)]) -> io::Result
 ///
 /// The bare retain repo lives at `<pool_clones_dir>/.retained.git/`. It is
 /// created with `git init --bare` on first use. Each SHA is pushed into it
-/// from `clone_dir` (under `refs/retain/<sha>`) so the objects survive the
-/// clone being released back to the pool. Future iterations can recover
-/// these commits by fetching from the retain repo.
+/// from `clone_dir` under `refs/retained/<namespace>/<sha>` so the objects
+/// survive the clone being released back to the pool. Future iterations can
+/// recover these commits via [`allocate`], which checks `.retained.git` before
+/// falling back to a template clone.
+///
+/// `namespace` scopes the retained refs, e.g. `"pr-3"`. This allows
+/// [`drop_retained_refs`] to clean up all refs for a given job atomically.
 ///
 /// SHAs that are already present in the retain repo are skipped (idempotent).
 /// If a SHA does not exist in `clone_dir`, it is silently skipped rather than
@@ -398,6 +436,7 @@ pub fn validate_clones(session_dir: &Path, repos: &[(&str, &str)]) -> io::Result
 pub fn retain_commits(
     clone_dir: &Path,
     pool_clones_dir: &Path,
+    namespace: &str,
     retain_shas: &[String],
 ) -> io::Result<()> {
     if retain_shas.is_empty() {
@@ -434,9 +473,9 @@ pub fn retain_commits(
             continue;
         }
         // Push the commit object from `clone_dir` into the bare retain repo,
-        // creating a `refs/retain/<sha>` ref that anchors the object so git's
-        // GC can't reclaim it. Push (rather than fetch) is the right
-        // direction here: we are the source of truth for this object, and
+        // creating a `refs/retained/<namespace>/<sha>` ref that anchors the
+        // object so git's GC can't reclaim it. Push (rather than fetch) is the
+        // right direction here: we are the source of truth for this object, and
         // the destination is a write-only archive. `--no-verify` skips any
         // pre-push hooks the user may have set globally.
         let out = Command::new("git")
@@ -444,7 +483,7 @@ pub fn retain_commits(
                 "push",
                 "--no-verify",
                 retain_repo_str,
-                &format!("{sha}:refs/retain/{sha}"),
+                &format!("{sha}:refs/retained/{namespace}/{sha}"),
             ])
             .current_dir(clone_dir)
             .output()?;
@@ -456,6 +495,57 @@ pub fn retain_commits(
                 "retain_commits: push of {sha} into {:?} failed (non-fatal): {}",
                 retain_repo,
                 String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Remove all retained refs under `refs/retained/<namespace>/` from the pool's
+/// bare retain repository.
+///
+/// This is called at PR-job teardown (Merged / Abandoned / NoChanges) to
+/// reclaim objects stored during AskManager yield cycles and to prevent the
+/// retain repo from accumulating stale entries across jobs.
+///
+/// The function is idempotent: if no refs exist for the given namespace (or if
+/// `.retained.git` doesn't exist at all), it returns `Ok(())` without error.
+pub fn drop_retained_refs(pool_clones_dir: &Path, namespace: &str) -> io::Result<()> {
+    let retain_repo = pool_clones_dir.join(".retained.git");
+    if !retain_repo.exists() {
+        return Ok(());
+    }
+
+    // List all refs under refs/retained/<namespace>/ using for-each-ref.
+    let prefix = format!("refs/retained/{namespace}/");
+    let out = Command::new("git")
+        .args(["for-each-ref", "--format=%(refname)", &prefix])
+        .current_dir(&retain_repo)
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "git for-each-ref {:?} failed: {}",
+            retain_repo,
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+
+    let refs_output = String::from_utf8_lossy(&out.stdout);
+    for refname in refs_output.lines() {
+        let refname = refname.trim();
+        if refname.is_empty() {
+            continue;
+        }
+        // Delete each ref. Non-fatal if already gone (idempotent).
+        let del = Command::new("git")
+            .args(["update-ref", "-d", refname])
+            .current_dir(&retain_repo)
+            .output()?;
+        if !del.status.success() {
+            eprintln!(
+                "drop_retained_refs: failed to delete {refname} (non-fatal): {}",
+                String::from_utf8_lossy(&del.stderr).trim()
             );
         }
     }
@@ -637,7 +727,7 @@ mod tests {
         let pool_clones_dir = tmp.path().join("pool");
         fs::create_dir_all(&pool_clones_dir).unwrap();
 
-        retain_commits(&clone, &pool_clones_dir, std::slice::from_ref(&sha)).unwrap();
+        retain_commits(&clone, &pool_clones_dir, "test-ns", std::slice::from_ref(&sha)).unwrap();
 
         let retain_repo = pool_clones_dir.join(".retained.git");
         assert!(retain_repo.exists(), "bare retain repo should be created");
@@ -657,9 +747,9 @@ mod tests {
         let pool_clones_dir = tmp.path().join("pool");
         fs::create_dir_all(&pool_clones_dir).unwrap();
 
-        retain_commits(&clone, &pool_clones_dir, std::slice::from_ref(&sha)).unwrap();
+        retain_commits(&clone, &pool_clones_dir, "test-ns", std::slice::from_ref(&sha)).unwrap();
         // Second call must not error and must leave the SHA reachable.
-        retain_commits(&clone, &pool_clones_dir, std::slice::from_ref(&sha)).unwrap();
+        retain_commits(&clone, &pool_clones_dir, "test-ns", std::slice::from_ref(&sha)).unwrap();
 
         let retain_repo = pool_clones_dir.join(".retained.git");
         assert!(has_commit(&retain_repo, &sha).unwrap());
@@ -682,6 +772,7 @@ mod tests {
         retain_commits(
             &clone,
             &pool_clones_dir,
+            "test-ns",
             &[real_sha.clone(), stale.clone()],
         )
         .unwrap();
@@ -700,10 +791,162 @@ mod tests {
         let pool_clones_dir = tmp.path().join("pool");
         fs::create_dir_all(&pool_clones_dir).unwrap();
 
-        retain_commits(&clone, &pool_clones_dir, &[]).unwrap();
+        retain_commits(&clone, &pool_clones_dir, "test-ns", &[]).unwrap();
 
         // Empty list shouldn't even create the retain repo (no need yet).
         assert!(!pool_clones_dir.join(".retained.git").exists());
+    }
+
+    /// Verify that `allocate` finds a retained SHA in `.retained.git` and
+    /// fetches it into the destination slot, rather than failing with
+    /// "fatal: reference is not a tree" when the SHA is absent from the
+    /// template. This test catches Finding #2 (CRITICAL) from review #85.
+    #[test]
+    fn allocate_uses_retained_git_for_wip_sha() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let template = create_template(tmp.path(), &source);
+        let base_commit = head_commit(&template);
+
+        // Create a clone, make a WIP commit on it that is NOT in the template.
+        let wip_clone = tmp.path().join("wip-clone");
+        clone_local(&template, &wip_clone).unwrap();
+        // Configure git user for the commit
+        Command::new("git")
+            .args(["config", "user.email", "test@test.com"])
+            .current_dir(&wip_clone)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&wip_clone)
+            .output()
+            .unwrap();
+        fs::write(wip_clone.join("wip.txt"), "work in progress").unwrap();
+        run_git(&wip_clone, &["add", "."]).unwrap();
+        run_git(&wip_clone, &["commit", "--no-verify", "-m", "WIP commit"]).unwrap();
+        let wip_sha = head_commit(&wip_clone);
+
+        // The WIP SHA is NOT in the template.
+        assert!(
+            !has_commit(&template, &wip_sha).unwrap(),
+            "WIP SHA should not be in the template yet"
+        );
+
+        // Retain the WIP SHA into the pool's bare retain repo.
+        let pool_clones_dir = tmp.path().join("pool");
+        fs::create_dir_all(&pool_clones_dir).unwrap();
+        retain_commits(
+            &wip_clone,
+            &pool_clones_dir,
+            "pr-1",
+            std::slice::from_ref(&wip_sha),
+        )
+        .unwrap();
+
+        // Reset the WIP clone to base (no longer has WIP SHA reachable from HEAD).
+        run_git(&wip_clone, &["checkout", "--detach", &base_commit]).unwrap();
+        run_git(&wip_clone, &["reset", "--hard", &base_commit]).unwrap();
+        // Release the clone back to the pool (no pool slots for the base commit).
+        release(&wip_clone, &pool_clones_dir).unwrap();
+
+        // Now allocate a fresh dest slot requesting the WIP SHA as base_commit.
+        // This should succeed via the retain repo path, not fail with "reference
+        // is not a tree".
+        let dest = tmp.path().join("dest");
+        allocate(&pool_clones_dir, &template, &dest, &wip_sha).unwrap();
+
+        assert!(dest.exists(), "dest should exist after allocate");
+        assert_eq!(
+            head_commit(&dest),
+            wip_sha,
+            "dest HEAD should be at the retained WIP SHA"
+        );
+        assert!(
+            has_commit(&dest, &wip_sha).unwrap(),
+            "dest should contain the WIP SHA"
+        );
+    }
+
+    /// Verify that `drop_retained_refs` removes all refs under
+    /// `refs/retained/<namespace>/` and leaves other namespaces intact.
+    #[test]
+    fn drop_retained_refs_removes_namespace_refs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let sha = head_commit(&clone);
+        let pool_clones_dir = tmp.path().join("pool");
+        fs::create_dir_all(&pool_clones_dir).unwrap();
+
+        // Retain SHA under two different namespaces.
+        retain_commits(&clone, &pool_clones_dir, "pr-1", std::slice::from_ref(&sha)).unwrap();
+        retain_commits(&clone, &pool_clones_dir, "pr-2", std::slice::from_ref(&sha)).unwrap();
+
+        let retain_repo = pool_clones_dir.join(".retained.git");
+
+        // Both namespaces should be present initially.
+        assert!(has_commit(&retain_repo, &sha).unwrap());
+
+        // Drop only the pr-1 namespace.
+        drop_retained_refs(&pool_clones_dir, "pr-1").unwrap();
+
+        // The SHA is still reachable via pr-2's ref.
+        assert!(
+            has_commit(&retain_repo, &sha).unwrap(),
+            "SHA should still be reachable via pr-2's ref"
+        );
+
+        // pr-1's ref is gone.
+        let ref_name = format!("refs/retained/pr-1/{sha}");
+        let check = Command::new("git")
+            .args(["rev-parse", "--verify", &ref_name])
+            .current_dir(&retain_repo)
+            .output()
+            .unwrap();
+        assert!(
+            !check.status.success(),
+            "refs/retained/pr-1/<sha> should be deleted"
+        );
+
+        // Now drop pr-2 as well.
+        drop_retained_refs(&pool_clones_dir, "pr-2").unwrap();
+
+        // SHA is no longer anchored; the retain repo may still have objects
+        // but the ref is gone.
+        let ref_name2 = format!("refs/retained/pr-2/{sha}");
+        let check2 = Command::new("git")
+            .args(["rev-parse", "--verify", &ref_name2])
+            .current_dir(&retain_repo)
+            .output()
+            .unwrap();
+        assert!(
+            !check2.status.success(),
+            "refs/retained/pr-2/<sha> should be deleted"
+        );
+    }
+
+    /// Verify that `drop_retained_refs` is a no-op when the namespace has no
+    /// refs, and also a no-op when `.retained.git` doesn't exist at all.
+    #[test]
+    fn drop_retained_refs_is_noop_when_empty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pool_clones_dir = tmp.path().join("pool");
+        fs::create_dir_all(&pool_clones_dir).unwrap();
+
+        // No .retained.git at all — should be a no-op.
+        drop_retained_refs(&pool_clones_dir, "pr-99").unwrap();
+
+        // Create a retain repo but retain nothing under pr-99.
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let sha = head_commit(&clone);
+        retain_commits(&clone, &pool_clones_dir, "pr-1", &[sha]).unwrap();
+
+        // Dropping a different namespace is a no-op.
+        drop_retained_refs(&pool_clones_dir, "pr-99").unwrap();
     }
 
     #[test]
