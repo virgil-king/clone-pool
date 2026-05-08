@@ -384,6 +384,85 @@ pub fn validate_clones(session_dir: &Path, repos: &[(&str, &str)]) -> io::Result
     Ok(problems)
 }
 
+/// Retain a list of commit SHAs in the pool's bare retain repository.
+///
+/// The bare retain repo lives at `<pool_clones_dir>/.retained.git/`. It is
+/// created with `git init --bare` on first use. Each SHA is pushed into it
+/// from `clone_dir` (under `refs/retain/<sha>`) so the objects survive the
+/// clone being released back to the pool. Future iterations can recover
+/// these commits by fetching from the retain repo.
+///
+/// SHAs that are already present in the retain repo are skipped (idempotent).
+/// If a SHA does not exist in `clone_dir`, it is silently skipped rather than
+/// failing — this prevents a stale retain list from breaking the release path.
+pub fn retain_commits(
+    clone_dir: &Path,
+    pool_clones_dir: &Path,
+    retain_shas: &[String],
+) -> io::Result<()> {
+    if retain_shas.is_empty() {
+        return Ok(());
+    }
+
+    let retain_repo = pool_clones_dir.join(".retained.git");
+    if !retain_repo.exists() {
+        let out = Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&retain_repo)
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "git init --bare {:?} failed: {}",
+                retain_repo,
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+    }
+
+    let retain_repo_str = retain_repo
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path"))?;
+
+    for sha in retain_shas {
+        // Skip if already present in the retain repo.
+        if has_commit(&retain_repo, sha).unwrap_or(false) {
+            continue;
+        }
+        // Skip if the SHA doesn't exist in the source clone — don't fail the
+        // release path on a stale retain list.
+        if !has_commit(clone_dir, sha).unwrap_or(false) {
+            continue;
+        }
+        // Push the commit object from `clone_dir` into the bare retain repo,
+        // creating a `refs/retain/<sha>` ref that anchors the object so git's
+        // GC can't reclaim it. Push (rather than fetch) is the right
+        // direction here: we are the source of truth for this object, and
+        // the destination is a write-only archive. `--no-verify` skips any
+        // pre-push hooks the user may have set globally.
+        let out = Command::new("git")
+            .args([
+                "push",
+                "--no-verify",
+                retain_repo_str,
+                &format!("{sha}:refs/retain/{sha}"),
+            ])
+            .current_dir(clone_dir)
+            .output()?;
+        if !out.status.success() {
+            // Non-fatal: log the failure but don't abort the release.
+            // The SHAs are best-effort; if the push fails the iteration
+            // simply cannot recover that particular commit.
+            eprintln!(
+                "retain_commits: push of {sha} into {:?} failed (non-fatal): {}",
+                retain_repo,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+
+    Ok(())
+}
+
 /// Remove only the named subdirectories from a session directory,
 /// preserving other contents (files/, traces, etc.).
 pub fn remove_clones(session_dir: &Path, repo_names: &[&str]) -> io::Result<()> {
@@ -542,6 +621,89 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         assert!(!has_commit(&clone, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").unwrap());
+    }
+
+    #[test]
+    fn retain_commits_copies_objects_into_retain_repo() {
+        // The integration test: a SHA from `clone` should be reachable in
+        // `<pool_clones_dir>/.retained.git/` after `retain_commits` runs.
+        // This test would fail under the original (reversed-fetch) impl
+        // because nothing would actually land in the retain repo.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let sha = head_commit(&clone);
+        let pool_clones_dir = tmp.path().join("pool");
+        fs::create_dir_all(&pool_clones_dir).unwrap();
+
+        retain_commits(&clone, &pool_clones_dir, std::slice::from_ref(&sha)).unwrap();
+
+        let retain_repo = pool_clones_dir.join(".retained.git");
+        assert!(retain_repo.exists(), "bare retain repo should be created");
+        assert!(
+            has_commit(&retain_repo, &sha).unwrap(),
+            "retain repo should contain the SHA after retain_commits"
+        );
+    }
+
+    #[test]
+    fn retain_commits_is_idempotent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let sha = head_commit(&clone);
+        let pool_clones_dir = tmp.path().join("pool");
+        fs::create_dir_all(&pool_clones_dir).unwrap();
+
+        retain_commits(&clone, &pool_clones_dir, std::slice::from_ref(&sha)).unwrap();
+        // Second call must not error and must leave the SHA reachable.
+        retain_commits(&clone, &pool_clones_dir, std::slice::from_ref(&sha)).unwrap();
+
+        let retain_repo = pool_clones_dir.join(".retained.git");
+        assert!(has_commit(&retain_repo, &sha).unwrap());
+    }
+
+    #[test]
+    fn retain_commits_skips_missing_shas_gracefully() {
+        // A stale retain list referencing a SHA the clone no longer has
+        // should not fail the call — the release path must not error on
+        // best-effort retain.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let real_sha = head_commit(&clone);
+        let pool_clones_dir = tmp.path().join("pool");
+        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let stale = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+
+        retain_commits(
+            &clone,
+            &pool_clones_dir,
+            &[real_sha.clone(), stale.clone()],
+        )
+        .unwrap();
+
+        let retain_repo = pool_clones_dir.join(".retained.git");
+        assert!(has_commit(&retain_repo, &real_sha).unwrap());
+        assert!(!has_commit(&retain_repo, &stale).unwrap());
+    }
+
+    #[test]
+    fn retain_commits_empty_list_is_noop() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let pool_clones_dir = tmp.path().join("pool");
+        fs::create_dir_all(&pool_clones_dir).unwrap();
+
+        retain_commits(&clone, &pool_clones_dir, &[]).unwrap();
+
+        // Empty list shouldn't even create the retain repo (no need yet).
+        assert!(!pool_clones_dir.join(".retained.git").exists());
     }
 
     #[test]
