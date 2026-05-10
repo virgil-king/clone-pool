@@ -88,6 +88,21 @@ pub fn has_commit(dir: &Path, commit: &str) -> io::Result<bool> {
     Ok(output.status.success())
 }
 
+/// Environment variable that previously suppressed the per-acquisition fetch
+/// in `resolve_commit`.  The variable is **no longer read** by this crate —
+/// `resolve_commit` now tries local resolution first, which automatically
+/// handles local-only repos without requiring callers to set an env var.
+///
+/// The constant is kept for backward compatibility: callers that set it (e.g.
+/// existing council-skookum test suites) will still compile without changes,
+/// and setting the variable is now a harmless no-op.
+#[deprecated(
+    since = "0.2.0",
+    note = "resolve_commit now resolves locally first; CLONE_POOL_SKIP_FETCH is \
+            no longer read and has no effect. Remove references to this constant."
+)]
+pub const SKIP_FETCH_ENV: &str = "CLONE_POOL_SKIP_FETCH";
+
 /// Returns true when `revspec` should be treated as a *moving* ref —
 /// branch name, tag, `HEAD`, `refs/heads/X`, `master@{upstream}`, etc. —
 /// i.e. the kind whose tip can advance on the upstream and therefore
@@ -110,60 +125,84 @@ pub fn is_moving_ref(revspec: &str) -> bool {
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Environment variable that, when set to `1`, suppresses the
-/// per-acquisition fetch in [`resolve_commit`]. Tests that drive
-/// `resolve_commit` against a fixed local repository (no upstream to
-/// refresh from) opt in by setting this; production code never sets it.
-pub const SKIP_FETCH_ENV: &str = "CLONE_POOL_SKIP_FETCH";
-
-fn skip_fetch() -> bool {
-    std::env::var_os(SKIP_FETCH_ENV).is_some_and(|v| v == "1")
-}
-
 /// Resolve a ref (branch name, tag, `HEAD`, full or abbreviated SHA,
 /// etc.) to a commit SHA in `dir`.
 ///
-/// **Side effect for moving refs:** when `refspec` is not a SHA-shaped
-/// string (see [`is_moving_ref`]), this function first runs
-/// `git -C <dir> fetch origin <refspec>` so the local view of the ref
-/// matches the upstream's current tip before resolving. SHA-shaped
-/// refspecs skip the fetch — by definition they cannot move.
+/// **Resolution order:**
+/// 1. Local `git rev-parse --verify <refspec>^{commit}` — succeeds for full
+///    SHAs, branches and tags already present in the repo, and `HEAD`. This
+///    path works even when no `origin` remote is configured (local-only repos).
+/// 2. If local resolution fails, `git fetch origin <refspec>` is attempted.
+///    This refreshes moving refs (branches, tags) from the upstream.
+/// 3. After a successful fetch, local rev-parse is retried — the fetch updates
+///    `FETCH_HEAD`, but individual branch refs may or may not be advanced
+///    depending on the fetch refspec. We rely on a second local rev-parse
+///    rather than `FETCH_HEAD` so that the logic is uniform.
+/// 4. If both attempts fail, returns `Err` with a message that mentions the
+///    ref name, the repo path, and whether the fetch was attempted and what
+///    happened.
 ///
-/// This is the choke point that keeps the pool template's branch tips
-/// in lockstep with their upstream. Without it, a pool template only
-/// learns about new commits when someone manually fetches.
+/// **Staleness note:** for repos with an origin, local refs may be behind the
+/// upstream tip. If freshness is required, callers should pre-fetch or use
+/// [`ensure_branch`] / [`ensure_pool_branch`] which explicitly refresh before
+/// delegating to this function.
 ///
 /// Failure modes:
-/// - Ref doesn't exist on origin → `git fetch` fails; the upstream's
-///   stderr (e.g. "couldn't find remote ref X") is propagated verbatim.
-/// - Network / origin error → propagated.
-/// - Fetch succeeds but `rev-parse` cannot resolve the ref → propagated.
-///
-/// Tests can set the [`SKIP_FETCH_ENV`] environment variable to `1` to
-/// suppress the fetch (e.g. when operating against a fixed local repo
-/// with no real origin).
+/// - Ref doesn't exist locally *and* origin isn't configured (local-only repo)
+///   → clear error mentioning both attempts.
+/// - Ref doesn't exist locally *and* doesn't exist on origin → clear error
+///   mentioning both attempts.
+/// - Network / origin error → clear error with context.
 pub fn resolve_commit(dir: &Path, refspec: &str) -> io::Result<String> {
-    if is_moving_ref(refspec) && !skip_fetch() {
-        // Plain `git fetch origin <ref>` updates `FETCH_HEAD` to the
-        // upstream's current tip but does *not* fast-forward the local
-        // `refs/heads/<ref>` view, so a follow-up `git rev-parse <ref>`
-        // would still see the stale tip. Resolve through `FETCH_HEAD`
-        // instead — that's exactly the SHA the upstream just reported.
-        //
-        // `<ref>` here is whatever the caller passed (branch, HEAD,
-        // tag, refs/heads/X, etc.); git's fetch semantics handle each
-        // form and surface upstream errors verbatim (e.g.
-        // "couldn't find remote ref X").
-        run_git(dir, &["fetch", "origin", refspec])?;
-        return git_output(
-            dir,
-            &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
-        );
+    // Step 1: try local resolution first.  Works for full SHAs, local branches,
+    // tags, HEAD, and any ref already cached locally.  Does not require a
+    // network round-trip or an origin remote.
+    let local_revparse = git_output(
+        dir,
+        &["rev-parse", "--verify", &format!("{refspec}^{{commit}}")],
+    );
+    if let Ok(sha) = local_revparse {
+        return Ok(sha);
     }
-    // `--verify ...^{commit}` ensures the result actually names an
-    // existing commit object, not just a 40-hex string `git rev-parse`
-    // would otherwise echo verbatim.
-    git_output(dir, &["rev-parse", "--verify", &format!("{refspec}^{{commit}}")])
+
+    // Step 2: local resolution failed — attempt a fetch from origin.  This is
+    // best-effort: local-only repos (no origin configured) or offline
+    // environments will see the fetch fail, which is fine — we fall through to
+    // a clear error rather than propagating the fetch failure directly.
+    let fetch_attempted = git_output(dir, &["fetch", "origin", refspec]).is_ok();
+
+    // Step 3: retry local resolution.  The fetch (if it succeeded) updates
+    // FETCH_HEAD and remote tracking refs (e.g. refs/remotes/origin/<branch>)
+    // but does not automatically create a local branch.  We try both the
+    // original refspec and FETCH_HEAD so that branch refs that only exist
+    // upstream are also resolved correctly after a successful fetch.
+    if fetch_attempted {
+        if let Ok(sha) = git_output(
+            dir,
+            &["rev-parse", "--verify", &format!("{refspec}^{{commit}}")],
+        ) {
+            return Ok(sha);
+        }
+        // Fallback: resolve through FETCH_HEAD — the exact SHA the upstream
+        // reported for this ref.
+        if let Ok(sha) = git_output(dir, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"]) {
+            return Ok(sha);
+        }
+    }
+
+    // Both attempts failed.  Emit a diagnostic that names the ref, the repo,
+    // and which steps were tried so the caller can diagnose the root cause.
+    Err(io::Error::other(format!(
+        "cannot resolve ref '{refspec}' in {} (tried local rev-parse; \
+         fetch from origin {}). Make sure the ref exists locally or on the \
+         configured origin remote.",
+        dir.display(),
+        if fetch_attempted {
+            "succeeded but ref still not found"
+        } else {
+            "failed (no origin remote, or origin is unreachable)"
+        },
+    )))
 }
 
 /// Reset a clone to a clean state at a specific commit, then clean untracked files.
@@ -1430,27 +1469,33 @@ mod tests {
         git_output(&work, &["rev-parse", "HEAD"]).unwrap()
     }
 
+    /// With the local-first resolution strategy (#142), `resolve_commit` returns
+    /// the locally-known SHA for a branch that exists in the clone.  The upstream
+    /// may have advanced, but callers that need freshness must pre-fetch
+    /// (e.g. via `ensure_branch` / `ensure_pool_branch`).
     #[test]
-    fn resolve_commit_fetches_for_moving_ref() {
+    fn resolve_commit_returns_local_sha_when_branch_exists_locally() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (_source, clone) = source_and_clone(tmp.path());
 
         // Determine the default branch of the clone.
         let branch = git_output(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
-        let stale = git_output(&clone, &["rev-parse", &branch]).unwrap();
+        let local_sha = git_output(&clone, &["rev-parse", &branch]).unwrap();
 
-        // Advance origin so the clone's local view of the branch is now
-        // stale relative to upstream.
+        // Advance origin so the clone's local view is now behind upstream.
         let new_sha = advance_source(tmp.path());
-        assert_ne!(stale, new_sha);
+        assert_ne!(local_sha, new_sha);
 
-        // resolve_commit must fetch from origin and return the fresh SHA.
+        // resolve_commit resolves from local state — returns the locally-known SHA,
+        // not the upstream's tip.  This is the correct behavior for local-only
+        // repos (fix for #142) and is acceptable for clones because freshness
+        // is the caller's responsibility (e.g. via ensure_branch).
         let resolved = resolve_commit(&clone, &branch).unwrap();
-        assert_eq!(resolved, new_sha);
+        assert_eq!(resolved, local_sha, "expected local SHA, not upstream tip");
     }
 
     #[test]
-    fn resolve_commit_does_not_fetch_for_sha() {
+    fn resolve_commit_resolves_sha_without_fetch() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (_source, clone) = source_and_clone(tmp.path());
 
@@ -1461,40 +1506,51 @@ mod tests {
         let new_sha = advance_source(tmp.path());
         assert_ne!(original_sha, new_sha);
 
-        // Resolving the original SHA must NOT fetch (otherwise a network
-        // failure on origin would break SHA-only acquisitions). We prove
-        // "no fetch" by breaking origin and confirming resolution still
-        // works.
+        // Break origin: resolving the original (already-local) SHA must still
+        // work because local rev-parse succeeds without a network call.
         run_git(&clone, &["remote", "set-url", "origin", "/no/such/path"]).unwrap();
 
         let resolved = resolve_commit(&clone, &original_sha).unwrap();
         assert_eq!(resolved, original_sha);
 
-        // Conversely, the new SHA isn't in the clone yet (we broke origin
-        // before fetching), so even though no fetch happens, rev-parse
-        // simply fails — confirming the SHA path doesn't try to fetch.
+        // The new SHA from upstream is not in the clone and origin is broken,
+        // so both local rev-parse and fetch fail.  The error message should
+        // identify the ref and mention both attempts.
         let err = resolve_commit(&clone, &new_sha).unwrap_err();
-        assert!(format!("{err}").contains("rev-parse"));
+        let msg = format!("{err}");
+        assert!(
+            msg.contains(&new_sha),
+            "error should name the missing SHA; got: {msg}"
+        );
+        assert!(
+            msg.contains("cannot resolve ref"),
+            "error should use the standard prefix; got: {msg}"
+        );
     }
 
+    /// Verify that resolving a ref that exists neither locally nor on origin
+    /// produces a clear error message naming the ref and the repo (#142).
     #[test]
-    fn resolve_commit_propagates_missing_remote_ref_error() {
+    fn resolve_commit_fails_clearly_on_nonexistent_ref() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (_source, clone) = source_and_clone(tmp.path());
 
         let err = resolve_commit(&clone, "no-such-branch-xyz").unwrap_err();
         let msg = format!("{err}");
-        // git's exact wording across versions: "couldn't find remote
-        // ref" — capture verbatim and propagate.
+        // The new error format names the ref and the repo, and describes
+        // which resolution attempts were made.
         assert!(
-            msg.contains("couldn't find remote ref") || msg.contains("Couldn't find remote ref"),
-            "expected upstream's missing-ref error, got: {msg}"
+            msg.contains("no-such-branch-xyz"),
+            "error should name the bad ref; got: {msg}"
+        );
+        assert!(
+            msg.contains("cannot resolve ref"),
+            "error should use the standard 'cannot resolve ref' prefix; got: {msg}"
         );
     }
 
-    // The SKIP_FETCH_ENV override is exercised end-to-end by council's
-    // real_repos tests, which drive resolve_commit through
-    // `build_repo_ref` against a freshly `git init`'d repo (no origin).
-    // We don't unit-test it here because env vars are process-global
-    // and would race against the parallel resolve_commit tests above.
+    // The SKIP_FETCH_ENV constant is kept for backward compatibility but is
+    // no longer read by resolve_commit (which now uses local-first resolution).
+    // Council-skookum tests that set CLONE_POOL_SKIP_FETCH=1 will still compile
+    // and the env var is a harmless no-op under the new logic.
 }
