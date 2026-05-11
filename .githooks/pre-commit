@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
-# Pre-commit hook — fast checks (formatting, build, clippy).
+# Pre-commit hook — branch policy + fast quality checks.
 # Heavier tests run in pre-push (see .githooks/pre-push).
 #
 # Enable per-repo via: git config core.hooksPath .githooks
 # Skip ad-hoc via:    git commit --no-verify
 set -euo pipefail
+
+# Branch policy: no direct commits to mainline. Use a feature branch.
+branch="$(git rev-parse --abbrev-ref HEAD)"
+if [ "$branch" = "master" ] || [ "$branch" = "main" ]; then
+    echo ""
+    echo "ERROR: Direct commits to $branch are forbidden."
+    echo ""
+    echo "Use a worktree and PR instead."
+    echo ""
+    exit 1
+fi
 
 echo "→ cargo fmt --all -- --check"
 cargo fmt --all -- --check
