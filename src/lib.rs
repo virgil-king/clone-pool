@@ -332,11 +332,7 @@ pub fn allocate(
             // including the specific SHA we need.
             run_git(
                 dest,
-                &[
-                    "fetch",
-                    retain_repo_str,
-                    "+refs/retained/*:refs/retained/*",
-                ],
+                &["fetch", retain_repo_str, "+refs/retained/*:refs/retained/*"],
             )?;
             reset_to(dest, base_commit)
         })() {
@@ -766,7 +762,13 @@ mod tests {
         let pool_clones_dir = tmp.path().join("pool");
         fs::create_dir_all(&pool_clones_dir).unwrap();
 
-        retain_commits(&clone, &pool_clones_dir, "test-ns", std::slice::from_ref(&sha)).unwrap();
+        retain_commits(
+            &clone,
+            &pool_clones_dir,
+            "test-ns",
+            std::slice::from_ref(&sha),
+        )
+        .unwrap();
 
         let retain_repo = pool_clones_dir.join(".retained.git");
         assert!(retain_repo.exists(), "bare retain repo should be created");
@@ -786,9 +788,21 @@ mod tests {
         let pool_clones_dir = tmp.path().join("pool");
         fs::create_dir_all(&pool_clones_dir).unwrap();
 
-        retain_commits(&clone, &pool_clones_dir, "test-ns", std::slice::from_ref(&sha)).unwrap();
+        retain_commits(
+            &clone,
+            &pool_clones_dir,
+            "test-ns",
+            std::slice::from_ref(&sha),
+        )
+        .unwrap();
         // Second call must not error and must leave the SHA reachable.
-        retain_commits(&clone, &pool_clones_dir, "test-ns", std::slice::from_ref(&sha)).unwrap();
+        retain_commits(
+            &clone,
+            &pool_clones_dir,
+            "test-ns",
+            std::slice::from_ref(&sha),
+        )
+        .unwrap();
 
         let retain_repo = pool_clones_dir.join(".retained.git");
         assert!(has_commit(&retain_repo, &sha).unwrap());
@@ -1439,9 +1453,7 @@ mod tests {
         // Too short to be a valid abbreviated SHA.
         assert!(is_moving_ref("abc"));
         // Too long (more than 40 hex chars) — not a SHA.
-        assert!(is_moving_ref(
-            "0123456789abcdef0123456789abcdef0123456789a"
-        ));
+        assert!(is_moving_ref("0123456789abcdef0123456789abcdef0123456789a"));
         // Hex-looking but contains a non-hex char.
         assert!(is_moving_ref("abcdefg"));
     }

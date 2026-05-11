@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Pre-push hook — full test suite. Slower than pre-commit; runs once per push.
+#
+# Enable per-repo via: git config core.hooksPath .githooks
+# Skip ad-hoc via:    git push --no-verify
+set -euo pipefail
+
+echo "→ cargo test --no-fail-fast (this can take a few minutes)"
+cargo test --no-fail-fast --quiet
+
+echo "✓ pre-push checks passed"

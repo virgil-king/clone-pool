@@ -14,7 +14,11 @@ use std::process::Command;
 use tempfile::tempdir;
 
 fn run_git(dir: &std::path::Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "git {args:?} failed: {}",
@@ -78,8 +82,8 @@ fn resolve_commit_resolves_full_sha_in_local_only_repo() {
     let expected_sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
 
     // Resolving by full SHA must work without an origin.
-    let resolved = resolve_commit(repo, &expected_sha)
-        .expect("full SHA must resolve in local-only repo");
+    let resolved =
+        resolve_commit(repo, &expected_sha).expect("full SHA must resolve in local-only repo");
     assert_eq!(resolved, expected_sha);
 }
 

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Pre-commit hook — fast checks (formatting, build, clippy).
+# Heavier tests run in pre-push (see .githooks/pre-push).
+#
+# Enable per-repo via: git config core.hooksPath .githooks
+# Skip ad-hoc via:    git commit --no-verify
+set -euo pipefail
+
+echo "→ cargo fmt --all -- --check"
+cargo fmt --all -- --check
+
+echo "→ cargo build --all-targets"
+cargo build --all-targets --quiet
+
+echo "→ cargo clippy --all-targets -- -D warnings"
+cargo clippy --all-targets --quiet -- -D warnings
+
+echo "✓ pre-commit checks passed"
