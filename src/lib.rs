@@ -80,12 +80,39 @@ pub fn is_clean(dir: &Path) -> io::Result<bool> {
 }
 
 /// Check if a commit exists in a repo.
+///
+/// Shells out to `git cat-file -e <commit>`. Exit semantics:
+/// - exit 0 → `Ok(true)` (commit is present)
+/// - exit 1 → `Ok(false)` (commit is genuinely absent from the object DB)
+/// - any other non-success exit (e.g., not a git repo, permissions, signal) →
+///   `Err(io::Error)` so callers can distinguish "absent" from "the probe
+///   itself failed".
+/// - fork/exec failure → `Err(io::Error)` via the `?` on `Command::output`.
+///
+/// Callers that intentionally want best-effort "treat any failure as absent"
+/// semantics may apply `.unwrap_or(false)`; callers that need the retention
+/// contract to fail loudly on a transient probe failure should use `?`.
 pub fn has_commit(dir: &Path, commit: &str) -> io::Result<bool> {
     let output = Command::new("git")
-        .args(["cat-file", "-t", commit])
+        .args(["cat-file", "-e", commit])
         .current_dir(dir)
         .output()?;
-    Ok(output.status.success())
+    if output.status.success() {
+        return Ok(true);
+    }
+    // `git cat-file -e` exits 1 for "object does not exist" — that's a
+    // genuine absence, not a probe failure. Anything else (typically 128 for
+    // "not a git repository", or a signal) is an environmental error we
+    // refuse to silently collapse into "absent".
+    if output.status.code() == Some(1) {
+        return Ok(false);
+    }
+    Err(io::Error::other(format!(
+        "git cat-file -e {commit} in {} failed: status={:?} stderr={}",
+        dir.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
 }
 
 /// Environment variable that previously suppressed the per-acquisition fetch
@@ -503,8 +530,14 @@ pub fn retain_commits(
             continue;
         }
         // Skip if the SHA doesn't exist in the source clone — don't fail the
-        // release path on a stale retain list.
-        if !has_commit(clone_dir, sha).unwrap_or(false) {
+        // release path on a stale retain list. We use `?` here (rather than
+        // `.unwrap_or(false)` as elsewhere) because the retention contract
+        // requires that a transient probe failure surfaces: collapsing a
+        // fork/exec error or a "not a git repo" outcome into "absent" would
+        // silently skip retaining a SHA that may then be GC'd before the
+        // next call. Genuine absence (exit 1) still returns `Ok(false)`
+        // and is handled by the `continue` below.
+        if !has_commit(clone_dir, sha)? {
             continue;
         }
         // Push the commit object from `clone_dir` into the bare retain repo,
@@ -848,6 +881,86 @@ mod tests {
 
         // Empty list shouldn't even create the retain repo (no need yet).
         assert!(!pool_clones_dir.join(".retained.git").exists());
+    }
+
+    /// Regression for task #161 (audit finding A1): a probe failure on
+    /// `has_commit(clone_dir, sha)` from inside `retain_commits` must
+    /// surface as an `Err`, not be silently collapsed into "SHA absent".
+    /// Otherwise the retention contract is broken: the SHA is dropped
+    /// from the retain set and may be GC'd before the next call.
+    ///
+    /// We exercise the path by pointing `clone_dir` at a path that exists
+    /// but is NOT a git repository. `git cat-file -e <sha>` against a
+    /// non-repo exits 128 (not 1), which `has_commit` now distinguishes
+    /// from "absent" and returns as an `io::Error`. The error must
+    /// propagate up through `retain_commits`.
+    #[test]
+    fn retain_commits_propagates_has_commit_io_error_on_clone_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // `clone_dir` exists but is deliberately NOT a git repository, so
+        // `has_commit` will fail with a non-1 exit (typically 128, "not a
+        // git repository"). Under the pre-fix code this fell into
+        // `.unwrap_or(false)` and the SHA was silently skipped.
+        let not_a_repo = tmp.path().join("not-a-repo");
+        fs::create_dir_all(&not_a_repo).unwrap();
+
+        let pool_clones_dir = tmp.path().join("pool");
+        fs::create_dir_all(&pool_clones_dir).unwrap();
+
+        // Sanity-check: confirm the underlying probe really does return
+        // Err for this path, so the test is exercising the intended code
+        // path rather than e.g. an exit-1 "absent" case.
+        let probe = has_commit(&not_a_repo, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+        assert!(
+            probe.is_err(),
+            "test precondition: has_commit against a non-repo should Err, got {:?}",
+            probe
+        );
+
+        let sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        let result = retain_commits(
+            &not_a_repo,
+            &pool_clones_dir,
+            "test-ns",
+            std::slice::from_ref(&sha),
+        );
+
+        assert!(
+            result.is_err(),
+            "retain_commits must propagate has_commit IO error, got Ok"
+        );
+    }
+
+    /// Companion to the above: a genuine "SHA absent from a valid repo"
+    /// must STILL be silently skipped. The fix to A1 only tightened
+    /// probe-failure handling; the best-effort behavior for stale retain
+    /// lists (also exercised by `retain_commits_skips_missing_shas_gracefully`)
+    /// must remain intact. This guards against accidentally turning an
+    /// exit-1 absence into an Err.
+    #[test]
+    fn retain_commits_still_skips_genuinely_absent_sha() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let pool_clones_dir = tmp.path().join("pool");
+        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let stale = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+
+        retain_commits(
+            &clone,
+            &pool_clones_dir,
+            "test-ns",
+            std::slice::from_ref(&stale),
+        )
+        .expect("genuine SHA absence must remain a silent skip, not an Err");
+
+        // The stale SHA should not have been pushed into the retain repo.
+        let retain_repo = pool_clones_dir.join(".retained.git");
+        if retain_repo.exists() {
+            assert!(!has_commit(&retain_repo, &stale).unwrap());
+        }
     }
 
     /// Verify that `allocate` finds a retained SHA in `.retained.git` and
