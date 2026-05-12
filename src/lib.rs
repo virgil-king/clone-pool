@@ -47,8 +47,10 @@ fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(
-            "git {:?} failed: {}",
-            args, stderr
+            "git {:?} in {} failed: {}",
+            args,
+            dir.display(),
+            stderr
         )));
     }
     Ok(())
@@ -59,8 +61,10 @@ fn git_output(dir: &Path, args: &[&str]) -> io::Result<String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(
-            "git {:?} failed: {}",
-            args, stderr
+            "git {:?} in {} failed: {}",
+            args,
+            dir.display(),
+            stderr
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -278,6 +282,16 @@ pub fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Res
 ///
 /// The template must already exist. For first-time template creation use
 /// `ensure_pool_branch`.
+///
+/// **Guarantees presence, not currency.** This function only fetches from
+/// `origin` when `branch` is *missing locally*. If the branch is already
+/// present in the local template but `origin` has advanced, no fetch
+/// happens and the returned SHA may be stale relative to the upstream
+/// tip. Callers needing a current tip should explicitly refresh before
+/// calling (e.g. via `ensure_pool_branch`, which also returns the local
+/// resolution but is documented to update an existing template's branch
+/// pointer, or by issuing a `git fetch` themselves). See audit finding
+/// A2 in `docs/design/error-handling-audit.md` (#143).
 pub fn ensure_branch(pool_template: &Path, branch: &str) -> io::Result<String> {
     let check = Command::new("git")
         .args(["rev-parse", "--verify", branch])
