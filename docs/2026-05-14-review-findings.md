@@ -12,19 +12,76 @@ Status legend: `[ ]` todo · `[~]` in progress · `[x]` done · `[?]` needs deci
 
 ---
 
+## Audit note (2026-05-14, post-review)
+
+After the initial review, an audit of unmerged remote branches turned up
+two long-lived feature branches with substantive work, plus two
+already-superseded branches:
+
+- `origin/anchor-check` (8e9e216, April 24) — implements pool-anchor /
+  misrouted-release defense. **Directly addresses original review
+  finding #4** ("release doesn't validate clone matches pool"); the
+  finding was wrong to say the logic was absent. Rebased + merged as
+  C0 below.
+- `origin/persistence-v1` (b8999cf, April 18) — JSON-tracked
+  allocations with `reclaim_orphans` for crash recovery (15 tests).
+  **Obsoletes the originally-proposed C7** (quarantine half-prepared
+  dests). Rebased + merged as C-persist below.
+- `origin/chore-158-branch-check`, `origin/feat-192-clone-pool-cleanup` —
+  both fully superseded by content already on `main`. Local-tracking
+  refs deleted.
+
+---
+
+## Phase 0 — Reviving unmerged feature branches
+
+### [ ] C0. Rebase `origin/anchor-check` onto main
+
+The anchor-commit check from 8e9e216: `<name>-clones/.anchor` records
+the template HEAD on first allocate; `release` rejects clones that
+don't contain the anchor (i.e. were misrouted from a different repo).
+Adds public helpers `read_pool_anchor` / `write_pool_anchor`.
+
+**Action.** Rebase onto current `main` (which has advanced 10 commits:
+retain-repo machinery, has_commit IO error handling, local-first
+resolve_commit, dead-API cleanup). Conflicts expected around the
+`allocate`/`release` lock + prepare_clone region. Run the full test
+suite. Review pass before merging.
+
+**Risk.** Medium — conflict resolution touches the hottest functions
+in the crate.
+
+### [ ] C-persist. Rebase `origin/persistence-v1` onto main
+
+From b8999cf: per-allocation JSON records under `<name>-allocated/`,
+`reclaim_orphans` for crashed-PID recovery, `is_process_alive`
+helper. 15 tests. Adds `serde` + `serde_json` deps (approved on
+2026-05-14).
+
+**Action.** Rebase onto post-C0 `main`. Conflicts expected at the
+same `allocate`/`release` site as C0 (both branches touch the same
+lock-held region). Run tests; review pass; merge.
+
+**Risk.** Medium-high — largest single rebase in the plan; 636 lines;
+new deps must build cleanly under clippy's strict mode.
+
+---
+
 ## Phase 1 — Safe, scoped fixes
 
-### [ ] C1. Remove dead public API
+### [x] C1. Remove dead public API — `cdefb74`
 
-`is_moving_ref` (src/lib.rs:149) is `pub` and unit-tested but no longer
+`is_moving_ref` (src/lib.rs:149) was `pub` and unit-tested but no longer
 called by `resolve_commit` since the local-first refactor (#142).
-`SKIP_FETCH_ENV` (src/lib.rs:135) is `#[deprecated]` and unread.
+`SKIP_FETCH_ENV` (src/lib.rs:135) was `#[deprecated]` and unread.
 
-**Action.** Delete both items and their tests. Public surface gets
-smaller before another 0.x release locks them in.
+**Action.** Deleted both items, their tests, and a trailing comment
+referencing them.
 
-**Risk.** Low — both items have no in-tree callers; external callers
-get a clean compile error rather than silent misbehavior.
+**Outcome.** 73-line deletion in src/lib.rs. No callers in this crate
+or peer projects `skookum`/`council-skookum`. Stale doc comments in
+council-skookum referencing `CLONE_POOL_SKIP_FETCH` to be cleaned up
+in that repo separately.
 
 ### [ ] C2. Simplify `reset_to`
 
@@ -59,7 +116,14 @@ removes `pool/foo-clones/` — the template itself.
 
 ---
 
-## Phase 2 — Lock handling
+## Phase 2 — Lock handling (sequence after Phase 0)
+
+C4 and C5 both modify the `allocate`/`release` lock contract that C0
+(anchor-check) and C-persist (persistence-v1) also restructure. Defer
+implementation until after both rebases land, then re-survey: the
+intended fixes may already be subsumed, or they may need redesign to
+compose with the JSON-record write that persistence-v1 puts inside
+the lock.
 
 ### [ ] C4. Move lock file out of clones dir
 
@@ -88,7 +152,9 @@ after the rename (or after the take-slot decision in the fresh-clone
 case). Cleanup on failure happens outside the lock.
 
 **Risk.** Medium — concurrency tests must keep passing, including
-the no-slots fallback path.
+the no-slots fallback path. **Note:** persistence-v1 writes a JSON
+allocation record while holding the lock; if that lands first, this
+fix needs to preserve that write under the lock.
 
 ---
 
@@ -114,19 +180,12 @@ pulls every namespace, not just the one the caller needs.
 must keep passing. Add a new test that releasing a retain-fetched
 clone produces a slot without `refs/retained/**`.
 
-### [ ] C7. Restore (or quarantine) failed-allocate slots
+### [~~x~~] ~~C7. Restore (or quarantine) failed-allocate slots~~
 
-`allocate` on `prepare_clone` failure does `remove_dir_all(dest)`
-(src/lib.rs:349, 380). The slot is permanently gone — pool shrinks
-on every transient fetch failure, and if cleanup itself fails the
-slot is in limbo with no error surfaced.
-
-**Action.** Move the half-prepared `dest` into
-`pool_clones_dir/.quarantine/<timestamp>` rather than deleting it.
-Log the path. Operators can inspect and remove manually. Pool
-shrinkage on transient failure stops.
-
-**Risk.** Low–medium — pure additive change to the cleanup path.
+**Dropped.** Subsumed by C-persist (`reclaim_orphans` from
+persistence-v1), which walks crashed PIDs and reclaims their stranded
+clones at startup rather than only on the cleanup-from-failure path.
+A separate quarantine pass would be redundant.
 
 ---
 
@@ -194,7 +253,9 @@ callers can match on `NoSuchTemplate`, `NetworkFailed`,
 
 `clone-pool fsck <pool>`: enumerate slots, verify each is a valid
 git repo, report orphans and quarantine. Worth-it the first time a
-CI runner OOMs mid-allocate.
+CI runner OOMs mid-allocate. **Note:** persistence-v1 (C-persist)
+already provides programmatic `reclaim_orphans`; D5 would expose a
+CLI surface and add deeper integrity probes on top.
 
 ---
 
