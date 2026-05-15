@@ -326,8 +326,7 @@ pub fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Res
 /// tip. Callers needing a current tip should explicitly refresh before
 /// calling (e.g. via `ensure_pool_branch`, which also returns the local
 /// resolution but is documented to update an existing template's branch
-/// pointer, or by issuing a `git fetch` themselves). See audit finding
-/// A2 in `docs/design/error-handling-audit.md` (#143).
+/// pointer, or by issuing a `git fetch` themselves).
 pub fn ensure_branch(repo_dir: &Path, branch: &str) -> io::Result<String> {
     let template = template_dir(repo_dir);
     let check = Command::new("git")
@@ -1100,10 +1099,6 @@ mod tests {
 
     #[test]
     fn retain_commits_copies_objects_into_retain_repo() {
-        // The integration test: a SHA from `clone` should be reachable in
-        // `<pool_clones_dir>/.retained.git/` after `retain_commits` runs.
-        // This test would fail under the original (reversed-fetch) impl
-        // because nothing would actually land in the retain repo.
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let clone = tmp.path().join("clone");
@@ -1176,25 +1171,24 @@ mod tests {
         assert!(!rd.join("retained.git").exists());
     }
 
-    /// Regression for task #161 (audit finding A1): a probe failure on
-    /// `has_commit(clone_dir, sha)` from inside `retain_commits` must
-    /// surface as an `Err`, not be silently collapsed into "SHA absent".
-    /// Otherwise the retention contract is broken: the SHA is dropped
-    /// from the retain set and may be GC'd before the next call.
+    /// A probe failure on `has_commit(clone_dir, sha)` from inside
+    /// `retain_commits` must surface as an `Err`, not be silently
+    /// collapsed into "SHA absent". Otherwise the retention contract
+    /// is broken: the SHA is dropped from the retain set and may be
+    /// GC'd before the next call.
     ///
-    /// We exercise the path by pointing `clone_dir` at a path that exists
-    /// but is NOT a git repository. `git cat-file -e <sha>` against a
-    /// non-repo exits 128 (not 1), which `has_commit` now distinguishes
-    /// from "absent" and returns as an `io::Error`. The error must
-    /// propagate up through `retain_commits`.
+    /// We exercise the path by pointing `clone_dir` at a path that
+    /// exists but is NOT a git repository. `git cat-file -e <sha>`
+    /// against a non-repo exits 128 (not 1), which `has_commit`
+    /// distinguishes from "absent" and returns as an `io::Error`.
+    /// The error must propagate up through `retain_commits`.
     #[test]
     fn retain_commits_propagates_has_commit_io_error_on_clone_dir() {
         let tmp = tempfile::TempDir::new().unwrap();
 
         // `clone_dir` exists but is deliberately NOT a git repository, so
         // `has_commit` will fail with a non-1 exit (typically 128, "not a
-        // git repository"). Under the pre-fix code this fell into
-        // `.unwrap_or(false)` and the SHA was silently skipped.
+        // git repository").
         let not_a_repo = tmp.path().join("not-a-repo");
         fs::create_dir_all(&not_a_repo).unwrap();
 
@@ -1221,11 +1215,11 @@ mod tests {
     }
 
     /// Companion to the above: a genuine "SHA absent from a valid repo"
-    /// must STILL be silently skipped. The fix to A1 only tightened
-    /// probe-failure handling; the best-effort behavior for stale retain
-    /// lists (also exercised by `retain_commits_skips_missing_shas_gracefully`)
-    /// must remain intact. This guards against accidentally turning an
-    /// exit-1 absence into an Err.
+    /// must STILL be silently skipped — the best-effort behavior for
+    /// stale retain lists (also exercised by
+    /// `retain_commits_skips_missing_shas_gracefully`) must remain
+    /// intact. This guards against accidentally turning an exit-1
+    /// absence into an Err.
     #[test]
     fn retain_commits_still_skips_genuinely_absent_sha() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1249,7 +1243,7 @@ mod tests {
     /// Verify that `allocate` finds a retained SHA in `retained.git` and
     /// fetches it into the destination slot, rather than failing with
     /// "fatal: reference is not a tree" when the SHA is absent from the
-    /// template. This test catches Finding #2 (CRITICAL) from review #85.
+    /// template.
     #[test]
     fn allocate_uses_retained_git_for_wip_sha() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1370,14 +1364,14 @@ mod tests {
     }
 
     /// Verify that `drop_retained_refs` is a no-op when the namespace has no
-    /// refs, and also a no-op when `.retained.git` doesn't exist at all.
+    /// refs, and also a no-op when `retained.git` doesn't exist at all.
     #[test]
     fn drop_retained_refs_is_noop_when_empty() {
         let tmp = tempfile::TempDir::new().unwrap();
         let rd = tmp.path().join("pool");
         fs::create_dir_all(&rd).unwrap();
 
-        // No .retained.git at all — should be a no-op.
+        // No retained.git at all — should be a no-op.
         drop_retained_refs(&rd, "pr-99").unwrap();
 
         // Create a retain repo but retain nothing under pr-99.
@@ -1619,7 +1613,7 @@ mod tests {
         assert!(problems.is_empty());
     }
 
-    // --- Tests for new helpers ported from kbtz-council/src/git.rs ---
+    // --- shallow_clone and ensure_pool_branch ---
 
     fn source_url(path: &Path) -> String {
         path.to_str().unwrap().to_string()
@@ -1829,10 +1823,10 @@ mod tests {
         git_output(&work, &["rev-parse", "HEAD"]).unwrap()
     }
 
-    /// With the local-first resolution strategy (#142), `resolve_commit` returns
-    /// the locally-known SHA for a branch that exists in the clone.  The upstream
-    /// may have advanced, but callers that need freshness must pre-fetch
-    /// (e.g. via `ensure_branch` / `ensure_pool_branch`).
+    /// `resolve_commit` returns the locally-known SHA for a branch that
+    /// exists in the clone. The upstream may have advanced, but callers
+    /// that need freshness must pre-fetch (e.g. via `ensure_branch` /
+    /// `ensure_pool_branch`).
     #[test]
     fn resolve_commit_returns_local_sha_when_branch_exists_locally() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1846,10 +1840,9 @@ mod tests {
         let new_sha = advance_source(tmp.path());
         assert_ne!(local_sha, new_sha);
 
-        // resolve_commit resolves from local state — returns the locally-known SHA,
-        // not the upstream's tip.  This is the correct behavior for local-only
-        // repos (fix for #142) and is acceptable for clones because freshness
-        // is the caller's responsibility (e.g. via ensure_branch).
+        // resolve_commit resolves from local state — returns the locally-known
+        // SHA, not the upstream's tip. This is acceptable because freshness is
+        // the caller's responsibility (e.g. via ensure_branch).
         let resolved = resolve_commit(&clone, &branch).unwrap();
         assert_eq!(resolved, local_sha, "expected local SHA, not upstream tip");
     }
@@ -1889,7 +1882,7 @@ mod tests {
     }
 
     /// Verify that resolving a ref that exists neither locally nor on origin
-    /// produces a clear error message naming the ref and the repo (#142).
+    /// produces a clear error message naming the ref and the repo.
     #[test]
     fn resolve_commit_fails_clearly_on_nonexistent_ref() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1897,7 +1890,7 @@ mod tests {
 
         let err = resolve_commit(&clone, "no-such-branch-xyz").unwrap_err();
         let msg = format!("{err}");
-        // The new error format names the ref and the repo, and describes
+        // The error format names the ref and the repo, and describes
         // which resolution attempts were made.
         assert!(
             msg.contains("no-such-branch-xyz"),
@@ -2363,5 +2356,44 @@ mod tests {
         assert_eq!(reclaimed, n as usize);
         // One live record after the dust settles.
         assert_eq!(count_records(&allocated_dir(&rd)), 1);
+    }
+
+    /// `clean_clones` removes only `<repo_dir>/clones/`. The anchor, lock,
+    /// allocated records, and retain repo must all survive — they are
+    /// per-pool state, not per-slot state.
+    #[test]
+    fn clean_clones_preserves_sibling_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "myrepo", &source);
+        let commit = head_commit(&template_dir(&rd));
+
+        // Populate every piece of per-repo state.
+        let dest = tmp.path().join("session");
+        allocate(&rd, &dest, &commit).unwrap();
+        // Retain a commit so retained.git exists.
+        retain_commits(&dest, &rd, "ns", std::slice::from_ref(&commit)).unwrap();
+        release(&dest, &rd).unwrap();
+        // After release we have: anchor, lock, retained.git, clones/0,
+        // and an empty allocated/.
+        assert!(rd.join("anchor").exists());
+        assert!(rd.join("lock").exists());
+        assert!(rd.join("retained.git").exists());
+        assert!(clones_dir(&rd).join("0").exists());
+        assert!(allocated_dir(&rd).exists());
+
+        clean_clones(&rd).unwrap();
+
+        // Slots gone.
+        assert!(!clones_dir(&rd).exists(), "clones dir should be wiped");
+        // Everything else still there.
+        assert!(rd.join("anchor").exists(), "anchor must survive clean");
+        assert!(rd.join("lock").exists(), "lock must survive clean");
+        assert!(
+            rd.join("retained.git").exists(),
+            "retained.git must survive clean"
+        );
+        assert!(allocated_dir(&rd).exists(), "allocated/ must survive clean");
+        assert!(template_dir(&rd).exists(), "template must survive clean");
     }
 }

@@ -1,13 +1,7 @@
-//! Regression for #142: resolve_commit must succeed against repos with no
-//! origin remote, provided the ref exists locally.
-//!
-//! Before the fix, `resolve_commit` unconditionally ran `git fetch origin
-//! <ref>` for any moving ref (branch name, tag, HEAD).  On local-only repos
-//! (no origin remote configured) the fetch fails immediately, making it
-//! impossible to resolve even fully-local refs.
-//!
-//! The fix: attempt local `rev-parse --verify` first; only fall back to a
-//! fetch when local resolution fails.
+//! `resolve_commit` must succeed against repos with no origin remote,
+//! provided the ref exists locally. It attempts local
+//! `rev-parse --verify` first and only falls back to a fetch from
+//! origin when local resolution fails.
 
 use clone_pool::resolve_commit;
 use std::process::Command;
