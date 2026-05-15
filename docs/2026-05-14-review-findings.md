@@ -85,17 +85,18 @@ or peer projects `skookum`/`council-skookum`. Stale doc comments in
 council-skookum referencing `CLONE_POOL_SKIP_FETCH` to be cleaned up
 in that repo separately.
 
-### [ ] C2. Simplify `reset_to`
+### [~~x~~] ~~C2. Simplify `reset_to`~~
 
-`reset_to` (src/lib.rs:240) runs `checkout --detach <c>` followed by
-`reset --hard <c>`. The second command achieves the final position
-from any starting state; the first is redundant work.
-
-**Action.** Drop the `checkout --detach` step, keep `reset --hard` +
-`clean -fdx`. Adjust the docstring.
-
-**Risk.** Low — `reset_to_checks_out_commit` test (src/lib.rs:1132)
-still covers the final state.
+**Dropped on closer inspection.** The plan claimed
+`checkout --detach <c>` and `reset --hard <c>` were redundant. They
+are not: `checkout --detach` puts HEAD in detached mode before the
+move, which is the load-bearing step. Without it, a bare
+`reset --hard <c>` rewrites whichever branch HEAD is currently on
+(e.g. `main`) to `<c>`, silently mutating branch metadata that the
+next slot user will inherit. The two ops cooperate, they don't
+duplicate. `reset --hard` after `checkout --detach` is technically
+redundant in the happy path but cheap defensive coverage if the slot
+arrives non-clean for any reason.
 
 ### [ ] C3. Fix `clean --all` template-wipe bug
 
