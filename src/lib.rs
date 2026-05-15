@@ -119,43 +119,6 @@ pub fn has_commit(dir: &Path, commit: &str) -> io::Result<bool> {
     )))
 }
 
-/// Environment variable that previously suppressed the per-acquisition fetch
-/// in `resolve_commit`.  The variable is **no longer read** by this crate —
-/// `resolve_commit` now tries local resolution first, which automatically
-/// handles local-only repos without requiring callers to set an env var.
-///
-/// The constant is kept for backward compatibility: callers that set it (e.g.
-/// existing council-skookum test suites) will still compile without changes,
-/// and setting the variable is now a harmless no-op.
-#[deprecated(
-    since = "0.2.0",
-    note = "resolve_commit now resolves locally first; CLONE_POOL_SKIP_FETCH is \
-            no longer read and has no effect. Remove references to this constant."
-)]
-pub const SKIP_FETCH_ENV: &str = "CLONE_POOL_SKIP_FETCH";
-
-/// Returns true when `revspec` should be treated as a *moving* ref —
-/// branch name, tag, `HEAD`, `refs/heads/X`, `master@{upstream}`, etc. —
-/// i.e. the kind whose tip can advance on the upstream and therefore
-/// needs a fetch before resolution. Returns false only for things that
-/// look like a fixed commit SHA.
-///
-/// Heuristic: a revspec is treated as an immutable SHA iff it consists
-/// of 7..=40 lowercase hex characters. Everything else — including
-/// ambiguous cases like tags, which can technically be force-updated —
-/// is "moving". This is conservative: a redundant fetch on an immutable
-/// name costs one local round-trip; missing a fetch on a moving name
-/// leaves the pool silently stale.
-pub fn is_moving_ref(revspec: &str) -> bool {
-    let len = revspec.len();
-    if !(7..=40).contains(&len) {
-        return true;
-    }
-    !revspec
-        .bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// Resolve a ref (branch name, tag, `HEAD`, full or abbreviated SHA,
 /// etc.) to a commit SHA in `dir`.
 ///
@@ -1554,37 +1517,6 @@ mod tests {
         assert!(take_free_slot(&cd, "deadbeef").unwrap().is_none());
     }
 
-    // --- is_moving_ref classification ---
-
-    #[test]
-    fn is_moving_ref_classifies_sha_as_immutable() {
-        // Full 40-char SHA.
-        assert!(!is_moving_ref("0123456789abcdef0123456789abcdef01234567"));
-        // Abbreviated 7-char SHA — git's minimum unique prefix.
-        assert!(!is_moving_ref("abcdef0"));
-        // 12-char abbreviated SHA.
-        assert!(!is_moving_ref("0123456789ab"));
-    }
-
-    #[test]
-    fn is_moving_ref_classifies_branches_and_refs_as_moving() {
-        assert!(is_moving_ref("dev"));
-        assert!(is_moving_ref("main"));
-        assert!(is_moving_ref("HEAD"));
-        assert!(is_moving_ref("refs/heads/feature"));
-        assert!(is_moving_ref("master@{upstream}"));
-        // Tags are treated as moving (lightweight tags can be force-updated).
-        assert!(is_moving_ref("v1.2.3"));
-        // Mixed-case (uppercase) hex isn't recognized as a SHA.
-        assert!(is_moving_ref("ABCDEF0"));
-        // Too short to be a valid abbreviated SHA.
-        assert!(is_moving_ref("abc"));
-        // Too long (more than 40 hex chars) — not a SHA.
-        assert!(is_moving_ref("0123456789abcdef0123456789abcdef0123456789a"));
-        // Hex-looking but contains a non-hex char.
-        assert!(is_moving_ref("abcdefg"));
-    }
-
     // --- resolve_commit fetch behavior ---
 
     /// Set up a source repo plus a clone of it, return both paths.
@@ -1687,9 +1619,4 @@ mod tests {
             "error should use the standard 'cannot resolve ref' prefix; got: {msg}"
         );
     }
-
-    // The SKIP_FETCH_ENV constant is kept for backward compatibility but is
-    // no longer read by resolve_commit (which now uses local-first resolution).
-    // Council-skookum tests that set CLONE_POOL_SKIP_FETCH=1 will still compile
-    // and the env var is a harmless no-op under the new logic.
 }
