@@ -35,35 +35,37 @@ already-superseded branches:
 
 ## Phase 0 — Reviving unmerged feature branches
 
-### [ ] C0. Rebase `origin/anchor-check` onto main
+### [x] C0. Rebase `origin/anchor-check` onto main — `ed1e0c2`
 
-The anchor-commit check from 8e9e216: `<name>-clones/.anchor` records
-the template HEAD on first allocate; `release` rejects clones that
-don't contain the anchor (i.e. were misrouted from a different repo).
-Adds public helpers `read_pool_anchor` / `write_pool_anchor`.
+Pool-anchor / misrouted-release defense. `<name>-clones/.anchor`
+records the template HEAD on first allocate; `release` rejects clones
+that don't contain the anchor. Adds public `read_pool_anchor` /
+`write_pool_anchor`.
 
-**Action.** Rebase onto current `main` (which has advanced 10 commits:
-retain-repo machinery, has_commit IO error handling, local-first
-resolve_commit, dead-API cleanup). Conflicts expected around the
-`allocate`/`release` lock + prepare_clone region. Run the full test
-suite. Review pass before merging.
+**Outcome.** Rebased 8e9e216 onto current `main`. Single conflict at
+the end of the test module (both sides appended tests) — resolved by
+keeping both blocks. 168 lines + 4 tests. All 41 tests pass.
+Reviewer flagged a tiny TOCTOU in `release` (anchor read outside
+lock) — captured as follow-up. No peer callers of the new API.
 
-**Risk.** Medium — conflict resolution touches the hottest functions
-in the crate.
+### [x] C-persist. Rebase `origin/persistence-v1` onto main — `f38904c`
 
-### [ ] C-persist. Rebase `origin/persistence-v1` onto main
+Allocation tracking + `reclaim_orphans`. Per-allocation JSON records
+under `<name>-allocated/<slot_id>.json` written under the pool lock;
+`reclaim_orphans` walks records whose PID is dead (via
+`/proc/<pid>`) and force-recycles their stranded clones. Adds
+`serde` + `serde_json`.
 
-From b8999cf: per-allocation JSON records under `<name>-allocated/`,
-`reclaim_orphans` for crashed-PID recovery, `is_process_alive`
-helper. 15 tests. Adds `serde` + `serde_json` deps (approved on
-2026-05-14).
-
-**Action.** Rebase onto post-C0 `main`. Conflicts expected at the
-same `allocate`/`release` site as C0 (both branches touch the same
-lock-held region). Run tests; review pass; merge.
-
-**Risk.** Medium-high — largest single rebase in the plan; 636 lines;
-new deps must build cleanly under clippy's strict mode.
+**Outcome.** Rebased b8999cf onto post-C0 `main`. Five conflicts:
+one in `allocate` (restructured the three-arm cascade to fall
+through to a trailing `write_allocation_record`), four interleaved
+in the test module (resolved by reverting conflicts to ours-side,
+then appending persist-v1's pure additions verbatim before the
+module's closing brace). 656 insertions / 37 deletions, 15 new
+tests. All 56 tests pass. Reviewer flagged two non-blocking nits
+(`reclaim_orphans` count semantics for phantom-record purges;
+half-prepared dest leak window between `clone_local` and
+`write_allocation_record`) — captured as follow-up. No peer callers.
 
 ---
 
