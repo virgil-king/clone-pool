@@ -1,0 +1,214 @@
+# clone-pool — review findings & execution plan
+
+Date: 2026-05-14
+Status: in-progress
+
+Outcome of the codebase review conducted on 2026-05-14. Each item below
+is sized to a single commit. Phases group related work; commits within
+a phase ship one at a time, each with its own review pass before merging
+to `main`.
+
+Status legend: `[ ]` todo · `[~]` in progress · `[x]` done · `[?]` needs decision
+
+---
+
+## Phase 1 — Safe, scoped fixes
+
+### [ ] C1. Remove dead public API
+
+`is_moving_ref` (src/lib.rs:149) is `pub` and unit-tested but no longer
+called by `resolve_commit` since the local-first refactor (#142).
+`SKIP_FETCH_ENV` (src/lib.rs:135) is `#[deprecated]` and unread.
+
+**Action.** Delete both items and their tests. Public surface gets
+smaller before another 0.x release locks them in.
+
+**Risk.** Low — both items have no in-tree callers; external callers
+get a clean compile error rather than silent misbehavior.
+
+### [ ] C2. Simplify `reset_to`
+
+`reset_to` (src/lib.rs:240) runs `checkout --detach <c>` followed by
+`reset --hard <c>`. The second command achieves the final position
+from any starting state; the first is redundant work.
+
+**Action.** Drop the `checkout --detach` step, keep `reset --hard` +
+`clean -fdx`. Adjust the docstring.
+
+**Risk.** Low — `reset_to_checks_out_commit` test (src/lib.rs:1132)
+still covers the final state.
+
+### [ ] C3. Fix `clean --all` template-wipe bug
+
+`cmd_clean` with no name (src/main.rs:269) strips `-clones` from every
+pool entry and treats the prefix as a repo name. If a user names a
+template `foo-clones`, stripping yields `foo` and `clean_clones`
+removes `pool/foo-clones/` — the template itself.
+
+**Action.**
+
+1. In `cmd_add` (src/main.rs:141), reject template names ending in
+   `-clones`. Forward-only protection.
+2. In `cmd_clean`'s `None` branch, only treat a `-clones`-suffixed
+   entry as a slot dir if `pool/<stripped>` exists as a sibling.
+3. Add a regression test: create `pool/foo-clones/` as a template,
+   `pool/foo-clones-clones/0/` as its slot, run `cmd_clean`, assert
+   template survives.
+
+**Risk.** Low. Edge case but the failure mode is silent data loss.
+
+---
+
+## Phase 2 — Lock handling
+
+### [ ] C4. Move lock file out of clones dir
+
+`clean_clones` (src/lib.rs:463) holds the per-repo lock then deletes
+the directory containing the lock file. POSIX-legal but the next
+allocator creates a new `.lock` at the same path and doesn't
+synchronize with the still-holding clean.
+
+**Action.** Store the lock at `pool_dir/.locks/<name>.lock` (or
+similar) outside the slot dir so it survives `clean_clones`. Update
+`PoolLock::acquire` signature to take `pool_dir + name` rather than
+`pool_clones_dir`.
+
+**Risk.** Medium — touches every call site of `PoolLock::acquire`.
+Concurrency tests must keep passing.
+
+### [ ] C5. Shorten lock holding time in `allocate`
+
+`allocate` (src/lib.rs:339) holds the exclusive flock for the slot
+scan, the rename, *and* the post-rename `prepare_clone` (fetch +
+reset + clean) or full fresh clone. Only scan-and-rename needs the
+lock; the rest runs on a path no longer in the pool.
+
+**Action.** Restructure so the lock guard is dropped immediately
+after the rename (or after the take-slot decision in the fresh-clone
+case). Cleanup on failure happens outside the lock.
+
+**Risk.** Medium — concurrency tests must keep passing, including
+the no-slots fallback path.
+
+---
+
+## Phase 3 — Retain-repo correctness
+
+### [ ] C6. Stop leaking retained refs into recycled slots
+
+`allocate`'s retain-repo path (src/lib.rs:370) fetches
+`+refs/retained/*:refs/retained/*` into `dest`. After the user
+releases that clone, those refs end up in the recycled slot and
+survive into future allocations of unrelated jobs. The wildcard also
+pulls every namespace, not just the one the caller needs.
+
+**Action.** Two-part:
+
+1. Fetch only the specific SHA (`git fetch <retain> <sha>`) rather
+   than every retained ref, into a one-shot ref like
+   `refs/retained-fetched/HEAD` or directly resolve via FETCH_HEAD.
+2. In `release`, strip `refs/retained/**` before recycling, so even
+   if a future code path adds retained refs they don't leak.
+
+**Risk.** Medium — the `allocate_uses_retained_git_for_wip_sha` test
+must keep passing. Add a new test that releasing a retain-fetched
+clone produces a slot without `refs/retained/**`.
+
+### [ ] C7. Restore (or quarantine) failed-allocate slots
+
+`allocate` on `prepare_clone` failure does `remove_dir_all(dest)`
+(src/lib.rs:349, 380). The slot is permanently gone — pool shrinks
+on every transient fetch failure, and if cleanup itself fails the
+slot is in limbo with no error surfaced.
+
+**Action.** Move the half-prepared `dest` into
+`pool_clones_dir/.quarantine/<timestamp>` rather than deleting it.
+Log the path. Operators can inspect and remove manually. Pool
+shrinkage on transient failure stops.
+
+**Risk.** Low–medium — pure additive change to the cleanup path.
+
+---
+
+## Phase 4 — Documentation
+
+### [ ] C8. README updates
+
+The README is silent on three things callers should know about:
+
+1. `retain_commits` / `drop_retained_refs` — substantive library
+   surface, no mention.
+2. Unbounded slot growth — pool grows on every release; `clean` is
+   the only cap.
+3. `resolve_commit` returns local SHAs — the library example uses
+   `ensure_pool_branch` which can return stale, and a reader would
+   reasonably expect the upstream tip.
+
+**Action.** Three short README sections.
+
+### [ ] C9. Design-doc follow-up
+
+`docs/2026-04-14-clone-pool-design.md` claims verbatim extraction
+from a kbtz commit but the `.retained.git` machinery landed later.
+
+**Action.** Add a short companion doc `docs/2026-05-14-retained-objects.md`
+covering the retain-repo design, namespace semantics, and the
+allocate/release leakage gotcha addressed by C6.
+
+---
+
+## Phase 5 — Decision-required (deferred)
+
+These items need a design call from the user before implementation.
+
+### [?] D1. `resolve_commit` freshness semantics
+
+`ensure_pool_branch` only fetches when the branch is *missing*
+locally. Subsequent calls return stale SHAs even though origin may
+have advanced. Options:
+
+- **A.** Rename to `ensure_branch_present` and add a separate
+  `refresh_pool_branch` that always fetches.
+- **B.** Change behavior: always fetch in `ensure_pool_branch`. One
+  extra network round-trip per call.
+- **C.** Add a `refresh: bool` parameter, default false (back-compat).
+
+### [?] D2. `is_clean` vs `has_uncommitted_changes`
+
+Two functions with nearly-identical names disagree on untracked
+files. Options: rename for clarity (`is_pristine` vs
+`has_tracked_changes`), or fold into one with a flag.
+
+### [?] D3. Pool size cap / LRU eviction
+
+`next_slot_index` grows monotonically. Options: max-slots config,
+LRU eviction on release, none (keep current behavior + document).
+
+### [?] D4. Typed errors
+
+Replace `io::Error::other(format!(...))` with a `CloneError` enum so
+callers can match on `NoSuchTemplate`, `NetworkFailed`,
+`DirtyWorkTree`, etc.
+
+### [?] D5. `fsck` / integrity command
+
+`clone-pool fsck <pool>`: enumerate slots, verify each is a valid
+git repo, report orphans and quarantine. Worth-it the first time a
+CI runner OOMs mid-allocate.
+
+---
+
+## Execution protocol
+
+1. One commit per checkbox above. No bundling.
+2. Each commit is built in its own git worktree under
+   `~/clone-pool-wt/<commit-id>/`, on a feature branch named after
+   the commit ID (e.g. `c1-remove-dead-api`).
+3. After implementation, a reviewer agent reads the diff and
+   reports concerns. If clean, the branch is fast-forward-merged
+   into `main` and the worktree is removed. If issues, fix in the
+   same worktree and re-review.
+4. `cargo test` and `cargo clippy -- -D warnings` must pass in the
+   worktree before review starts.
+5. This plan file is updated after each merge: status checkbox
+   flipped, brief commit-hash note appended.
