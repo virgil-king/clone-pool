@@ -1,7 +1,10 @@
 # clone-pool — Design
 
 Date: 2026-04-14
-Status: approved
+Status: approved (pool-layout section superseded by
+`2026-05-15-umbrella-layout.md`; allocation-tracking and pool-anchor
+machinery added later, see `2026-05-14-review-findings.md` C0 /
+C-persist)
 
 ## Summary
 

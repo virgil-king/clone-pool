@@ -19,26 +19,36 @@ directory (usually `~/.cargo/bin/`).
 
 ## Pool layout
 
-A pool directory holds one or more named repos. For each `<name>`:
+A pool directory holds one or more named repos. Each repo's state lives
+under its own umbrella directory `<pool>/<name>/`:
 
 ```
 <pool-dir>/
-├── <name>/           # template (shallow clone from the source URL)
-└── <name>-clones/    # recycled slots, numbered 0, 1, 2, ...
-    ├── .anchor       # commit SHA every released clone must contain
-    ├── 0/
-    ├── 1/
-    └── ...
+└── <name>/
+    ├── template/      # shallow clone from the source URL
+    ├── clones/        # recycled slots, numbered 0, 1, 2, ...
+    │   ├── 0/
+    │   ├── 1/
+    │   └── ...
+    ├── allocated/     # JSON record per live allocation (for crash recovery)
+    ├── retained.git/  # bare retain repo for cross-release commit survival
+    ├── anchor         # commit every released clone must contain
+    └── lock           # flock target for serializing allocate/release/clean
 ```
 
-Allocating a clone moves a slot from `<name>-clones/` to your destination
-path (or fresh-clones from the template if no slots are free) and checks
-out the requested commit. The first allocate writes `.anchor` (the
+Allocating a clone moves a slot from `clones/` to your destination path
+(or fresh-clones from the template if no slots are free) and checks out
+the requested commit. The first allocate writes `anchor` (the
 template's HEAD at that moment); subsequent releases verify the clone
 contains that commit, so a clone misrouted to the wrong pool is rejected
 instead of silently parked as a recycled slot. Releasing then puts the
 clone back as a new numbered slot after verifying there are no tracked
 uncommitted changes.
+
+Pool-level names (the `<name>` directory) carry no naming convention —
+any identifier works. Internal subdirectories (`template/`, `clones/`,
+`allocated/`, `retained.git/`) and files (`anchor`, `lock`) are
+fixed-named; the umbrella keeps them from colliding with sibling repos.
 
 ## Quickstart
 
@@ -78,21 +88,20 @@ Exit codes: `0` success, `1` operation failure, `2` bad arguments.
 ## Library use
 
 ```rust
-use clone_pool::{allocate, clones_dir, ensure_pool_branch, release};
+use clone_pool::{allocate, ensure_pool_branch, release, repo_dir};
 use std::path::Path;
 
 let pool = Path::new("/tmp/mypool");
-let template = pool.join("myrepo");
-let cd = clones_dir(pool, "myrepo");
+let rd = repo_dir(pool, "myrepo");
 
-let sha = ensure_pool_branch(&template, "https://github.com/foo/bar.git", Some("main"))?;
+let sha = ensure_pool_branch(&rd, "https://github.com/foo/bar.git", Some("main"))?;
 
 let session = Path::new("/tmp/work");
-allocate(&cd, &template, session, &sha)?;
+allocate(&rd, session, &sha)?;
 
 // ... use the clone ...
 
-release(session, &cd)?;
+release(session, &rd)?;
 ```
 
 See `src/lib.rs` for the full API and tests.

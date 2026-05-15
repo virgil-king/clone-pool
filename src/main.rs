@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clone_pool::{
-    allocate, clean_clones, clones_dir, discard_changes, ensure_branch, release, resolve_commit,
-    shallow_clone, validate_clones,
+    allocate, clean_clones, clones_dir, discard_changes, ensure_branch, release, repo_dir,
+    resolve_commit, shallow_clone, template_dir, validate_clones,
 };
 
 #[derive(Parser)]
@@ -139,14 +139,15 @@ fn run(cmd: Command) -> Result<(), CliError> {
 }
 
 fn cmd_add(pool_dir: &Path, name: &str, url: &str, branch: Option<&str>) -> Result<(), CliError> {
-    let template = pool_dir.join(name);
+    let rd = repo_dir(pool_dir, name);
+    let template = template_dir(&rd);
     if template.exists() {
         return Err(CliError::Operation(format!(
             "template already exists at {}",
             template.display()
         )));
     }
-    std::fs::create_dir_all(pool_dir)?;
+    std::fs::create_dir_all(&rd)?;
     shallow_clone(url, &template, branch)?;
     let sha = resolve_commit(&template, branch.unwrap_or("HEAD"))?;
     println!("{}", sha);
@@ -154,34 +155,33 @@ fn cmd_add(pool_dir: &Path, name: &str, url: &str, branch: Option<&str>) -> Resu
 }
 
 fn cmd_ensure(pool_dir: &Path, name: &str, branch: &str) -> Result<(), CliError> {
-    let template = pool_dir.join(name);
-    if !template.exists() {
+    let rd = repo_dir(pool_dir, name);
+    if !template_dir(&rd).exists() {
         return Err(CliError::Operation(format!(
             "template does not exist at {} — use `add` first",
-            template.display()
+            template_dir(&rd).display()
         )));
     }
-    let sha = ensure_branch(&template, branch)?;
+    let sha = ensure_branch(&rd, branch)?;
     println!("{}", sha);
     Ok(())
 }
 
 fn cmd_acquire(pool_dir: &Path, name: &str, dest: &Path, commit: &str) -> Result<(), CliError> {
-    let template = pool_dir.join(name);
-    if !template.exists() {
+    let rd = repo_dir(pool_dir, name);
+    if !template_dir(&rd).exists() {
         return Err(CliError::Operation(format!(
             "template does not exist at {} — use `add` first",
-            template.display()
+            template_dir(&rd).display()
         )));
     }
-    let cd = clones_dir(pool_dir, name);
-    allocate(&cd, &template, dest, commit)?;
+    allocate(&rd, dest, commit)?;
     Ok(())
 }
 
 fn cmd_release(clone_dir: &Path, pool_dir: &Path, name: &str) -> Result<(), CliError> {
-    let cd = clones_dir(pool_dir, name);
-    release(clone_dir, &cd)?;
+    let rd = repo_dir(pool_dir, name);
+    release(clone_dir, &rd)?;
     Ok(())
 }
 
@@ -226,33 +226,22 @@ fn cmd_status(pool_dir: &Path) -> Result<(), CliError> {
     let mut entries: Vec<_> = std::fs::read_dir(pool_dir)?
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter(|e| template_dir(&e.path()).exists())
         .collect();
     entries.sort_by_key(|e| e.file_name());
 
-    // Separate templates (no `-clones` suffix) from clones dirs.
-    let template_names: Vec<String> = entries
-        .iter()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.ends_with("-clones") {
-                None
-            } else {
-                Some(name)
-            }
-        })
-        .collect();
-
-    if template_names.is_empty() {
+    if entries.is_empty() {
         println!("(no repos in pool)");
         return Ok(());
     }
 
-    for name in template_names {
-        let template = pool_dir.join(&name);
-        let head = resolve_commit(&template, "HEAD")
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rd = entry.path();
+        let head = resolve_commit(&template_dir(&rd), "HEAD")
             .map(|s| s[..s.len().min(12)].to_string())
             .unwrap_or_else(|_| "(unreadable)".to_string());
-        let cd = clones_dir(pool_dir, &name);
+        let cd = clones_dir(&rd);
         let slots = if cd.exists() {
             std::fs::read_dir(&cd)?
                 .filter_map(|e| e.ok())
@@ -274,13 +263,18 @@ fn cmd_clean(pool_dir: &Path, name: Option<&str>) -> Result<(), CliError> {
         )));
     }
     match name {
-        Some(n) => clean_clones(pool_dir, n)?,
+        Some(n) => clean_clones(&repo_dir(pool_dir, n))?,
         None => {
             for entry in std::fs::read_dir(pool_dir)? {
                 let entry = entry?;
-                let fname = entry.file_name().to_string_lossy().to_string();
-                if let Some(repo_name) = fname.strip_suffix("-clones") {
-                    clean_clones(pool_dir, repo_name)?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let rd = entry.path();
+                // Only operate on real repo dirs (those with a template
+                // subdirectory). Anything else in the pool is ignored.
+                if template_dir(&rd).exists() {
+                    clean_clones(&rd)?;
                 }
             }
         }

@@ -1,19 +1,37 @@
 //! Reusable git clone pool: allocate, release, and validate session clones.
 //!
-//! Manages a pool of recycled git clones stored as numbered slots under a
-//! per-repo directory. The pool is commit-addressed: allocation requires a
-//! base commit ID, and validation checks for specific commit IDs.
+//! Manages a pool of recycled git clones stored under a per-repo umbrella
+//! directory. The pool is commit-addressed: allocation requires a base
+//! commit ID, and validation checks for specific commit IDs.
+//!
+//! # Pool layout
+//!
+//! For each named repo `<name>` in the pool, state lives under a single
+//! umbrella directory `<pool>/<name>/`:
+//!
+//! ```text
+//! pool/
+//! └── <name>/
+//!     ├── template/      # the shallow template repo
+//!     ├── clones/        # numbered recycled slots (0, 1, 2, ...)
+//!     ├── allocated/     # JSON allocation records (one per live alloc)
+//!     ├── retained.git/  # bare retain repo for cross-release object survival
+//!     ├── anchor         # commit every released clone must contain
+//!     └── lock           # flock target for serializing mutators
+//! ```
+//!
+//! The umbrella ensures filenames in the parent pool dir have no semantics:
+//! `<pool>/<name>/` is the only entry for a repo, and `<name>` may be any
+//! identifier with no reserved-suffix collisions.
 //!
 //! # Allocation records
 //!
-//! Alongside the `<repo>-clones/` recycled-slot directory the pool
-//! maintains `<repo>-allocated/`: each live allocation writes a
-//! `<slot_id>.json` record there with `{pid, dest_path, allocated_at,
-//! base_commit}`. `release` removes the record; [`reclaim_orphans`]
-//! walks the directory, finds records whose PID is no longer alive,
-//! force-cleans the stranded clone, and returns the slot to the
-//! recycled pool. This is pure crash safety — a belt-and-braces
-//! counterpart to the RAII release path.
+//! Each live allocation writes a `<slot_id>.json` record in `allocated/`
+//! with `{pid, dest_path, allocated_at, base_commit}`. `release` removes
+//! the record; [`reclaim_orphans`] walks the directory, finds records
+//! whose PID is no longer alive, force-cleans the stranded clone, and
+//! returns the slot to the recycled pool. This is pure crash safety — a
+//! belt-and-braces counterpart to the RAII release path.
 
 use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
@@ -26,7 +44,47 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-/// RAII exclusive lock on a recycled-clones directory.
+/// Umbrella directory for a named repo within a pool: `<pool>/<name>/`.
+/// All per-repo state (template, clones, allocated, retained.git, anchor,
+/// lock) lives under this directory.
+pub fn repo_dir(pool_dir: &Path, repo_name: &str) -> PathBuf {
+    pool_dir.join(repo_name)
+}
+
+/// Template (shallow) repository directory: `<repo_dir>/template/`.
+pub fn template_dir(repo_dir: &Path) -> PathBuf {
+    repo_dir.join("template")
+}
+
+/// Recycled-slot directory: `<repo_dir>/clones/`. Holds numbered slot
+/// subdirectories (0, 1, 2, ...).
+pub fn clones_dir(repo_dir: &Path) -> PathBuf {
+    repo_dir.join("clones")
+}
+
+/// JSON allocation-records directory: `<repo_dir>/allocated/`.
+pub fn allocated_dir(repo_dir: &Path) -> PathBuf {
+    repo_dir.join("allocated")
+}
+
+/// Bare retain repo: `<repo_dir>/retained.git/`. Anchors WIP commits
+/// across `release` cycles.
+fn retain_repo_path(repo_dir: &Path) -> PathBuf {
+    repo_dir.join("retained.git")
+}
+
+/// Anchor commit file: `<repo_dir>/anchor`. Holds the commit every
+/// released clone must contain.
+fn anchor_path(repo_dir: &Path) -> PathBuf {
+    repo_dir.join("anchor")
+}
+
+/// Lock file: `<repo_dir>/lock`. flock target for serializing mutators.
+fn lock_path(repo_dir: &Path) -> PathBuf {
+    repo_dir.join("lock")
+}
+
+/// RAII exclusive lock on a repo's umbrella directory.
 ///
 /// Acquired by [`allocate`], [`release`], and [`clean_clones`] to serialize
 /// their scan-and-rename work against concurrent callers in other processes.
@@ -38,17 +96,16 @@ struct PoolLock {
 }
 
 impl PoolLock {
-    /// Acquire an exclusive lock on `pool_clones_dir`. Blocks until the lock
-    /// is available. Creates the directory and `.lock` file if needed.
-    fn acquire(pool_clones_dir: &Path) -> io::Result<Self> {
-        std::fs::create_dir_all(pool_clones_dir)?;
-        let lock_path = pool_clones_dir.join(".lock");
+    /// Acquire an exclusive lock on `repo_dir`. Blocks until the lock is
+    /// available. Creates the directory and `lock` file if needed.
+    fn acquire(repo_dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(repo_dir)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(&lock_path)?;
+            .open(lock_path(repo_dir))?;
         // SAFETY: `file` owns the fd for the call's duration.
         let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if ret != 0 {
@@ -256,11 +313,11 @@ pub fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Res
     Ok(())
 }
 
-/// Ensure an existing template contains `branch`, fetching from `origin` if
-/// missing. Returns the resolved commit SHA for the branch.
+/// Ensure the template inside `repo_dir` contains `branch`, fetching from
+/// `origin` if missing. Returns the resolved commit SHA for the branch.
 ///
-/// The template must already exist. For first-time template creation use
-/// `ensure_pool_branch`.
+/// The template (`<repo_dir>/template/`) must already exist. For first-time
+/// template creation use [`ensure_pool_branch`].
 ///
 /// **Guarantees presence, not currency.** This function only fetches from
 /// `origin` when `branch` is *missing locally*. If the branch is already
@@ -271,94 +328,86 @@ pub fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Res
 /// resolution but is documented to update an existing template's branch
 /// pointer, or by issuing a `git fetch` themselves). See audit finding
 /// A2 in `docs/design/error-handling-audit.md` (#143).
-pub fn ensure_branch(pool_template: &Path, branch: &str) -> io::Result<String> {
+pub fn ensure_branch(repo_dir: &Path, branch: &str) -> io::Result<String> {
+    let template = template_dir(repo_dir);
     let check = Command::new("git")
         .args(["rev-parse", "--verify", branch])
-        .current_dir(pool_template)
+        .current_dir(&template)
         .output()?;
     if !check.status.success() {
-        run_git(pool_template, &["fetch", "--depth", "1", "origin", branch])?;
-        run_git(pool_template, &["branch", branch, "FETCH_HEAD"])?;
+        run_git(&template, &["fetch", "--depth", "1", "origin", branch])?;
+        run_git(&template, &["branch", branch, "FETCH_HEAD"])?;
     }
-    resolve_commit(pool_template, branch)
+    resolve_commit(&template, branch)
 }
 
-/// Ensure the template at `pool_template` exists and has the given branch.
+/// Ensure the template inside `repo_dir` exists and has the given branch.
 ///
-/// If the template doesn't exist, shallow-clones from `source_url`. If the
-/// branch is missing from an existing template, fetches it. Returns the
-/// resolved commit SHA for the branch (or HEAD if `branch` is None).
+/// If the template (`<repo_dir>/template/`) doesn't exist, shallow-clones
+/// from `source_url`. If the branch is missing from an existing template,
+/// fetches it. Returns the resolved commit SHA for the branch (or HEAD if
+/// `branch` is None).
 pub fn ensure_pool_branch(
-    pool_template: &Path,
+    repo_dir: &Path,
     source_url: &str,
     branch: Option<&str>,
 ) -> io::Result<String> {
-    if !pool_template.exists() {
-        shallow_clone(source_url, pool_template, branch)?;
+    let template = template_dir(repo_dir);
+    if !template.exists() {
+        std::fs::create_dir_all(repo_dir)?;
+        shallow_clone(source_url, &template, branch)?;
     } else if let Some(b) = branch {
-        ensure_branch(pool_template, b)?;
+        ensure_branch(repo_dir, b)?;
     }
     let refspec = branch.unwrap_or("HEAD");
-    resolve_commit(pool_template, refspec)
-}
-
-/// Directory holding recycled clones for a repo: `<pool_dir>/<repo>-clones/`.
-pub fn clones_dir(pool_dir: &Path, repo_name: &str) -> PathBuf {
-    pool_dir.join(format!("{}-clones", repo_name))
-}
-
-fn anchor_path(pool_clones_dir: &Path) -> PathBuf {
-    pool_clones_dir.join(".anchor")
+    resolve_commit(&template, refspec)
 }
 
 /// Read the pool anchor — a commit that every clone allocated from this
 /// pool's template must contain. Used by [`release`] to detect a clone that
 /// was misrouted to the wrong pool. Returns `None` if no anchor file exists.
-pub fn read_pool_anchor(pool_clones_dir: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(anchor_path(pool_clones_dir)) {
+pub fn read_pool_anchor(repo_dir: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(anchor_path(repo_dir)) {
         Ok(s) => Ok(Some(s.trim().to_string())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Set the pool anchor commit. Creates `pool_clones_dir` if missing.
+/// Set the pool anchor commit. Creates `repo_dir` if missing.
 /// Overwrites any existing anchor.
-pub fn write_pool_anchor(pool_clones_dir: &Path, commit: &str) -> io::Result<()> {
-    std::fs::create_dir_all(pool_clones_dir)?;
-    std::fs::write(anchor_path(pool_clones_dir), commit)
+pub fn write_pool_anchor(repo_dir: &Path, commit: &str) -> io::Result<()> {
+    std::fs::create_dir_all(repo_dir)?;
+    std::fs::write(anchor_path(repo_dir), commit)
 }
 
 /// Allocate a clone that contains `base_commit`, checked out to that commit.
 ///
 /// Tries recycled clones first. If a recycled clone doesn't have the commit,
-/// fetches it from `pool_template` (local, fast). Falls back to a fresh clone
+/// fetches it from the template (local, fast). Falls back to a fresh clone
 /// if no recycled slots exist.
 ///
-/// Holds an exclusive `flock` on `pool_clones_dir` for the duration of the
-/// call, so concurrent allocators and releasers on the same pool serialize.
+/// Holds an exclusive `flock` on `repo_dir` for the duration of the call,
+/// so concurrent allocators and releasers on the same pool serialize.
 ///
 /// On success writes an allocation record at
-/// `<pool_dir>/<repo>-allocated/<slot_id>.json` so that a later
+/// `<repo_dir>/allocated/<slot_id>.json` so that a later
 /// [`reclaim_orphans`] pass can return the clone to the pool if the
 /// owning process dies before [`release`] runs. The record is
 /// best-effort: if writing it fails after the clone has already been
 /// materialized, the error is returned but the clone is left in place
 /// (the caller can still release it manually).
-pub fn allocate(
-    pool_clones_dir: &Path,
-    pool_template: &Path,
-    dest: &Path,
-    base_commit: &str,
-) -> io::Result<()> {
-    let _lock = PoolLock::acquire(pool_clones_dir)?;
-    if read_pool_anchor(pool_clones_dir)?.is_none() {
-        let head = resolve_commit(pool_template, "HEAD")?;
-        write_pool_anchor(pool_clones_dir, &head)?;
+pub fn allocate(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<()> {
+    let template = template_dir(repo_dir);
+    let _lock = PoolLock::acquire(repo_dir)?;
+    if read_pool_anchor(repo_dir)?.is_none() {
+        let head = resolve_commit(&template, "HEAD")?;
+        write_pool_anchor(repo_dir, &head)?;
     }
-    if let Some(slot_path) = take_free_slot(pool_clones_dir, base_commit)? {
+    let cd = clones_dir(repo_dir);
+    if let Some(slot_path) = take_free_slot(&cd, base_commit)? {
         std::fs::rename(&slot_path, dest)?;
-        if let Err(e) = prepare_clone(dest, pool_template, base_commit) {
+        if let Err(e) = prepare_clone(dest, &template, base_commit) {
             // Clean up so next attempt doesn't find a stale dir
             let _ = std::fs::remove_dir_all(dest);
             return Err(e);
@@ -366,17 +415,17 @@ pub fn allocate(
     } else {
         // Check the bare retain repo for the requested commit before falling
         // back to a fresh template clone. This handles the AskManager yield
-        // path: after a yield, the WIP commit lives in `.retained.git` rather
+        // path: after a yield, the WIP commit lives in `retained.git` rather
         // than in any slot or the template. Without this check, allocate would
         // fall through to `clone_local + reset_to` which fails with "fatal:
         // reference is not a tree" for a SHA that doesn't exist in the
         // template.
-        let retain_repo = pool_clones_dir.join(".retained.git");
+        let retain_repo = retain_repo_path(repo_dir);
         if retain_repo.exists() && has_commit(&retain_repo, base_commit)? {
             // Clone a fresh working tree from the template so `dest` has a full
             // remote-tracking setup, then fetch the retained commit from the
             // bare retain repo into it and check out at `base_commit`.
-            clone_local(pool_template, dest)?;
+            clone_local(&template, dest)?;
             let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
             })?;
@@ -396,7 +445,7 @@ pub fn allocate(
         } else {
             // No recycled clones and no retain repo hit — clone fresh from
             // template.
-            clone_local(pool_template, dest)?;
+            clone_local(&template, dest)?;
             if let Err(e) = reset_to(dest, base_commit) {
                 let _ = std::fs::remove_dir_all(dest);
                 return Err(e);
@@ -405,15 +454,15 @@ pub fn allocate(
     }
     // Record the allocation while still holding the pool lock so that
     // a concurrent `reclaim_orphans` either sees the record or sees
-    // the slot still in `-clones/`, never both.
-    write_allocation_record(pool_clones_dir, dest, base_commit)?;
+    // the slot still in `clones/`, never both.
+    write_allocation_record(repo_dir, dest, base_commit)?;
     Ok(())
 }
 
 /// Fetch missing commit and reset. Used after moving a recycled clone to dest.
-fn prepare_clone(dest: &Path, pool_template: &Path, base_commit: &str) -> io::Result<()> {
+fn prepare_clone(dest: &Path, template: &Path, base_commit: &str) -> io::Result<()> {
     if !has_commit(dest, base_commit)? {
-        let template_str = pool_template
+        let template_str = template
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
         run_git(dest, &["fetch", template_str])?;
@@ -449,11 +498,11 @@ pub fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
 ///
 /// Fails if the clone has uncommitted changes to tracked files. Untracked
 /// files are cleaned up automatically. On success, resets and moves to a
-/// free slot.
+/// free slot inside `<repo_dir>/clones/`.
 ///
-/// Holds an exclusive `flock` on `pool_clones_dir` while choosing the slot
+/// Holds an exclusive `flock` on `repo_dir` while choosing the slot
 /// index and renaming, so concurrent releases get distinct slots.
-pub fn release(clone_dir: &Path, pool_clones_dir: &Path) -> io::Result<()> {
+pub fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
     if has_uncommitted_changes(clone_dir)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -463,7 +512,7 @@ pub fn release(clone_dir: &Path, pool_clones_dir: &Path) -> io::Result<()> {
             ),
         ));
     }
-    if let Some(anchor) = read_pool_anchor(pool_clones_dir)? {
+    if let Some(anchor) = read_pool_anchor(repo_dir)? {
         if !has_commit(clone_dir, &anchor)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -479,29 +528,31 @@ pub fn release(clone_dir: &Path, pool_clones_dir: &Path) -> io::Result<()> {
     run_git(clone_dir, &["reset", "--hard", "HEAD"])?;
     run_git(clone_dir, &["clean", "-fdx"])?;
 
-    let _lock = PoolLock::acquire(pool_clones_dir)?;
-    let slot = next_slot_index(pool_clones_dir)?;
-    let dest = pool_clones_dir.join(slot.to_string());
+    let _lock = PoolLock::acquire(repo_dir)?;
+    let cd = clones_dir(repo_dir);
+    std::fs::create_dir_all(&cd)?;
+    let slot = next_slot_index(&cd)?;
+    let dest = cd.join(slot.to_string());
     std::fs::rename(clone_dir, &dest)?;
     // Best-effort: drop the allocation record now that the clone is
     // back in the recycled pool. We do this while still holding the
     // lock so `reclaim_orphans` never sees a phantom entry.
-    remove_allocation_record(pool_clones_dir, clone_dir);
+    remove_allocation_record(repo_dir, clone_dir);
     Ok(())
 }
 
 /// Remove all recycled slots for a named repo in the pool.
 ///
 /// Takes the pool lock for the repo, then removes the entire
-/// `<pool_dir>/<name>-clones/` directory (lock file included).
-/// Callers must ensure no other processes are mid-op on the same repo;
-/// this operation destroys the shared lock file.
-pub fn clean_clones(pool_dir: &Path, name: &str) -> io::Result<()> {
-    let cd = clones_dir(pool_dir, name);
+/// `<repo_dir>/clones/` subdirectory. The repo's other state
+/// (template, anchor, lock, retained.git, allocated) is untouched —
+/// only the recycled slots are wiped.
+pub fn clean_clones(repo_dir: &Path) -> io::Result<()> {
+    let cd = clones_dir(repo_dir);
     if !cd.exists() {
         return Ok(());
     }
-    let _lock = PoolLock::acquire(&cd)?;
+    let _lock = PoolLock::acquire(repo_dir)?;
     std::fs::remove_dir_all(&cd)
 }
 
@@ -532,12 +583,12 @@ pub fn validate_clones(session_dir: &Path, repos: &[(&str, &str)]) -> io::Result
 
 /// Retain a list of commit SHAs in the pool's bare retain repository.
 ///
-/// The bare retain repo lives at `<pool_clones_dir>/.retained.git/`. It is
-/// created with `git init --bare` on first use. Each SHA is pushed into it
-/// from `clone_dir` under `refs/retained/<namespace>/<sha>` so the objects
+/// The bare retain repo lives at `<repo_dir>/retained.git/`. It is created
+/// with `git init --bare` on first use. Each SHA is pushed into it from
+/// `clone_dir` under `refs/retained/<namespace>/<sha>` so the objects
 /// survive the clone being released back to the pool. Future iterations can
-/// recover these commits via [`allocate`], which checks `.retained.git` before
-/// falling back to a template clone.
+/// recover these commits via [`allocate`], which checks `retained.git`
+/// before falling back to a template clone.
 ///
 /// `namespace` scopes the retained refs, e.g. `"pr-3"`. This allows
 /// [`drop_retained_refs`] to clean up all refs for a given job atomically.
@@ -547,7 +598,7 @@ pub fn validate_clones(session_dir: &Path, repos: &[(&str, &str)]) -> io::Result
 /// failing — this prevents a stale retain list from breaking the release path.
 pub fn retain_commits(
     clone_dir: &Path,
-    pool_clones_dir: &Path,
+    repo_dir: &Path,
     namespace: &str,
     retain_shas: &[String],
 ) -> io::Result<()> {
@@ -555,8 +606,9 @@ pub fn retain_commits(
         return Ok(());
     }
 
-    let retain_repo = pool_clones_dir.join(".retained.git");
+    let retain_repo = retain_repo_path(repo_dir);
     if !retain_repo.exists() {
+        std::fs::create_dir_all(repo_dir)?;
         let out = Command::new("git")
             .args(["init", "--bare"])
             .arg(&retain_repo)
@@ -628,9 +680,9 @@ pub fn retain_commits(
 /// retain repo from accumulating stale entries across jobs.
 ///
 /// The function is idempotent: if no refs exist for the given namespace (or if
-/// `.retained.git` doesn't exist at all), it returns `Ok(())` without error.
-pub fn drop_retained_refs(pool_clones_dir: &Path, namespace: &str) -> io::Result<()> {
-    let retain_repo = pool_clones_dir.join(".retained.git");
+/// `retained.git` doesn't exist at all), it returns `Ok(())` without error.
+pub fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
+    let retain_repo = retain_repo_path(repo_dir);
     if !retain_repo.exists() {
         return Ok(());
     }
@@ -685,18 +737,22 @@ pub fn remove_clones(session_dir: &Path, repo_names: &[&str]) -> io::Result<()> 
 
 /// Set up a session directory with clones from the pool.
 ///
-/// `repos` is a list of (name, pool_template, pool_clones_dir, base_commit) tuples.
-pub fn setup_session(session_dir: &Path, repos: &[(&str, &Path, &Path, &str)]) -> io::Result<()> {
+/// `repos` is a list of `(name, repo_dir, base_commit)` tuples. The clone
+/// for each repo is materialized at `session_dir/<name>/`.
+pub fn setup_session(session_dir: &Path, repos: &[(&str, &Path, &str)]) -> io::Result<()> {
     std::fs::create_dir_all(session_dir.join("files"))?;
-    for (name, pool_template, cd, base_commit) in repos {
-        allocate(cd, pool_template, &session_dir.join(name), base_commit)?;
+    for (name, repo_dir, base_commit) in repos {
+        allocate(repo_dir, &session_dir.join(name), base_commit)?;
     }
     Ok(())
 }
 
-fn next_slot_index(pool_clones_dir: &Path) -> io::Result<u32> {
+fn next_slot_index(clones_dir: &Path) -> io::Result<u32> {
+    if !clones_dir.exists() {
+        return Ok(0);
+    }
     let mut max = 0u32;
-    for entry in std::fs::read_dir(pool_clones_dir)? {
+    for entry in std::fs::read_dir(clones_dir)? {
         let entry = entry?;
         if let Some(name) = entry.file_name().to_str() {
             if let Ok(n) = name.parse::<u32>() {
@@ -709,12 +765,12 @@ fn next_slot_index(pool_clones_dir: &Path) -> io::Result<u32> {
 
 /// Find a free slot that contains the target commit. Falls back to any
 /// free slot if none have it.
-fn take_free_slot(pool_clones_dir: &Path, preferred_commit: &str) -> io::Result<Option<PathBuf>> {
-    if !pool_clones_dir.exists() {
+fn take_free_slot(clones_dir: &Path, preferred_commit: &str) -> io::Result<Option<PathBuf>> {
+    if !clones_dir.exists() {
         return Ok(None);
     }
     let mut fallback: Option<PathBuf> = None;
-    for entry in std::fs::read_dir(pool_clones_dir)? {
+    for entry in std::fs::read_dir(clones_dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
@@ -735,7 +791,7 @@ fn take_free_slot(pool_clones_dir: &Path, preferred_commit: &str) -> io::Result<
 // ---------------------------------------------------------------
 
 /// On-disk allocation record. One JSON file per live clone sits
-/// under `<pool_dir>/<repo>-allocated/`.
+/// under `<repo_dir>/allocated/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocationRecord {
     /// PID of the process holding the allocation. Used by
@@ -761,23 +817,6 @@ struct AllocationEnvelope {
     record: AllocationRecord,
 }
 
-/// Directory holding live-allocation records for a given clones dir.
-/// Derived by stripping the `-clones` suffix from the final path
-/// component and replacing it with `-allocated` — `pool_dir/foo-clones`
-/// → `pool_dir/foo-allocated`. Paths without that suffix fall back to
-/// `<pool_clones_dir>.allocated` so the convention stays unambiguous.
-pub fn allocated_dir(pool_clones_dir: &Path) -> PathBuf {
-    let parent = pool_clones_dir.parent();
-    let name = pool_clones_dir.file_name().and_then(|s| s.to_str());
-    match (parent, name) {
-        (Some(parent), Some(name)) if name.ends_with("-clones") => {
-            let repo = &name[..name.len() - "-clones".len()];
-            parent.join(format!("{}-allocated", repo))
-        }
-        _ => pool_clones_dir.with_extension("allocated"),
-    }
-}
-
 /// Derive the per-allocation slot id from the destination path. Hash
 /// is stable for a given absolute path, so re-allocating to the same
 /// destination (which shouldn't happen under normal use, but might
@@ -801,12 +840,8 @@ fn now_unix_secs() -> u64 {
 /// Atomically write an allocation record for `dest`. Creates the
 /// allocated dir on first use. Tempfile + rename keeps the file
 /// torn-free for any concurrent reader.
-fn write_allocation_record(
-    pool_clones_dir: &Path,
-    dest: &Path,
-    base_commit: &str,
-) -> io::Result<()> {
-    let alloc_dir = allocated_dir(pool_clones_dir);
+fn write_allocation_record(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<()> {
+    let alloc_dir = allocated_dir(repo_dir);
     std::fs::create_dir_all(&alloc_dir)?;
     let slot = slot_id_for(dest);
     let target = alloc_dir.join(format!("{}.json", slot));
@@ -840,8 +875,8 @@ fn write_allocation_record(
 
 /// Remove the record for a clone at `dest`. Best-effort; missing
 /// records (eg. from a pool that predates this version) are ignored.
-fn remove_allocation_record(pool_clones_dir: &Path, dest: &Path) {
-    let alloc_dir = allocated_dir(pool_clones_dir);
+fn remove_allocation_record(repo_dir: &Path, dest: &Path) {
+    let alloc_dir = allocated_dir(repo_dir);
     let slot = slot_id_for(dest);
     let _ = std::fs::remove_file(alloc_dir.join(format!("{}.json", slot)));
 }
@@ -888,7 +923,7 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 /// For each orphan: the clone at `dest_path` is force-cleaned
 /// (`git reset --hard HEAD` + `git clean -fdx`, same sanitization as
 /// [`release`]), renamed into a fresh recycled slot under
-/// `pool_clones_dir`, and the allocation record removed. Live
+/// `<repo_dir>/clones/`, and the allocation record removed. Live
 /// allocations are left untouched.
 ///
 /// Returns the count of reclaimed clones. Errors are propagated — a
@@ -897,13 +932,13 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 ///
 /// Safe to call multiple times; holds the same exclusive `flock` as
 /// [`allocate`] and [`release`] so it never races them.
-pub fn reclaim_orphans(pool_clones_dir: &Path) -> io::Result<usize> {
-    let alloc_dir = allocated_dir(pool_clones_dir);
+pub fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
+    let alloc_dir = allocated_dir(repo_dir);
     if !alloc_dir.exists() {
         return Ok(0);
     }
     // Serialize with concurrent allocate/release on the same pool.
-    let _lock = PoolLock::acquire(pool_clones_dir)?;
+    let _lock = PoolLock::acquire(repo_dir)?;
 
     let mut reclaimed = 0usize;
     for entry in std::fs::read_dir(&alloc_dir)? {
@@ -928,7 +963,7 @@ pub fn reclaim_orphans(pool_clones_dir: &Path) -> io::Result<usize> {
         if is_process_alive(record.pid) {
             continue;
         }
-        reclaim_one(pool_clones_dir, &record)?;
+        reclaim_one(repo_dir, &record)?;
         let _ = std::fs::remove_file(&path);
         reclaimed += 1;
     }
@@ -936,8 +971,8 @@ pub fn reclaim_orphans(pool_clones_dir: &Path) -> io::Result<usize> {
 }
 
 /// Force-clean a stranded clone at `record.dest_path` and rename it
-/// into a fresh recycled slot.
-fn reclaim_one(pool_clones_dir: &Path, record: &AllocationRecord) -> io::Result<()> {
+/// into a fresh recycled slot under `<repo_dir>/clones/`.
+fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> io::Result<()> {
     let dest = &record.dest_path;
     if !dest.exists() {
         // Clone already gone (maybe the owner got as far as renaming
@@ -950,9 +985,10 @@ fn reclaim_one(pool_clones_dir: &Path, record: &AllocationRecord) -> io::Result<
     run_git(dest, &["reset", "--hard", "HEAD"])?;
     run_git(dest, &["clean", "-fdx"])?;
 
-    std::fs::create_dir_all(pool_clones_dir)?;
-    let slot = next_slot_index(pool_clones_dir)?;
-    let slot_path = pool_clones_dir.join(slot.to_string());
+    let cd = clones_dir(repo_dir);
+    std::fs::create_dir_all(&cd)?;
+    let slot = next_slot_index(&cd)?;
+    let slot_path = cd.join(slot.to_string());
     std::fs::rename(dest, &slot_path)?;
     Ok(())
 }
@@ -1007,10 +1043,14 @@ mod tests {
         source
     }
 
-    fn create_template(dir: &Path, source: &Path) -> PathBuf {
-        let template = dir.join("template");
-        clone_local(source, &template).unwrap();
-        template
+    /// Set up a per-repo umbrella directory at `parent/<name>` with a
+    /// template cloned from `source`. Returns the umbrella path (the
+    /// `repo_dir`); the template lives at `<repo_dir>/template/`.
+    fn setup_repo(parent: &Path, name: &str, source: &Path) -> PathBuf {
+        let rd = parent.join(name);
+        std::fs::create_dir_all(&rd).unwrap();
+        clone_local(source, &template_dir(&rd)).unwrap();
+        rd
     }
 
     /// Local HEAD lookup that bypasses the `resolve_commit` fetch,
@@ -1069,18 +1109,12 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let sha = head_commit(&clone);
-        let pool_clones_dir = tmp.path().join("pool");
-        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
 
-        retain_commits(
-            &clone,
-            &pool_clones_dir,
-            "test-ns",
-            std::slice::from_ref(&sha),
-        )
-        .unwrap();
+        retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&sha)).unwrap();
 
-        let retain_repo = pool_clones_dir.join(".retained.git");
+        let retain_repo = rd.join("retained.git");
         assert!(retain_repo.exists(), "bare retain repo should be created");
         assert!(
             has_commit(&retain_repo, &sha).unwrap(),
@@ -1095,26 +1129,14 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let sha = head_commit(&clone);
-        let pool_clones_dir = tmp.path().join("pool");
-        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
 
-        retain_commits(
-            &clone,
-            &pool_clones_dir,
-            "test-ns",
-            std::slice::from_ref(&sha),
-        )
-        .unwrap();
+        retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&sha)).unwrap();
         // Second call must not error and must leave the SHA reachable.
-        retain_commits(
-            &clone,
-            &pool_clones_dir,
-            "test-ns",
-            std::slice::from_ref(&sha),
-        )
-        .unwrap();
+        retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&sha)).unwrap();
 
-        let retain_repo = pool_clones_dir.join(".retained.git");
+        let retain_repo = rd.join("retained.git");
         assert!(has_commit(&retain_repo, &sha).unwrap());
     }
 
@@ -1128,19 +1150,13 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let real_sha = head_commit(&clone);
-        let pool_clones_dir = tmp.path().join("pool");
-        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
         let stale = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
 
-        retain_commits(
-            &clone,
-            &pool_clones_dir,
-            "test-ns",
-            &[real_sha.clone(), stale.clone()],
-        )
-        .unwrap();
+        retain_commits(&clone, &rd, "test-ns", &[real_sha.clone(), stale.clone()]).unwrap();
 
-        let retain_repo = pool_clones_dir.join(".retained.git");
+        let retain_repo = rd.join("retained.git");
         assert!(has_commit(&retain_repo, &real_sha).unwrap());
         assert!(!has_commit(&retain_repo, &stale).unwrap());
     }
@@ -1151,13 +1167,13 @@ mod tests {
         let source = create_source_repo(tmp.path());
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
-        let pool_clones_dir = tmp.path().join("pool");
-        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
 
-        retain_commits(&clone, &pool_clones_dir, "test-ns", &[]).unwrap();
+        retain_commits(&clone, &rd, "test-ns", &[]).unwrap();
 
         // Empty list shouldn't even create the retain repo (no need yet).
-        assert!(!pool_clones_dir.join(".retained.git").exists());
+        assert!(!rd.join("retained.git").exists());
     }
 
     /// Regression for task #161 (audit finding A1): a probe failure on
@@ -1182,8 +1198,8 @@ mod tests {
         let not_a_repo = tmp.path().join("not-a-repo");
         fs::create_dir_all(&not_a_repo).unwrap();
 
-        let pool_clones_dir = tmp.path().join("pool");
-        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
 
         // Sanity-check: confirm the underlying probe really does return
         // Err for this path, so the test is exercising the intended code
@@ -1196,12 +1212,7 @@ mod tests {
         );
 
         let sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
-        let result = retain_commits(
-            &not_a_repo,
-            &pool_clones_dir,
-            "test-ns",
-            std::slice::from_ref(&sha),
-        );
+        let result = retain_commits(&not_a_repo, &rd, "test-ns", std::slice::from_ref(&sha));
 
         assert!(
             result.is_err(),
@@ -1221,26 +1232,21 @@ mod tests {
         let source = create_source_repo(tmp.path());
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
-        let pool_clones_dir = tmp.path().join("pool");
-        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
         let stale = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
 
-        retain_commits(
-            &clone,
-            &pool_clones_dir,
-            "test-ns",
-            std::slice::from_ref(&stale),
-        )
-        .expect("genuine SHA absence must remain a silent skip, not an Err");
+        retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&stale))
+            .expect("genuine SHA absence must remain a silent skip, not an Err");
 
         // The stale SHA should not have been pushed into the retain repo.
-        let retain_repo = pool_clones_dir.join(".retained.git");
+        let retain_repo = rd.join("retained.git");
         if retain_repo.exists() {
             assert!(!has_commit(&retain_repo, &stale).unwrap());
         }
     }
 
-    /// Verify that `allocate` finds a retained SHA in `.retained.git` and
+    /// Verify that `allocate` finds a retained SHA in `retained.git` and
     /// fetches it into the destination slot, rather than failing with
     /// "fatal: reference is not a tree" when the SHA is absent from the
     /// template. This test catches Finding #2 (CRITICAL) from review #85.
@@ -1248,7 +1254,8 @@ mod tests {
     fn allocate_uses_retained_git_for_wip_sha() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let template = template_dir(&rd);
         let base_commit = head_commit(&template);
 
         // Create a clone, make a WIP commit on it that is NOT in the template.
@@ -1277,27 +1284,19 @@ mod tests {
         );
 
         // Retain the WIP SHA into the pool's bare retain repo.
-        let pool_clones_dir = tmp.path().join("pool");
-        fs::create_dir_all(&pool_clones_dir).unwrap();
-        retain_commits(
-            &wip_clone,
-            &pool_clones_dir,
-            "pr-1",
-            std::slice::from_ref(&wip_sha),
-        )
-        .unwrap();
+        retain_commits(&wip_clone, &rd, "pr-1", std::slice::from_ref(&wip_sha)).unwrap();
 
         // Reset the WIP clone to base (no longer has WIP SHA reachable from HEAD).
         run_git(&wip_clone, &["checkout", "--detach", &base_commit]).unwrap();
         run_git(&wip_clone, &["reset", "--hard", &base_commit]).unwrap();
         // Release the clone back to the pool (no pool slots for the base commit).
-        release(&wip_clone, &pool_clones_dir).unwrap();
+        release(&wip_clone, &rd).unwrap();
 
         // Now allocate a fresh dest slot requesting the WIP SHA as base_commit.
         // This should succeed via the retain repo path, not fail with "reference
         // is not a tree".
         let dest = tmp.path().join("dest");
-        allocate(&pool_clones_dir, &template, &dest, &wip_sha).unwrap();
+        allocate(&rd, &dest, &wip_sha).unwrap();
 
         assert!(dest.exists(), "dest should exist after allocate");
         assert_eq!(
@@ -1320,20 +1319,20 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let sha = head_commit(&clone);
-        let pool_clones_dir = tmp.path().join("pool");
-        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
 
         // Retain SHA under two different namespaces.
-        retain_commits(&clone, &pool_clones_dir, "pr-1", std::slice::from_ref(&sha)).unwrap();
-        retain_commits(&clone, &pool_clones_dir, "pr-2", std::slice::from_ref(&sha)).unwrap();
+        retain_commits(&clone, &rd, "pr-1", std::slice::from_ref(&sha)).unwrap();
+        retain_commits(&clone, &rd, "pr-2", std::slice::from_ref(&sha)).unwrap();
 
-        let retain_repo = pool_clones_dir.join(".retained.git");
+        let retain_repo = rd.join("retained.git");
 
         // Both namespaces should be present initially.
         assert!(has_commit(&retain_repo, &sha).unwrap());
 
         // Drop only the pr-1 namespace.
-        drop_retained_refs(&pool_clones_dir, "pr-1").unwrap();
+        drop_retained_refs(&rd, "pr-1").unwrap();
 
         // The SHA is still reachable via pr-2's ref.
         assert!(
@@ -1354,7 +1353,7 @@ mod tests {
         );
 
         // Now drop pr-2 as well.
-        drop_retained_refs(&pool_clones_dir, "pr-2").unwrap();
+        drop_retained_refs(&rd, "pr-2").unwrap();
 
         // SHA is no longer anchored; the retain repo may still have objects
         // but the ref is gone.
@@ -1375,21 +1374,21 @@ mod tests {
     #[test]
     fn drop_retained_refs_is_noop_when_empty() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let pool_clones_dir = tmp.path().join("pool");
-        fs::create_dir_all(&pool_clones_dir).unwrap();
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
 
         // No .retained.git at all — should be a no-op.
-        drop_retained_refs(&pool_clones_dir, "pr-99").unwrap();
+        drop_retained_refs(&rd, "pr-99").unwrap();
 
         // Create a retain repo but retain nothing under pr-99.
         let source = create_source_repo(tmp.path());
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let sha = head_commit(&clone);
-        retain_commits(&clone, &pool_clones_dir, "pr-1", &[sha]).unwrap();
+        retain_commits(&clone, &rd, "pr-1", &[sha]).unwrap();
 
         // Dropping a different namespace is a no-op.
-        drop_retained_refs(&pool_clones_dir, "pr-99").unwrap();
+        drop_retained_refs(&rd, "pr-99").unwrap();
     }
 
     #[test]
@@ -1416,11 +1415,11 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
 
-        let cd = tmp.path().join("clones");
-        release(&clone, &cd).unwrap();
+        let rd = tmp.path().join("repo");
+        release(&clone, &rd).unwrap();
 
         assert!(!clone.exists());
-        assert!(cd.join("0").exists());
+        assert!(clones_dir(&rd).join("0").exists());
     }
 
     #[test]
@@ -1437,8 +1436,8 @@ mod tests {
             .output()
             .unwrap();
 
-        let cd = tmp.path().join("clones");
-        let err = release(&clone, &cd).unwrap_err();
+        let rd = tmp.path().join("repo");
+        let err = release(&clone, &rd).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(clone.exists());
     }
@@ -1453,12 +1452,12 @@ mod tests {
         // Untracked file — release should still succeed (clean -fdx handles it)
         fs::write(clone.join("build_artifact.o"), "binary junk").unwrap();
 
-        let cd = tmp.path().join("clones");
-        release(&clone, &cd).unwrap();
+        let rd = tmp.path().join("repo");
+        release(&clone, &rd).unwrap();
 
         assert!(!clone.exists());
         // Verify the untracked file was cleaned
-        let slot = cd.join("0");
+        let slot = clones_dir(&rd).join("0");
         assert!(!slot.join("build_artifact.o").exists());
     }
 
@@ -1466,34 +1465,36 @@ mod tests {
     fn allocate_uses_recycled_slot() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let template = template_dir(&rd);
         let commit = head_commit(&template);
 
         let first = tmp.path().join("first");
         clone_local(&template, &first).unwrap();
-        let cd = tmp.path().join("clones");
-        release(&first, &cd).unwrap();
+        release(&first, &rd).unwrap();
 
         let dest = tmp.path().join("reused");
-        allocate(&cd, &template, &dest, &commit).unwrap();
+        allocate(&rd, &dest, &commit).unwrap();
 
         assert!(dest.exists());
         assert_eq!(head_commit(&dest), commit);
-        assert!(take_free_slot(&cd, "deadbeef").unwrap().is_none());
+        assert!(take_free_slot(&clones_dir(&rd), "deadbeef")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn allocate_fetches_missing_commit_into_recycled() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let template = template_dir(&rd);
         let old_commit = head_commit(&template);
 
         // Release a clone at old_commit
         let first = tmp.path().join("first");
         clone_local(&template, &first).unwrap();
-        let cd = tmp.path().join("clones");
-        release(&first, &cd).unwrap();
+        release(&first, &rd).unwrap();
 
         // Add a new commit directly in the template (bypass hooks in test)
         fs::write(template.join("new.txt"), "new").unwrap();
@@ -1504,7 +1505,7 @@ mod tests {
 
         // Allocate with new commit — should fetch into recycled clone
         let dest = tmp.path().join("reused");
-        allocate(&cd, &template, &dest, &new_commit).unwrap();
+        allocate(&rd, &dest, &new_commit).unwrap();
 
         assert!(dest.exists());
         assert_eq!(head_commit(&dest), new_commit);
@@ -1514,12 +1515,11 @@ mod tests {
     fn allocate_falls_back_to_fresh() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
-        let cd = tmp.path().join("clones");
         let dest = tmp.path().join("fresh");
-        allocate(&cd, &template, &dest, &commit).unwrap();
+        allocate(&rd, &dest, &commit).unwrap();
 
         assert!(dest.exists());
         assert_eq!(head_commit(&dest), commit);
@@ -1529,37 +1529,33 @@ mod tests {
     fn full_cycle_allocate_release_reallocate() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("clones");
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         let s1 = tmp.path().join("session1");
-        allocate(&cd, &template, &s1, &commit).unwrap();
+        allocate(&rd, &s1, &commit).unwrap();
         assert_eq!(head_commit(&s1), commit);
 
-        release(&s1, &cd).unwrap();
+        release(&s1, &rd).unwrap();
         assert!(!s1.exists());
 
         let s2 = tmp.path().join("session2");
-        allocate(&cd, &template, &s2, &commit).unwrap();
+        allocate(&rd, &s2, &commit).unwrap();
         assert_eq!(head_commit(&s2), commit);
-        assert!(take_free_slot(&cd, "deadbeef").unwrap().is_none());
+        assert!(take_free_slot(&clones_dir(&rd), "deadbeef")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn setup_session_allocates_repos() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("clones");
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         let session = tmp.path().join("session");
-        setup_session(
-            &session,
-            &[("myrepo", template.as_path(), cd.as_path(), commit.as_str())],
-        )
-        .unwrap();
+        setup_session(&session, &[("myrepo", rd.as_path(), commit.as_str())]).unwrap();
 
         assert!(session.join("files").exists());
         assert!(session.join("myrepo").join("README.md").exists());
@@ -1570,16 +1566,11 @@ mod tests {
     fn remove_clones_preserves_other_contents() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("clones");
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         let session = tmp.path().join("session");
-        setup_session(
-            &session,
-            &[("myrepo", template.as_path(), cd.as_path(), commit.as_str())],
-        )
-        .unwrap();
+        setup_session(&session, &[("myrepo", rd.as_path(), commit.as_str())]).unwrap();
         fs::write(session.join("files").join("spec.md"), "spec").unwrap();
 
         remove_clones(&session, &["myrepo"]).unwrap();
@@ -1592,16 +1583,11 @@ mod tests {
     fn validate_detects_dirty_and_missing_commit() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("clones");
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         let session = tmp.path().join("session");
-        setup_session(
-            &session,
-            &[("myrepo", template.as_path(), cd.as_path(), commit.as_str())],
-        )
-        .unwrap();
+        setup_session(&session, &[("myrepo", rd.as_path(), commit.as_str())]).unwrap();
 
         // Make the clone dirty
         fs::write(session.join("myrepo").join("dirty.txt"), "x").unwrap();
@@ -1623,16 +1609,11 @@ mod tests {
     fn validate_clean_returns_empty() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("clones");
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         let session = tmp.path().join("session");
-        setup_session(
-            &session,
-            &[("myrepo", template.as_path(), cd.as_path(), commit.as_str())],
-        )
-        .unwrap();
+        setup_session(&session, &[("myrepo", rd.as_path(), commit.as_str())]).unwrap();
 
         let problems = validate_clones(&session, &[("myrepo", &commit)]).unwrap();
         assert!(problems.is_empty());
@@ -1676,23 +1657,23 @@ mod tests {
     fn ensure_pool_branch_initial_creates_template() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = tmp.path().join("template");
-        assert!(!template.exists());
+        let rd = tmp.path().join("repo");
+        assert!(!template_dir(&rd).exists());
 
-        let sha = ensure_pool_branch(&template, &source_url(&source), None).unwrap();
+        let sha = ensure_pool_branch(&rd, &source_url(&source), None).unwrap();
 
-        assert!(template.exists());
-        assert_eq!(sha, head_commit(&template));
+        assert!(template_dir(&rd).exists());
+        assert_eq!(sha, head_commit(&template_dir(&rd)));
     }
 
     #[test]
     fn ensure_pool_branch_existing_template_returns_head() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let expected = head_commit(&template);
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let expected = head_commit(&template_dir(&rd));
 
-        let sha = ensure_pool_branch(&template, &source_url(&source), None).unwrap();
+        let sha = ensure_pool_branch(&rd, &source_url(&source), None).unwrap();
 
         assert_eq!(sha, expected);
     }
@@ -1715,18 +1696,24 @@ mod tests {
         let default_branch = git_output(&work, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
 
         // Create a shallow template on the default branch — feature-x is not present yet.
-        let template = tmp.path().join("template");
-        shallow_clone(&source_url(&source), &template, Some(&default_branch)).unwrap();
+        let rd = tmp.path().join("repo");
+        std::fs::create_dir_all(&rd).unwrap();
+        shallow_clone(
+            &source_url(&source),
+            &template_dir(&rd),
+            Some(&default_branch),
+        )
+        .unwrap();
         let check = Command::new("git")
             .args(["rev-parse", "--verify", "feature-x"])
-            .current_dir(&template)
+            .current_dir(template_dir(&rd))
             .output()
             .unwrap();
         assert!(!check.status.success());
 
         // Now ensure_pool_branch should fetch feature-x.
-        let sha = ensure_pool_branch(&template, &source_url(&source), Some("feature-x")).unwrap();
-        assert!(has_commit(&template, &sha).unwrap());
+        let sha = ensure_pool_branch(&rd, &source_url(&source), Some("feature-x")).unwrap();
+        assert!(has_commit(&template_dir(&rd), &sha).unwrap());
     }
 
     // --- Concurrency tests ---
@@ -1738,8 +1725,8 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let cd = Arc::new(tmp.path().join("clones"));
+        let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
+        let template = template_dir(&rd);
 
         // Pre-create N clones that the threads will release in parallel.
         let n: u32 = 8;
@@ -1752,15 +1739,16 @@ mod tests {
 
         let mut handles = Vec::new();
         for clone in clones {
-            let cd = Arc::clone(&cd);
-            handles.push(thread::spawn(move || release(&clone, &cd)));
+            let rd = Arc::clone(&rd);
+            handles.push(thread::spawn(move || release(&clone, &rd)));
         }
         for h in handles {
             h.join().unwrap().unwrap();
         }
 
         // Every release must have produced a distinct numeric slot.
-        let mut slot_nums: Vec<u32> = std::fs::read_dir(&*cd)
+        let cd = clones_dir(&rd);
+        let mut slot_nums: Vec<u32> = std::fs::read_dir(&cd)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()))
@@ -1776,9 +1764,9 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = Arc::new(create_template(tmp.path(), &source));
-        let commit = Arc::new(head_commit(&template));
-        let cd = Arc::new(tmp.path().join("clones"));
+        let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
+        let commit = Arc::new(head_commit(&template_dir(&rd)));
+        let template = template_dir(&rd);
         let dest_root = Arc::new(tmp.path().join("dests"));
         std::fs::create_dir_all(&*dest_root).unwrap();
 
@@ -1787,18 +1775,17 @@ mod tests {
         for i in 0..n {
             let clone = tmp.path().join(format!("seed{i}"));
             clone_local(&template, &clone).unwrap();
-            release(&clone, &cd).unwrap();
+            release(&clone, &rd).unwrap();
         }
 
         let mut handles = Vec::new();
         for i in 0..n {
-            let template = Arc::clone(&template);
+            let rd = Arc::clone(&rd);
             let commit = Arc::clone(&commit);
-            let cd = Arc::clone(&cd);
             let dest_root = Arc::clone(&dest_root);
             handles.push(thread::spawn(move || {
                 let dest = dest_root.join(format!("d{i}"));
-                allocate(&cd, &template, &dest, &commit).map(|_| dest)
+                allocate(&rd, &dest, &commit).map(|_| dest)
             }));
         }
 
@@ -1814,7 +1801,9 @@ mod tests {
         for d in &dests {
             assert_eq!(head_commit(d), *commit);
         }
-        assert!(take_free_slot(&cd, "deadbeef").unwrap().is_none());
+        assert!(take_free_slot(&clones_dir(&rd), "deadbeef")
+            .unwrap()
+            .is_none());
     }
 
     // --- resolve_commit fetch behavior ---
@@ -1925,50 +1914,48 @@ mod tests {
     #[test]
     fn pool_anchor_roundtrip() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let cd = tmp.path().join("clones");
+        let rd = tmp.path().join("repo");
 
         // Absent before any write.
-        assert_eq!(read_pool_anchor(&cd).unwrap(), None);
+        assert_eq!(read_pool_anchor(&rd).unwrap(), None);
 
         // Write creates the dir if needed and persists the value.
-        write_pool_anchor(&cd, "abc123").unwrap();
-        assert_eq!(read_pool_anchor(&cd).unwrap(), Some("abc123".into()));
+        write_pool_anchor(&rd, "abc123").unwrap();
+        assert_eq!(read_pool_anchor(&rd).unwrap(), Some("abc123".into()));
 
         // Subsequent writes overwrite.
-        write_pool_anchor(&cd, "def456").unwrap();
-        assert_eq!(read_pool_anchor(&cd).unwrap(), Some("def456".into()));
+        write_pool_anchor(&rd, "def456").unwrap();
+        assert_eq!(read_pool_anchor(&rd).unwrap(), Some("def456".into()));
     }
 
     #[test]
     fn allocate_initializes_anchor_to_template_head() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("clones");
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
-        assert_eq!(read_pool_anchor(&cd).unwrap(), None);
+        assert_eq!(read_pool_anchor(&rd).unwrap(), None);
 
         let dest = tmp.path().join("first");
-        allocate(&cd, &template, &dest, &commit).unwrap();
+        allocate(&rd, &dest, &commit).unwrap();
 
-        assert_eq!(read_pool_anchor(&cd).unwrap(), Some(commit));
+        assert_eq!(read_pool_anchor(&rd).unwrap(), Some(commit));
     }
 
     #[test]
     fn allocate_does_not_overwrite_existing_anchor() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("clones");
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
-        write_pool_anchor(&cd, "preset-anchor").unwrap();
+        write_pool_anchor(&rd, "preset-anchor").unwrap();
 
         let dest = tmp.path().join("first");
-        allocate(&cd, &template, &dest, &commit).unwrap();
+        allocate(&rd, &dest, &commit).unwrap();
 
-        assert_eq!(read_pool_anchor(&cd).unwrap(), Some("preset-anchor".into()));
+        assert_eq!(read_pool_anchor(&rd).unwrap(), Some("preset-anchor".into()));
     }
 
     #[test]
@@ -1987,13 +1974,12 @@ mod tests {
         run_git(&work_a, &["add", "."]).unwrap();
         run_git(&work_a, &["commit", "--no-verify", "-m", "a-marker"]).unwrap();
         run_git(&work_a, &["push"]).unwrap();
-        let template_a = create_template(&dir_a, &source_a);
-        let commit_a = head_commit(&template_a);
-        let cd_a = tmp.path().join("clones_a");
+        let rd_a = setup_repo(&dir_a, "repo", &source_a);
+        let commit_a = head_commit(&template_dir(&rd_a));
         // Allocate once so the pool's anchor is set to template A's HEAD.
         let warmup = tmp.path().join("warmup");
-        allocate(&cd_a, &template_a, &warmup, &commit_a).unwrap();
-        release(&warmup, &cd_a).unwrap();
+        allocate(&rd_a, &warmup, &commit_a).unwrap();
+        release(&warmup, &rd_a).unwrap();
 
         // Source B: an unrelated repo. Clone B and try to release it into pool A.
         let dir_b = tmp.path().join("b");
@@ -2002,7 +1988,7 @@ mod tests {
         let unrelated = tmp.path().join("unrelated");
         clone_local(&source_b, &unrelated).unwrap();
 
-        let err = release(&unrelated, &cd_a).unwrap_err();
+        let err = release(&unrelated, &rd_a).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("anchor"),
@@ -2017,19 +2003,18 @@ mod tests {
     fn release_accepts_related_clone_after_anchor_set() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("clones");
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         // First allocate sets the anchor; release returns the clone.
         let s1 = tmp.path().join("s1");
-        allocate(&cd, &template, &s1, &commit).unwrap();
-        release(&s1, &cd).unwrap();
+        allocate(&rd, &s1, &commit).unwrap();
+        release(&s1, &rd).unwrap();
 
         // A fresh allocate + release on the same pool must still succeed.
         let s2 = tmp.path().join("s2");
-        allocate(&cd, &template, &s2, &commit).unwrap();
-        release(&s2, &cd).unwrap();
+        allocate(&rd, &s2, &commit).unwrap();
+        release(&s2, &rd).unwrap();
     }
 
     #[test]
@@ -2042,20 +2027,15 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
 
-        let cd = tmp.path().join("clones");
-        assert_eq!(read_pool_anchor(&cd).unwrap(), None);
+        let rd = tmp.path().join("repo");
+        assert_eq!(read_pool_anchor(&rd).unwrap(), None);
 
-        release(&clone, &cd).unwrap();
-        assert!(cd.join("0").exists());
+        release(&clone, &rd).unwrap();
+        assert!(clones_dir(&rd).join("0").exists());
     }
     use std::process::Stdio;
 
-    /// Helper: return the allocation-records directory for a clones dir.
-    fn allocated(cd: &Path) -> PathBuf {
-        allocated_dir(cd)
-    }
-
-    /// Count `.json` allocation-record files under `allocated_dir`.
+    /// Count `.json` allocation-record files under `<repo_dir>/allocated`.
     fn count_records(alloc_dir: &Path) -> usize {
         if !alloc_dir.exists() {
             return 0;
@@ -2073,29 +2053,16 @@ mod tests {
     }
 
     #[test]
-    fn allocated_dir_strips_clones_suffix() {
-        let path = Path::new("/pool/myrepo-clones");
-        assert_eq!(allocated_dir(path), Path::new("/pool/myrepo-allocated"));
-    }
-
-    #[test]
-    fn allocated_dir_falls_back_for_non_clones_name() {
-        let path = Path::new("/pool/something");
-        assert_eq!(allocated_dir(path), Path::new("/pool/something.allocated"));
-    }
-
-    #[test]
     fn allocate_writes_record_with_current_pid() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("myrepo-clones");
+        let rd = setup_repo(tmp.path(), "myrepo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         let dest = tmp.path().join("live");
-        allocate(&cd, &template, &dest, &commit).unwrap();
+        allocate(&rd, &dest, &commit).unwrap();
 
-        let alloc = allocated(&cd);
+        let alloc = allocated_dir(&rd);
         assert_eq!(count_records(&alloc), 1);
 
         let mut entries = std::fs::read_dir(&alloc)
@@ -2118,16 +2085,15 @@ mod tests {
     fn release_removes_allocation_record() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("myrepo-clones");
+        let rd = setup_repo(tmp.path(), "myrepo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         let dest = tmp.path().join("live");
-        allocate(&cd, &template, &dest, &commit).unwrap();
-        assert_eq!(count_records(&allocated(&cd)), 1);
+        allocate(&rd, &dest, &commit).unwrap();
+        assert_eq!(count_records(&allocated_dir(&rd)), 1);
 
-        release(&dest, &cd).unwrap();
-        assert_eq!(count_records(&allocated(&cd)), 0);
+        release(&dest, &rd).unwrap();
+        assert_eq!(count_records(&allocated_dir(&rd)), 0);
     }
 
     #[test]
@@ -2145,25 +2111,24 @@ mod tests {
     fn reclaim_orphans_skips_live_allocations() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("myrepo-clones");
+        let rd = setup_repo(tmp.path(), "myrepo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         let dest = tmp.path().join("live");
-        allocate(&cd, &template, &dest, &commit).unwrap();
+        allocate(&rd, &dest, &commit).unwrap();
 
-        let count = reclaim_orphans(&cd).unwrap();
+        let count = reclaim_orphans(&rd).unwrap();
         assert_eq!(count, 0);
         // Allocation and record both still present.
         assert!(dest.exists());
-        assert_eq!(count_records(&allocated(&cd)), 1);
+        assert_eq!(count_records(&allocated_dir(&rd)), 1);
     }
 
     /// Helper: write an allocation record by hand with an arbitrary
     /// PID. Used by the orphan-reclaim tests — we can't easily
     /// arrange for `allocate` itself to run under a dead PID.
-    fn write_record_with_pid(pool_clones_dir: &Path, dest: &Path, commit: &str, pid: u32) {
-        let alloc_dir = allocated_dir(pool_clones_dir);
+    fn write_record_with_pid(repo_dir: &Path, dest: &Path, commit: &str, pid: u32) {
+        let alloc_dir = allocated_dir(repo_dir);
         std::fs::create_dir_all(&alloc_dir).unwrap();
         let slot = slot_id_for(dest);
         let target = alloc_dir.join(format!("{}.json", slot));
@@ -2194,43 +2159,49 @@ mod tests {
         pid
     }
 
+    /// Count numbered slot subdirectories under `<repo_dir>/clones`.
+    fn count_slots(rd: &Path) -> usize {
+        let cd = clones_dir(rd);
+        if !cd.exists() {
+            return 0;
+        }
+        std::fs::read_dir(&cd)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .count()
+    }
+
     #[test]
     fn reclaim_orphans_reclaims_dead_owner() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("myrepo-clones");
+        let rd = setup_repo(tmp.path(), "myrepo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         // Materialize a clone that we'll pretend a dead process owned.
         let dest = tmp.path().join("orphan");
-        clone_local(&template, &dest).unwrap();
+        clone_local(&template_dir(&rd), &dest).unwrap();
         let dead = dead_pid();
-        write_record_with_pid(&cd, &dest, &commit, dead);
+        write_record_with_pid(&rd, &dest, &commit, dead);
 
-        let count = reclaim_orphans(&cd).unwrap();
+        let count = reclaim_orphans(&rd).unwrap();
         assert_eq!(count, 1);
         assert!(!dest.exists(), "clone must be renamed back into the pool");
-        assert_eq!(count_records(&allocated(&cd)), 0);
-        // Exactly one slot showed up in `-clones/`.
-        let slot_count: usize = std::fs::read_dir(&cd)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().unwrap().is_dir())
-            .count();
-        assert_eq!(slot_count, 1);
+        assert_eq!(count_records(&allocated_dir(&rd)), 0);
+        // Exactly one slot showed up in `<repo_dir>/clones/`.
+        assert_eq!(count_slots(&rd), 1);
     }
 
     #[test]
     fn reclaim_orphans_force_cleans_dirty_clone() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("myrepo-clones");
+        let rd = setup_repo(tmp.path(), "myrepo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         let dest = tmp.path().join("dirty-orphan");
-        clone_local(&template, &dest).unwrap();
+        clone_local(&template_dir(&rd), &dest).unwrap();
 
         // Seed an uncommitted modification + an untracked file. A
         // plain `release` would refuse to reclaim this clone — the
@@ -2243,13 +2214,14 @@ mod tests {
             .output()
             .unwrap();
 
-        write_record_with_pid(&cd, &dest, &commit, dead_pid());
+        write_record_with_pid(&rd, &dest, &commit, dead_pid());
 
-        let count = reclaim_orphans(&cd).unwrap();
+        let count = reclaim_orphans(&rd).unwrap();
         assert_eq!(count, 1);
 
         // The reclaimed slot must be clean, containing only the
         // original tree.
+        let cd = clones_dir(&rd);
         let slots: Vec<_> = std::fs::read_dir(&cd)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -2270,40 +2242,34 @@ mod tests {
     fn reclaim_orphans_mixed_live_and_dead() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("myrepo-clones");
+        let rd = setup_repo(tmp.path(), "myrepo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         // Live allocation through the real API.
         let live = tmp.path().join("live");
-        allocate(&cd, &template, &live, &commit).unwrap();
+        allocate(&rd, &live, &commit).unwrap();
 
         // Three hand-crafted dead orphans.
         for i in 0..3 {
             let dest = tmp.path().join(format!("orphan-{i}"));
-            clone_local(&template, &dest).unwrap();
-            write_record_with_pid(&cd, &dest, &commit, dead_pid());
+            clone_local(&template_dir(&rd), &dest).unwrap();
+            write_record_with_pid(&rd, &dest, &commit, dead_pid());
         }
 
-        let count = reclaim_orphans(&cd).unwrap();
+        let count = reclaim_orphans(&rd).unwrap();
         assert_eq!(count, 3);
         // Live allocation untouched.
         assert!(live.exists());
-        assert_eq!(count_records(&allocated(&cd)), 1);
-        let slot_count = std::fs::read_dir(&cd)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().unwrap().is_dir())
-            .count();
-        assert_eq!(slot_count, 3);
+        assert_eq!(count_records(&allocated_dir(&rd)), 1);
+        assert_eq!(count_slots(&rd), 3);
     }
 
     #[test]
     fn reclaim_orphans_with_no_records_dir_is_ok() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let cd = tmp.path().join("myrepo-clones");
-        std::fs::create_dir_all(&cd).unwrap();
-        let count = reclaim_orphans(&cd).unwrap();
+        let rd = tmp.path().join("myrepo");
+        std::fs::create_dir_all(&rd).unwrap();
+        let count = reclaim_orphans(&rd).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -2311,27 +2277,26 @@ mod tests {
     fn reclaim_orphans_handles_vanished_clone_dest() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = create_template(tmp.path(), &source);
-        let commit = head_commit(&template);
-        let cd = tmp.path().join("myrepo-clones");
+        let rd = setup_repo(tmp.path(), "myrepo", &source);
+        let commit = head_commit(&template_dir(&rd));
 
         // Hand-write a record whose `dest_path` doesn't exist on
         // disk — eg. an allocation whose owner crashed after clearing
         // the clone but before clearing its record. The reclaim
         // should drop the record without erroring.
         let phantom = tmp.path().join("ghost");
-        write_record_with_pid(&cd, &phantom, &commit, dead_pid());
+        write_record_with_pid(&rd, &phantom, &commit, dead_pid());
 
-        let count = reclaim_orphans(&cd).unwrap();
+        let count = reclaim_orphans(&rd).unwrap();
         assert_eq!(count, 1);
-        assert_eq!(count_records(&allocated(&cd)), 0);
+        assert_eq!(count_records(&allocated_dir(&rd)), 0);
     }
 
     #[test]
     fn reclaim_orphans_errors_on_schema_mismatch() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let cd = tmp.path().join("myrepo-clones");
-        let alloc = allocated_dir(&cd);
+        let rd = tmp.path().join("myrepo");
+        let alloc = allocated_dir(&rd);
         std::fs::create_dir_all(&alloc).unwrap();
         let record = serde_json::json!({
             "schema_version": ALLOCATION_RECORD_SCHEMA_VERSION + 1,
@@ -2342,7 +2307,7 @@ mod tests {
         });
         std::fs::write(alloc.join("bogus.json"), record.to_string()).unwrap();
 
-        let err = reclaim_orphans(&cd).unwrap_err();
+        let err = reclaim_orphans(&rd).unwrap_err();
         assert!(
             err.to_string().contains("schema_version"),
             "expected schema_version error, got: {err}",
@@ -2373,32 +2338,30 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let template = Arc::new(create_template(tmp.path(), &source));
-        let commit = Arc::new(head_commit(&template));
-        let cd = Arc::new(tmp.path().join("myrepo-clones"));
+        let rd = Arc::new(setup_repo(tmp.path(), "myrepo", &source));
+        let commit = Arc::new(head_commit(&template_dir(&rd)));
 
         let n: u32 = 4;
         // Pre-seed N dead-owner orphans.
         for i in 0..n {
             let d = tmp.path().join(format!("orph-{i}"));
-            clone_local(&template, &d).unwrap();
-            write_record_with_pid(&cd, &d, &commit, dead_pid());
+            clone_local(&template_dir(&rd), &d).unwrap();
+            write_record_with_pid(&rd, &d, &commit, dead_pid());
         }
 
-        let cd_reclaim = Arc::clone(&cd);
-        let reclaim_handle = thread::spawn(move || reclaim_orphans(&cd_reclaim));
+        let rd_reclaim = Arc::clone(&rd);
+        let reclaim_handle = thread::spawn(move || reclaim_orphans(&rd_reclaim));
 
-        let cd_live = Arc::clone(&cd);
-        let tpl = Arc::clone(&template);
+        let rd_live = Arc::clone(&rd);
         let sha = Arc::clone(&commit);
         let dest = tmp.path().join("live-allocated");
-        let live_handle = thread::spawn(move || allocate(&cd_live, &tpl, &dest, &sha));
+        let live_handle = thread::spawn(move || allocate(&rd_live, &dest, &sha));
 
         let reclaimed = reclaim_handle.join().unwrap().unwrap();
         live_handle.join().unwrap().unwrap();
 
         assert_eq!(reclaimed, n as usize);
         // One live record after the dust settles.
-        assert_eq!(count_records(&allocated(&cd)), 1);
+        assert_eq!(count_records(&allocated_dir(&rd)), 1);
     }
 }
