@@ -67,6 +67,24 @@ tests. All 56 tests pass. Reviewer flagged two non-blocking nits
 half-prepared dest leak window between `clone_local` and
 `write_allocation_record`) — captured as follow-up. No peer callers.
 
+### [x] C-layout. Per-repo umbrella dir layout — `b893a5b`
+
+Replace the prefix-based pool layout (`<name>/`, `<name>-clones/`,
+`<name>-allocated/`) with a per-repo umbrella `<pool>/<name>/`
+containing fixed-named subdirs (`template/`, `clones/`, `allocated/`,
+`retained.git/`) and files (`anchor`, `lock`). Pool-level names
+carry no semantics — any identifier works.
+
+**Outcome.** API break: every public function that took
+`pool_clones_dir` / `pool_template` / `(pool_dir, name)` now takes
+`repo_dir`. 601 insertions / 505 deletions. 54 library tests + 3
+integration tests pass. Two `allocated_dir_*` tests removed (the
+suffix-strip logic they covered is gone). README + new
+`docs/2026-05-15-umbrella-layout.md` document the new layout and
+migration. **Subsumes original C3 (clean --all template-wipe) and
+C4 (lock relocation).** Peer projects (skookum, council-skookum)
+still consume the old API and need follow-up commits.
+
 ---
 
 ## Phase 1 — Safe, scoped fixes
@@ -98,50 +116,26 @@ duplicate. `reset --hard` after `checkout --detach` is technically
 redundant in the happy path but cheap defensive coverage if the slot
 arrives non-clean for any reason.
 
-### [ ] C3. Fix `clean --all` template-wipe bug
+### [~~x~~] ~~C3. Fix `clean --all` template-wipe bug~~
 
-`cmd_clean` with no name (src/main.rs:269) strips `-clones` from every
-pool entry and treats the prefix as a repo name. If a user names a
-template `foo-clones`, stripping yields `foo` and `clean_clones`
-removes `pool/foo-clones/` — the template itself.
-
-**Action.**
-
-1. In `cmd_add` (src/main.rs:141), reject template names ending in
-   `-clones`. Forward-only protection.
-2. In `cmd_clean`'s `None` branch, only treat a `-clones`-suffixed
-   entry as a slot dir if `pool/<stripped>` exists as a sibling.
-3. Add a regression test: create `pool/foo-clones/` as a template,
-   `pool/foo-clones-clones/0/` as its slot, run `cmd_clean`, assert
-   template survives.
-
-**Risk.** Low. Edge case but the failure mode is silent data loss.
+**Subsumed by C-layout (`b893a5b`).** The bug existed because pool
+state used a prefix-naming convention (`<name>` for template,
+`<name>-clones/` for slots). The new umbrella layout puts everything
+under `<pool>/<name>/` with no prefix semantics — `<name>` can be any
+identifier and there's no collision to defend against. `cmd_clean`
+now iterates pool subdirs and acts only on ones with a `template/`
+child.
 
 ---
 
-## Phase 2 — Lock handling (sequence after Phase 0)
+## Phase 2 — Lock handling
 
-C4 and C5 both modify the `allocate`/`release` lock contract that C0
-(anchor-check) and C-persist (persistence-v1) also restructure. Defer
-implementation until after both rebases land, then re-survey: the
-intended fixes may already be subsumed, or they may need redesign to
-compose with the JSON-record write that persistence-v1 puts inside
-the lock.
+### [~~x~~] ~~C4. Move lock file out of clones dir~~
 
-### [ ] C4. Move lock file out of clones dir
-
-`clean_clones` (src/lib.rs:463) holds the per-repo lock then deletes
-the directory containing the lock file. POSIX-legal but the next
-allocator creates a new `.lock` at the same path and doesn't
-synchronize with the still-holding clean.
-
-**Action.** Store the lock at `pool_dir/.locks/<name>.lock` (or
-similar) outside the slot dir so it survives `clean_clones`. Update
-`PoolLock::acquire` signature to take `pool_dir + name` rather than
-`pool_clones_dir`.
-
-**Risk.** Medium — touches every call site of `PoolLock::acquire`.
-Concurrency tests must keep passing.
+**Subsumed by C-layout (`b893a5b`).** The lock now lives at
+`<repo_dir>/lock` (alongside `template/`, `clones/`, etc.), outside
+the slot dir that `clean_clones` removes. The race where
+`clean_clones` wiped its own lock file is gone.
 
 ### [ ] C5. Shorten lock holding time in `allocate`
 
@@ -155,9 +149,11 @@ after the rename (or after the take-slot decision in the fresh-clone
 case). Cleanup on failure happens outside the lock.
 
 **Risk.** Medium — concurrency tests must keep passing, including
-the no-slots fallback path. **Note:** persistence-v1 writes a JSON
-allocation record while holding the lock; if that lands first, this
-fix needs to preserve that write under the lock.
+the no-slots fallback path. **Note:** `allocate` writes both the
+pool anchor (on first call) and a per-allocation JSON record while
+holding the lock. Any restructure has to preserve both writes under
+the lock, since `reclaim_orphans`'s lock acquisition is what
+serializes against it.
 
 ---
 
