@@ -1011,6 +1011,15 @@ pub struct RepoPool {
 }
 
 impl RepoPool {
+    /// Construct a handle for the repo at umbrella directory `repo_dir`.
+    /// No I/O. Equivalent to `Pool::open(repo_dir.parent()).repo(repo_dir.file_name())`
+    /// but more direct when the caller already has the umbrella path.
+    pub fn open(repo_dir: impl AsRef<Path>) -> Self {
+        Self {
+            root: repo_dir.as_ref().to_path_buf(),
+        }
+    }
+
     /// The repo's umbrella directory (`<pool>/<name>/`).
     pub fn root(&self) -> &Path {
         &self.root
@@ -1393,6 +1402,32 @@ mod tests {
         fs::write(clone.path().join("README.md"), "modified").unwrap();
         assert!(!clone.is_clean().unwrap());
         assert!(clone.has_uncommitted_changes().unwrap());
+    }
+
+    /// `RepoPool::open(repo_dir)` is equivalent to going through
+    /// `Pool::open(parent).repo(name)` — both produce a handle whose
+    /// methods operate on the same umbrella directory.
+    #[test]
+    fn repo_pool_open_equivalent_to_pool_repo() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        // Via Pool::open(parent).repo(name).
+        let via_pool = Pool::open(tmp.path()).repo("repo");
+        // Via RepoPool::open(repo_dir).
+        let via_direct = RepoPool::open(&rd);
+
+        assert_eq!(via_pool.root(), via_direct.root());
+        assert_eq!(via_pool.name(), via_direct.name());
+
+        // Direct constructor: round-trip allocate + release works.
+        let dest = tmp.path().join("alloc");
+        let clone = via_direct.allocate(&dest, &base).unwrap();
+        clone.release().unwrap();
+        // Slot 0 must exist in the recycled clones dir.
+        assert!(clones_dir(&rd).join("0").exists());
     }
 
     /// `AllocatedClone::head` returns the current HEAD SHA, tracks

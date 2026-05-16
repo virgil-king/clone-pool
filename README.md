@@ -118,6 +118,9 @@ Other surface highlights:
 
 - `Pool::repos()` enumerates initialized repos; `Pool::clean_all()`
   wipes every repo's recycled slots.
+- `RepoPool::open(repo_dir)` directly opens a repo pool by its umbrella
+  directory — equivalent to `Pool::open(parent).repo(name)` but
+  shorter when the caller already has the umbrella path.
 - `RepoPool::resolve(refspec)`, `RepoPool::ensure_branch(branch)`,
   `RepoPool::reclaim_orphans()`, `RepoPool::clean()`.
 - `RepoPool::retain_commits(clone, namespace, &shas)` /
