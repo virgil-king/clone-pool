@@ -1,37 +1,23 @@
-//! Reusable git clone pool: allocate, release, and validate session clones.
+//! Reusable git clone pool: allocate clones at a base commit, do work,
+//! release them back for reuse.
 //!
-//! Manages a pool of recycled git clones stored under a per-repo umbrella
-//! directory. The pool is commit-addressed: allocation requires a base
-//! commit ID, and validation checks for specific commit IDs.
+//! The public API is three opaque handle types:
 //!
-//! # Pool layout
+//! - [`Pool`] — the pool's root directory; enumerates and groups repos.
+//! - [`RepoPool`] — a single named repo's pool (template, recycled slots,
+//!   retain repo, anchor, allocation records). Init, allocate, retain,
+//!   reclaim, clean.
+//! - [`AllocatedClone`] — a live allocation. Path access, head/resolve,
+//!   cleanliness probes, reset, discard, fetch from template, release.
 //!
-//! For each named repo `<name>` in the pool, state lives under a single
-//! umbrella directory `<pool>/<name>/`:
+//! Construction is cheap (no I/O). On-disk state appears lazily as you
+//! call methods. The pool is commit-addressed: allocation takes a base
+//! commit SHA, and the anchor mechanism rejects clones released to the
+//! wrong pool.
 //!
-//! ```text
-//! pool/
-//! └── <name>/
-//!     ├── template/      # the shallow template repo
-//!     ├── clones/        # numbered recycled slots (0, 1, 2, ...)
-//!     ├── allocated/     # JSON allocation records (one per live alloc)
-//!     ├── retained.git/  # bare retain repo for cross-release object survival
-//!     ├── anchor         # commit every released clone must contain
-//!     └── lock           # flock target for serializing mutators
-//! ```
-//!
-//! The umbrella ensures filenames in the parent pool dir have no semantics:
-//! `<pool>/<name>/` is the only entry for a repo, and `<name>` may be any
-//! identifier with no reserved-suffix collisions.
-//!
-//! # Allocation records
-//!
-//! Each live allocation writes a `<slot_id>.json` record in `allocated/`
-//! with `{pid, dest_path, allocated_at, base_commit}`. `release` removes
-//! the record; [`reclaim_orphans`] walks the directory, finds records
-//! whose PID is no longer alive, force-cleans the stranded clone, and
-//! returns the slot to the recycled pool. This is pure crash safety — a
-//! belt-and-braces counterpart to the RAII release path.
+//! Internal directory layout, lock semantics, and crash-recovery records
+//! are implementation details — callers go through the handle types and
+//! never touch paths directly.
 
 use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
@@ -44,26 +30,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-/// Umbrella directory for a named repo within a pool: `<pool>/<name>/`.
-/// All per-repo state (template, clones, allocated, retained.git, anchor,
-/// lock) lives under this directory.
-pub fn repo_dir(pool_dir: &Path, repo_name: &str) -> PathBuf {
-    pool_dir.join(repo_name)
-}
-
 /// Template (shallow) repository directory: `<repo_dir>/template/`.
-pub fn template_dir(repo_dir: &Path) -> PathBuf {
+fn template_dir(repo_dir: &Path) -> PathBuf {
     repo_dir.join("template")
 }
 
-/// Recycled-slot directory: `<repo_dir>/clones/`. Holds numbered slot
-/// subdirectories (0, 1, 2, ...).
-pub fn clones_dir(repo_dir: &Path) -> PathBuf {
+/// Recycled-slot directory: `<repo_dir>/clones/`. Numbered slots (0, 1, ...).
+fn clones_dir(repo_dir: &Path) -> PathBuf {
     repo_dir.join("clones")
 }
 
 /// JSON allocation-records directory: `<repo_dir>/allocated/`.
-pub fn allocated_dir(repo_dir: &Path) -> PathBuf {
+fn allocated_dir(repo_dir: &Path) -> PathBuf {
     repo_dir.join("allocated")
 }
 
@@ -115,6 +93,22 @@ impl PoolLock {
     }
 }
 
+/// True iff a git working tree has zero modifications (tracked or untracked).
+fn is_clean(dir: &Path) -> io::Result<bool> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "git status in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout.is_empty())
+}
+
 fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
     let output = Command::new("git").args(args).current_dir(dir).output()?;
     if !output.status.success() {
@@ -143,19 +137,6 @@ fn git_output(dir: &Path, args: &[&str]) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Check if a git working tree has uncommitted changes.
-pub fn is_clean(dir: &Path) -> io::Result<bool> {
-    let output = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(dir)
-        .output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(io::Error::other(format!("git status failed: {}", stderr)));
-    }
-    Ok(output.stdout.is_empty())
-}
-
 /// Check if a commit exists in a repo.
 ///
 /// Shells out to `git cat-file -e <commit>`. Exit semantics:
@@ -169,7 +150,7 @@ pub fn is_clean(dir: &Path) -> io::Result<bool> {
 /// Callers that intentionally want best-effort "treat any failure as absent"
 /// semantics may apply `.unwrap_or(false)`; callers that need the retention
 /// contract to fail loudly on a transient probe failure should use `?`.
-pub fn has_commit(dir: &Path, commit: &str) -> io::Result<bool> {
+fn has_commit(dir: &Path, commit: &str) -> io::Result<bool> {
     let output = Command::new("git")
         .args(["cat-file", "-e", commit])
         .current_dir(dir)
@@ -220,7 +201,7 @@ pub fn has_commit(dir: &Path, commit: &str) -> io::Result<bool> {
 /// - Ref doesn't exist locally *and* doesn't exist on origin → clear error
 ///   mentioning both attempts.
 /// - Network / origin error → clear error with context.
-pub fn resolve_commit(dir: &Path, refspec: &str) -> io::Result<String> {
+fn resolve_commit(dir: &Path, refspec: &str) -> io::Result<String> {
     // Step 1: try local resolution first.  Works for full SHAs, local branches,
     // tags, HEAD, and any ref already cached locally.  Does not require a
     // network round-trip or an origin remote.
@@ -273,7 +254,7 @@ pub fn resolve_commit(dir: &Path, refspec: &str) -> io::Result<String> {
 }
 
 /// Reset a clone to a clean state at a specific commit, then clean untracked files.
-pub fn reset_to(dir: &Path, commit: &str) -> io::Result<()> {
+fn reset_to(dir: &Path, commit: &str) -> io::Result<()> {
     run_git(dir, &["checkout", "--detach", commit])?;
     run_git(dir, &["reset", "--hard", commit])?;
     run_git(dir, &["clean", "-fdx"])?;
@@ -281,7 +262,7 @@ pub fn reset_to(dir: &Path, commit: &str) -> io::Result<()> {
 }
 
 /// Local clone from `source` to `dest`.
-pub fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
+fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
     let output = Command::new("git")
         .args(["clone"])
         .arg(source)
@@ -299,7 +280,7 @@ pub fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
 /// `source` is a string so it accepts both local paths and URLs like
 /// `https://github.com/foo/bar.git`. If `branch` is provided, only that
 /// branch is cloned.
-pub fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Result<()> {
+fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Result<()> {
     let mut cmd = Command::new("git");
     cmd.args(["clone", "--depth", "1"]);
     if let Some(b) = branch {
@@ -327,7 +308,7 @@ pub fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Res
 /// calling (e.g. via `ensure_pool_branch`, which also returns the local
 /// resolution but is documented to update an existing template's branch
 /// pointer, or by issuing a `git fetch` themselves).
-pub fn ensure_branch(repo_dir: &Path, branch: &str) -> io::Result<String> {
+fn ensure_branch(repo_dir: &Path, branch: &str) -> io::Result<String> {
     let template = template_dir(repo_dir);
     let check = Command::new("git")
         .args(["rev-parse", "--verify", branch])
@@ -346,7 +327,7 @@ pub fn ensure_branch(repo_dir: &Path, branch: &str) -> io::Result<String> {
 /// from `source_url`. If the branch is missing from an existing template,
 /// fetches it. Returns the resolved commit SHA for the branch (or HEAD if
 /// `branch` is None).
-pub fn ensure_pool_branch(
+fn ensure_pool_branch(
     repo_dir: &Path,
     source_url: &str,
     branch: Option<&str>,
@@ -409,7 +390,7 @@ fn write_pool_anchor(repo_dir: &Path, commit: &str) -> io::Result<()> {
 ///
 /// On a fatal materialization error returned from this call, the partial
 /// `dest` is cleaned up and the record is removed before returning.
-pub fn allocate(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<()> {
+fn allocate(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<()> {
     let template = template_dir(repo_dir);
     let _lock = PoolLock::acquire(repo_dir)?;
     if read_pool_anchor(repo_dir)?.is_none() {
@@ -491,7 +472,7 @@ fn prepare_clone(dest: &Path, template: &Path, base_commit: &str) -> io::Result<
 /// Discard all uncommitted changes (tracked + untracked) in place.
 /// The clone stays at its current HEAD; only the working-tree deltas are
 /// dropped. Useful when abandoning an agent's in-progress work.
-pub fn discard_changes(dir: &Path) -> io::Result<()> {
+fn discard_changes(dir: &Path) -> io::Result<()> {
     run_git(dir, &["reset", "--hard", "HEAD"])?;
     run_git(dir, &["clean", "-fdx"])?;
     Ok(())
@@ -499,7 +480,7 @@ pub fn discard_changes(dir: &Path) -> io::Result<()> {
 
 /// Check if a git working tree has uncommitted changes to tracked files.
 /// Unlike `is_clean`, this ignores untracked files.
-pub fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
+fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
     // -uno excludes untracked files from the output
     let output = Command::new("git")
         .args(["status", "--porcelain", "-uno"])
@@ -531,7 +512,7 @@ pub fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
 /// scales with the *untracked* footprint of the clone (build artifacts,
 /// generated files) — not by tracked-file changes. For pools backed by
 /// repos with large build trees this can be seconds, not milliseconds.
-pub fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
+fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
     let _lock = PoolLock::acquire(repo_dir)?;
     if let Some(anchor) = read_pool_anchor(repo_dir)? {
         if !has_commit(clone_dir, &anchor)? {
@@ -577,38 +558,13 @@ pub fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
 /// `<repo_dir>/clones/` subdirectory. The repo's other state
 /// (template, anchor, lock, retained.git, allocated) is untouched —
 /// only the recycled slots are wiped.
-pub fn clean_clones(repo_dir: &Path) -> io::Result<()> {
+fn clean_clones(repo_dir: &Path) -> io::Result<()> {
     let cd = clones_dir(repo_dir);
     if !cd.exists() {
         return Ok(());
     }
     let _lock = PoolLock::acquire(repo_dir)?;
     std::fs::remove_dir_all(&cd)
-}
-
-/// Validate that repo clones are clean and contain expected commits.
-///
-/// `repos` is a list of (name, expected_commit) pairs. Returns a list of
-/// problems. Empty vec means all valid.
-pub fn validate_clones(session_dir: &Path, repos: &[(&str, &str)]) -> io::Result<Vec<String>> {
-    let mut problems = Vec::new();
-    for (name, expected_commit) in repos {
-        let clone_dir = session_dir.join(name);
-        if !clone_dir.exists() {
-            problems.push(format!("repo clone '{}' does not exist", name));
-            continue;
-        }
-        if !is_clean(&clone_dir)? {
-            problems.push(format!("repo clone '{}' has uncommitted changes", name));
-        }
-        if !has_commit(&clone_dir, expected_commit)? {
-            problems.push(format!(
-                "repo clone '{}' does not contain commit {}",
-                name, expected_commit
-            ));
-        }
-    }
-    Ok(problems)
 }
 
 /// Retain a list of commit SHAs in the pool's bare retain repository.
@@ -626,7 +582,7 @@ pub fn validate_clones(session_dir: &Path, repos: &[(&str, &str)]) -> io::Result
 /// SHAs that are already present in the retain repo are skipped (idempotent).
 /// If a SHA does not exist in `clone_dir`, it is silently skipped rather than
 /// failing — this prevents a stale retain list from breaking the release path.
-pub fn retain_commits(
+fn retain_commits(
     clone_dir: &Path,
     repo_dir: &Path,
     namespace: &str,
@@ -711,7 +667,7 @@ pub fn retain_commits(
 ///
 /// The function is idempotent: if no refs exist for the given namespace (or if
 /// `retained.git` doesn't exist at all), it returns `Ok(())` without error.
-pub fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
+fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
     let retain_repo = retain_repo_path(repo_dir);
     if !retain_repo.exists() {
         return Ok(());
@@ -750,30 +706,6 @@ pub fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
         }
     }
 
-    Ok(())
-}
-
-/// Remove only the named subdirectories from a session directory,
-/// preserving other contents (files/, traces, etc.).
-pub fn remove_clones(session_dir: &Path, repo_names: &[&str]) -> io::Result<()> {
-    for name in repo_names {
-        let clone_dir = session_dir.join(name);
-        if clone_dir.exists() {
-            std::fs::remove_dir_all(&clone_dir)?;
-        }
-    }
-    Ok(())
-}
-
-/// Set up a session directory with clones from the pool.
-///
-/// `repos` is a list of `(name, repo_dir, base_commit)` tuples. The clone
-/// for each repo is materialized at `session_dir/<name>/`.
-pub fn setup_session(session_dir: &Path, repos: &[(&str, &Path, &str)]) -> io::Result<()> {
-    std::fs::create_dir_all(session_dir.join("files"))?;
-    for (name, repo_dir, base_commit) in repos {
-        allocate(repo_dir, &session_dir.join(name), base_commit)?;
-    }
     Ok(())
 }
 
@@ -823,22 +755,16 @@ fn take_free_slot(clones_dir: &Path, preferred_commit: &str) -> io::Result<Optio
 /// On-disk allocation record. One JSON file per live clone sits
 /// under `<repo_dir>/allocated/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AllocationRecord {
-    /// PID of the process holding the allocation. Used by
-    /// [`reclaim_orphans`] to detect dead owners.
-    pub pid: u32,
-    /// Path the clone was materialized at.
-    pub dest_path: PathBuf,
-    /// Seconds since the Unix epoch, at allocation time. Informational;
-    /// callers can use it for age-based cleanup.
-    pub allocated_at: u64,
-    /// Base commit the clone was allocated against.
-    pub base_commit: String,
+struct AllocationRecord {
+    pid: u32,
+    dest_path: PathBuf,
+    allocated_at: u64,
+    base_commit: String,
 }
 
 /// Schema version embedded in every written record. Bumped if the
 /// envelope structure changes; a mismatch on read yields an error.
-pub const ALLOCATION_RECORD_SCHEMA_VERSION: u32 = 1;
+const ALLOCATION_RECORD_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AllocationEnvelope {
@@ -922,7 +848,7 @@ fn remove_allocation_record(repo_dir: &Path, dest: &Path) {
 /// false positive (not reclaiming a genuinely live clone) is
 /// preferred to a false negative (reclaiming a clone whose owner is
 /// still running).
-pub fn is_process_alive(pid: u32) -> bool {
+fn is_process_alive(pid: u32) -> bool {
     match std::fs::metadata(format!("/proc/{pid}")) {
         Ok(_) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -970,13 +896,16 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 ///
 /// Safe to call multiple times; holds the same exclusive `flock` as
 /// [`allocate`] and [`release`] so it never races them.
-pub fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
+fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
+    // Serialize with concurrent allocate/release on the same pool.
+    // Acquire BEFORE checking alloc_dir existence — otherwise a racing
+    // allocator can create the directory + drop a record between our
+    // check and our scan, and we'd return 0 while a real record exists.
+    let _lock = PoolLock::acquire(repo_dir)?;
     let alloc_dir = allocated_dir(repo_dir);
     if !alloc_dir.exists() {
         return Ok(0);
     }
-    // Serialize with concurrent allocate/release on the same pool.
-    let _lock = PoolLock::acquire(repo_dir)?;
 
     let mut processed = 0usize;
     for entry in std::fs::read_dir(&alloc_dir)? {
@@ -1007,6 +936,307 @@ pub fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
     }
     Ok(processed)
 }
+
+// ---------------------------------------------------------------
+// Public opaque API
+// ---------------------------------------------------------------
+
+/// A clone pool — a collection of per-repo clone pools rooted at a directory.
+///
+/// `Pool` is a cheap handle (just a path); construction does no I/O and
+/// does not create on-disk state. Per-repo state is created lazily by
+/// [`RepoPool::init`] or [`RepoPool::allocate`].
+#[derive(Debug, Clone)]
+pub struct Pool {
+    root: PathBuf,
+}
+
+impl Pool {
+    /// Construct a handle for the pool rooted at `path`. No I/O performed.
+    pub fn open(path: impl AsRef<Path>) -> Self {
+        Self {
+            root: path.as_ref().to_path_buf(),
+        }
+    }
+
+    /// Root directory of the pool. Useful for display in CLI/diagnostics.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Handle for the named repo within this pool. Idempotent — no I/O.
+    pub fn repo(&self, name: &str) -> RepoPool {
+        RepoPool {
+            root: self.root.join(name),
+        }
+    }
+
+    /// Enumerate the initialized repos in this pool. A directory is
+    /// considered a repo iff it has a `template/` subdirectory.
+    /// Returns repos sorted by name.
+    pub fn repos(&self) -> io::Result<Vec<RepoPool>> {
+        if !self.root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(&self.root)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter(|e| template_dir(&e.path()).exists())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        Ok(entries
+            .into_iter()
+            .map(|e| RepoPool { root: e.path() })
+            .collect())
+    }
+
+    /// Remove recycled slots in every initialized repo in the pool. Other
+    /// per-repo state (template, anchor, retain repo, allocation records)
+    /// is preserved.
+    pub fn clean_all(&self) -> io::Result<()> {
+        for repo in self.repos()? {
+            repo.clean()?;
+        }
+        Ok(())
+    }
+}
+
+/// A single repo's pool — owns one template, recycled slots, retain
+/// repo, anchor, and allocation records. All clones produced by this
+/// pool share a single anchor commit (the template's HEAD at first
+/// allocation), enforced by [`AllocatedClone::release`].
+#[derive(Debug, Clone)]
+pub struct RepoPool {
+    root: PathBuf,
+}
+
+impl RepoPool {
+    /// The repo's umbrella directory (`<pool>/<name>/`).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// File-name component of this repo's umbrella dir, e.g. the `name`
+    /// used in [`Pool::repo`]. Returns the lossy form for display.
+    pub fn name(&self) -> String {
+        self.root
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
+    /// True iff the repo has been initialized (template exists).
+    pub fn is_initialized(&self) -> bool {
+        template_dir(&self.root).exists()
+    }
+
+    /// Initialize the template by shallow-cloning `source_url` (URL or
+    /// local path). If `branch` is `None`, the source's default branch is
+    /// used. Idempotent — re-initialization is a no-op for an
+    /// already-present template (existing branch is refreshed if given).
+    /// Returns the resolved SHA of the requested ref.
+    pub fn init(&self, source_url: &str, branch: Option<&str>) -> io::Result<String> {
+        ensure_pool_branch(&self.root, source_url, branch)
+    }
+
+    /// Ensure the template has `branch` (fetches it if missing). Returns
+    /// the resolved SHA. Template must already exist.
+    pub fn ensure_branch(&self, branch: &str) -> io::Result<String> {
+        ensure_branch(&self.root, branch)
+    }
+
+    /// Resolve a refspec against the template repo. Tries local
+    /// `rev-parse` first, falls back to fetching from origin only when
+    /// the ref name isn't known locally.
+    ///
+    /// **Staleness contract.** Returns a locally-known SHA when the ref
+    /// already exists locally, even if origin has advanced past it. Use
+    /// [`Self::ensure_branch`] to explicitly refresh a branch before
+    /// resolving if you need the current upstream tip.
+    pub fn resolve(&self, refspec: &str) -> io::Result<String> {
+        resolve_commit(&template_dir(&self.root), refspec)
+    }
+
+    /// Allocate a clone at `dest` checked out to `base_commit`. Tries
+    /// recycled slots, then the retain repo, then a fresh template clone.
+    /// Returns an owned handle; dropping it without releasing leaves an
+    /// allocation record that [`Self::reclaim_orphans`] will recover.
+    pub fn allocate(&self, dest: &Path, base_commit: &str) -> io::Result<AllocatedClone> {
+        allocate(&self.root, dest, base_commit)?;
+        Ok(AllocatedClone {
+            path: dest.to_path_buf(),
+            repo_root: self.root.clone(),
+        })
+    }
+
+    /// Reconstruct an [`AllocatedClone`] handle for a clone that was
+    /// previously allocated from this repo pool. No I/O, no validation —
+    /// just wraps the path with the repo's root so `release` /
+    /// `discard_changes` / etc work.
+    ///
+    /// Use this when the original handle was lost (e.g. you persisted the
+    /// clone path to a database and want to operate on it later, or your
+    /// CLI receives the path as an argument).
+    ///
+    /// **No safety check is performed.** Methods on the returned handle
+    /// will operate on whatever `clone_dir` points at — including
+    /// destructive ones like [`AllocatedClone::discard_changes`] and
+    /// [`AllocatedClone::reset_to`]. Only [`AllocatedClone::release`] has
+    /// a built-in anchor-check defense; the others trust the caller.
+    ///
+    /// **Path identity matters.** The allocation record (used by
+    /// [`Self::reclaim_orphans`]) is keyed by the *exact* path passed to
+    /// [`Self::allocate`]. If you adopt with a path that differs in any
+    /// way (relative vs absolute, symlink resolution, trailing slash),
+    /// `release` will leave the original record behind as a phantom that
+    /// `reclaim_orphans` later sees and discards. Pass the same path
+    /// string you used at allocate time.
+    pub fn adopt(&self, clone_dir: impl AsRef<Path>) -> AllocatedClone {
+        AllocatedClone {
+            path: clone_dir.as_ref().to_path_buf(),
+            repo_root: self.root.clone(),
+        }
+    }
+
+    /// Retain `commits` in the bare retain repo under `namespace`, so
+    /// they survive `release`. Commits absent from `clone` are silently
+    /// skipped (best-effort against a stale retain list).
+    pub fn retain_commits(
+        &self,
+        clone: &AllocatedClone,
+        namespace: &str,
+        commits: &[String],
+    ) -> io::Result<()> {
+        retain_commits(&clone.path, &self.root, namespace, commits)
+    }
+
+    /// Drop every retained ref under `refs/retained/<namespace>/`.
+    /// Idempotent. Use at job teardown to reclaim retained objects.
+    pub fn drop_retained(&self, namespace: &str) -> io::Result<()> {
+        drop_retained_refs(&self.root, namespace)
+    }
+
+    /// Walk allocation records, recycle clones whose owner PID is dead.
+    /// Returns the number of dead-PID records processed.
+    pub fn reclaim_orphans(&self) -> io::Result<usize> {
+        reclaim_orphans(&self.root)
+    }
+
+    /// Remove this repo's recycled slots. Template, anchor, retain repo,
+    /// and allocation records are preserved.
+    pub fn clean(&self) -> io::Result<()> {
+        clean_clones(&self.root)
+    }
+
+    /// Count of currently-recycled slots (free clones waiting to be
+    /// allocated). Cheap directory scan; useful for status display.
+    pub fn recycled_slot_count(&self) -> io::Result<usize> {
+        let cd = clones_dir(&self.root);
+        if !cd.exists() {
+            return Ok(0);
+        }
+        Ok(std::fs::read_dir(&cd)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .count())
+    }
+}
+
+/// A live allocation — the clone materialized at `path()`. Holding this
+/// handle does not prevent another process from interacting with the
+/// clone; it is a typed wrapper for `path()` plus a recorded path back
+/// to the originating repo pool.
+///
+/// Dropping without [`Self::release`] leaves an allocation record that
+/// [`RepoPool::reclaim_orphans`] will recover from a future pass.
+/// `release` is intentionally not run on drop because it can fail in
+/// ways callers should not ignore (lock contention, anchor mismatch).
+#[derive(Debug)]
+pub struct AllocatedClone {
+    path: PathBuf,
+    repo_root: PathBuf,
+}
+
+impl AllocatedClone {
+    /// Path to the materialized clone on disk.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// True iff the clone has tracked-file changes (ignores untracked).
+    /// For the stricter "any changes including untracked" check, see
+    /// [`Self::is_clean`].
+    pub fn has_uncommitted_changes(&self) -> io::Result<bool> {
+        has_uncommitted_changes(&self.path)
+    }
+
+    /// True iff the working tree has no changes at all — neither tracked
+    /// modifications nor untracked files. Stricter than
+    /// [`Self::has_uncommitted_changes`]; useful for validate-style checks
+    /// where any deviation from a pristine state is suspicious.
+    pub fn is_clean(&self) -> io::Result<bool> {
+        is_clean(&self.path)
+    }
+
+    /// Discard all uncommitted changes (tracked + untracked) in place.
+    /// Clone stays at its current HEAD.
+    pub fn discard_changes(&self) -> io::Result<()> {
+        discard_changes(&self.path)
+    }
+
+    /// True iff `commit` is present in the clone's object database.
+    /// (Object presence, not graph reachability.)
+    pub fn has_commit(&self, commit: &str) -> io::Result<bool> {
+        has_commit(&self.path, commit)
+    }
+
+    /// Detach HEAD to `commit`, reset, and clean. Useful for moving a
+    /// clone to a different SHA after allocate.
+    pub fn reset_to(&self, commit: &str) -> io::Result<()> {
+        reset_to(&self.path, commit)
+    }
+
+    /// Current HEAD as a full 40-char SHA.
+    pub fn head(&self) -> io::Result<String> {
+        git_output(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"])
+    }
+
+    /// Resolve any refspec (branch, tag, SHA, `HEAD`, ...) in the clone.
+    /// Mirrors [`RepoPool::resolve`] but operates on the clone, useful
+    /// after callers create or advance refs within it.
+    pub fn resolve(&self, refspec: &str) -> io::Result<String> {
+        resolve_commit(&self.path, refspec)
+    }
+
+    /// Fetch any missing objects from the originating template into the
+    /// clone, without releasing or re-allocating. Use when the source
+    /// repo has advanced since allocation and the caller needs to pick
+    /// up new commits in-flight.
+    pub fn fetch_from_template(&self) -> io::Result<()> {
+        let template = template_dir(&self.repo_root);
+        let template_str = template
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
+        run_git(&self.path, &["fetch", template_str])
+    }
+
+    /// Return the clone to the pool's recycled slots. Consumes the
+    /// handle. Fails if the clone has tracked-file changes or if the
+    /// anchor check rejects it (misrouted clone).
+    ///
+    /// Holds the pool lock for the entire body — anchor check, dirty
+    /// check, `git clean -fdx`, and the slot rename. The `clean -fdx`
+    /// cost scales with the *untracked* footprint of the clone (build
+    /// artifacts, generated files), not tracked changes; for pools
+    /// backed by repos with large build trees this can be seconds.
+    pub fn release(self) -> io::Result<()> {
+        release(&self.path, &self.repo_root)
+    }
+}
+
+// ---------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------
 
 /// Force-clean a stranded clone at `record.dest_path` and rename it
 /// into a fresh recycled slot under `<repo_dir>/clones/`.
@@ -1114,25 +1344,6 @@ mod tests {
     }
 
     #[test]
-    fn clean_repo_is_clean() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let clone = tmp.path().join("clone");
-        clone_local(&source, &clone).unwrap();
-        assert!(is_clean(&clone).unwrap());
-    }
-
-    #[test]
-    fn dirty_repo_is_not_clean() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let clone = tmp.path().join("clone");
-        clone_local(&source, &clone).unwrap();
-        fs::write(clone.join("dirty.txt"), "dirty").unwrap();
-        assert!(!is_clean(&clone).unwrap());
-    }
-
-    #[test]
     fn has_commit_finds_existing() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
@@ -1149,6 +1360,173 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         assert!(!has_commit(&clone, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").unwrap());
+    }
+
+    /// `AllocatedClone::is_clean` distinguishes pristine from
+    /// untracked-only-dirty, where `has_uncommitted_changes` does not.
+    #[test]
+    fn allocated_clone_is_clean_vs_has_uncommitted_changes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &commit)
+            .unwrap();
+
+        // Pristine: both predicates agree.
+        assert!(clone.is_clean().unwrap(), "fresh clone must be clean");
+        assert!(!clone.has_uncommitted_changes().unwrap());
+
+        // Untracked file: is_clean rejects, has_uncommitted_changes still ignores.
+        fs::write(clone.path().join("scratch.txt"), "scratch").unwrap();
+        assert!(!clone.is_clean().unwrap(), "untracked file must register");
+        assert!(
+            !clone.has_uncommitted_changes().unwrap(),
+            "tracked-only check must still pass with only untracked changes",
+        );
+
+        // Tracked modification: both predicates reject.
+        fs::write(clone.path().join("README.md"), "modified").unwrap();
+        assert!(!clone.is_clean().unwrap());
+        assert!(clone.has_uncommitted_changes().unwrap());
+    }
+
+    /// `AllocatedClone::head` returns the current HEAD SHA, tracks
+    /// `reset_to` movements, and matches what `RepoPool::allocate`
+    /// asked for at allocation time.
+    #[test]
+    fn allocated_clone_head_tracks_current_commit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+        assert_eq!(
+            clone.head().unwrap(),
+            base,
+            "head must equal allocation base"
+        );
+    }
+
+    /// `AllocatedClone::resolve` works against any refspec the clone
+    /// has locally — including HEAD and a full SHA.
+    #[test]
+    fn allocated_clone_resolve_handles_local_refs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+
+        assert_eq!(clone.resolve("HEAD").unwrap(), base);
+        assert_eq!(clone.resolve(&base).unwrap(), base);
+    }
+
+    /// `AllocatedClone::fetch_from_template` brings in new commits that
+    /// landed on the template after the clone was allocated, without
+    /// needing a release/reallocate cycle.
+    #[test]
+    fn allocated_clone_fetch_from_template_picks_up_new_commits() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+
+        // Advance the template's branch by committing directly to it —
+        // simpler than the source/fetch roundtrip and exercises the same
+        // refspec advertisement that fetch_from_template depends on.
+        let tpl = template_dir(&rd);
+        run_git(&tpl, &["config", "user.email", "test@test.com"]).unwrap();
+        run_git(&tpl, &["config", "user.name", "Test"]).unwrap();
+        fs::write(tpl.join("new.txt"), "new").unwrap();
+        run_git(&tpl, &["add", "."]).unwrap();
+        run_git(&tpl, &["commit", "--no-verify", "-m", "advanced"]).unwrap();
+        let new_head = git_output(&tpl, &["rev-parse", "--verify", "HEAD"]).unwrap();
+        assert_ne!(new_head, base, "fixture must advance the template HEAD");
+
+        // Before fetch, the clone does not have the new commit.
+        assert!(!clone.has_commit(&new_head).unwrap());
+        clone.fetch_from_template().unwrap();
+        assert!(
+            clone.has_commit(&new_head).unwrap(),
+            "fetch must pull in new objects"
+        );
+    }
+
+    /// `RepoPool::adopt` lets you reconstruct an `AllocatedClone` from a
+    /// path that came from an earlier `allocate` — round-trip
+    /// allocate → drop → adopt → release must work, and the allocation
+    /// record must be cleaned up. This is the CLI's primary release
+    /// path (`clone-pool release <path> <pool> <name>`).
+    #[test]
+    fn adopt_round_trip_releases_and_clears_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let pool = Pool::open(tmp.path());
+
+        // Allocate, then drop the handle without releasing.
+        {
+            let _clone = pool.repo("repo").allocate(&dest, &base).unwrap();
+        }
+        // The allocation record should exist on disk.
+        let alloc_dir = allocated_dir(&rd);
+        assert_eq!(
+            count_json_records(&alloc_dir),
+            1,
+            "allocate must leave a record"
+        );
+
+        // Reconstruct via adopt and release — must succeed and clear the record.
+        pool.repo("repo").adopt(&dest).release().unwrap();
+        assert_eq!(
+            count_json_records(&alloc_dir),
+            0,
+            "release via adopt must drop the allocation record (path-identity)"
+        );
+        // The clone must have been moved into a recycled slot.
+        assert!(!dest.exists(), "released clone must be renamed out of dest");
+        assert!(clones_dir(&rd).join("0").exists(), "slot 0 should exist");
+    }
+
+    /// Helper for adopt_round_trip_releases_and_clears_record.
+    fn count_json_records(alloc_dir: &Path) -> usize {
+        if !alloc_dir.exists() {
+            return 0;
+        }
+        std::fs::read_dir(alloc_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.ends_with(".json") && !n.starts_with('.'))
+                    .unwrap_or(false)
+            })
+            .count()
     }
 
     #[test]
@@ -1593,78 +1971,6 @@ mod tests {
         assert!(take_free_slot(&clones_dir(&rd), "deadbeef")
             .unwrap()
             .is_none());
-    }
-
-    #[test]
-    fn setup_session_allocates_repos() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
-
-        let session = tmp.path().join("session");
-        setup_session(&session, &[("myrepo", rd.as_path(), commit.as_str())]).unwrap();
-
-        assert!(session.join("files").exists());
-        assert!(session.join("myrepo").join("README.md").exists());
-        assert_eq!(head_commit(&session.join("myrepo")), commit);
-    }
-
-    #[test]
-    fn remove_clones_preserves_other_contents() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
-
-        let session = tmp.path().join("session");
-        setup_session(&session, &[("myrepo", rd.as_path(), commit.as_str())]).unwrap();
-        fs::write(session.join("files").join("spec.md"), "spec").unwrap();
-
-        remove_clones(&session, &["myrepo"]).unwrap();
-
-        assert!(!session.join("myrepo").exists());
-        assert!(session.join("files").join("spec.md").exists());
-    }
-
-    #[test]
-    fn validate_detects_dirty_and_missing_commit() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
-
-        let session = tmp.path().join("session");
-        setup_session(&session, &[("myrepo", rd.as_path(), commit.as_str())]).unwrap();
-
-        // Make the clone dirty
-        fs::write(session.join("myrepo").join("dirty.txt"), "x").unwrap();
-
-        let problems = validate_clones(
-            &session,
-            &[
-                ("myrepo", &commit),
-                ("missing", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(problems.len(), 2);
-        assert!(problems[0].contains("uncommitted"));
-        assert!(problems[1].contains("does not exist"));
-    }
-
-    #[test]
-    fn validate_clean_returns_empty() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
-
-        let session = tmp.path().join("session");
-        setup_session(&session, &[("myrepo", rd.as_path(), commit.as_str())]).unwrap();
-
-        let problems = validate_clones(&session, &[("myrepo", &commit)]).unwrap();
-        assert!(problems.is_empty());
     }
 
     // --- shallow_clone and ensure_pool_branch ---

@@ -5,10 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clone_pool::{
-    allocate, clean_clones, clones_dir, discard_changes, ensure_branch, release, repo_dir,
-    resolve_commit, shallow_clone, template_dir, validate_clones,
-};
+use clone_pool::Pool;
 
 #[derive(Parser)]
 #[command(
@@ -64,11 +61,17 @@ enum Command {
     },
 
     /// Hard-reset and clean a clone. Throws away all uncommitted work.
-    Discard { clone_dir: PathBuf },
+    Discard {
+        clone_dir: PathBuf,
+        pool_dir: PathBuf,
+        name: String,
+    },
 
     /// Check that a clone is clean and contains --commit. Exits 1 if problems found.
     Validate {
         clone_dir: PathBuf,
+        pool_dir: PathBuf,
+        name: String,
         #[arg(long)]
         commit: String,
     },
@@ -128,81 +131,101 @@ fn run(cmd: Command) -> Result<(), CliError> {
             pool_dir,
             name,
         } => cmd_release(&clone_dir, &pool_dir, &name),
-        Command::Discard { clone_dir } => {
-            discard_changes(&clone_dir)?;
-            Ok(())
-        }
-        Command::Validate { clone_dir, commit } => cmd_validate(&clone_dir, &commit),
+        Command::Discard {
+            clone_dir,
+            pool_dir,
+            name,
+        } => cmd_discard(&clone_dir, &pool_dir, &name),
+        Command::Validate {
+            clone_dir,
+            pool_dir,
+            name,
+            commit,
+        } => cmd_validate(&clone_dir, &pool_dir, &name, &commit),
         Command::Status { pool_dir } => cmd_status(&pool_dir),
         Command::Clean { pool_dir, name } => cmd_clean(&pool_dir, name.as_deref()),
     }
 }
 
 fn cmd_add(pool_dir: &Path, name: &str, url: &str, branch: Option<&str>) -> Result<(), CliError> {
-    let rd = repo_dir(pool_dir, name);
-    let template = template_dir(&rd);
-    if template.exists() {
+    let repo = Pool::open(pool_dir).repo(name);
+    if repo.is_initialized() {
         return Err(CliError::Operation(format!(
-            "template already exists at {}",
-            template.display()
+            "template already exists for {} in {}",
+            name,
+            pool_dir.display()
         )));
     }
-    std::fs::create_dir_all(&rd)?;
-    shallow_clone(url, &template, branch)?;
-    let sha = resolve_commit(&template, branch.unwrap_or("HEAD"))?;
+    let sha = repo.init(url, branch)?;
     println!("{}", sha);
     Ok(())
 }
 
 fn cmd_ensure(pool_dir: &Path, name: &str, branch: &str) -> Result<(), CliError> {
-    let rd = repo_dir(pool_dir, name);
-    if !template_dir(&rd).exists() {
+    let repo = Pool::open(pool_dir).repo(name);
+    if !repo.is_initialized() {
         return Err(CliError::Operation(format!(
-            "template does not exist at {} — use `add` first",
-            template_dir(&rd).display()
+            "template does not exist for {} in {} — use `add` first",
+            name,
+            pool_dir.display()
         )));
     }
-    let sha = ensure_branch(&rd, branch)?;
+    let sha = repo.ensure_branch(branch)?;
     println!("{}", sha);
     Ok(())
 }
 
 fn cmd_acquire(pool_dir: &Path, name: &str, dest: &Path, commit: &str) -> Result<(), CliError> {
-    let rd = repo_dir(pool_dir, name);
-    if !template_dir(&rd).exists() {
+    let repo = Pool::open(pool_dir).repo(name);
+    if !repo.is_initialized() {
         return Err(CliError::Operation(format!(
-            "template does not exist at {} — use `add` first",
-            template_dir(&rd).display()
+            "template does not exist for {} in {} — use `add` first",
+            name,
+            pool_dir.display()
         )));
     }
-    allocate(&rd, dest, commit)?;
+    repo.allocate(dest, commit)?;
     Ok(())
 }
 
 fn cmd_release(clone_dir: &Path, pool_dir: &Path, name: &str) -> Result<(), CliError> {
-    let rd = repo_dir(pool_dir, name);
-    release(clone_dir, &rd)?;
+    Pool::open(pool_dir).repo(name).adopt(clone_dir).release()?;
     Ok(())
 }
 
-fn cmd_validate(clone_dir: &Path, commit: &str) -> Result<(), CliError> {
-    // Use the single-clone form: parent + single child name.
-    let parent = clone_dir.parent().ok_or_else(|| {
-        CliError::Operation(format!(
-            "clone path {} has no parent directory",
-            clone_dir.display()
-        ))
-    })?;
-    let name = clone_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| {
-            CliError::Operation(format!(
-                "clone path {} has no file name",
-                clone_dir.display()
-            ))
-        })?;
-    let problems = validate_clones(parent, &[(name, commit)])?;
+fn cmd_discard(clone_dir: &Path, pool_dir: &Path, name: &str) -> Result<(), CliError> {
+    Pool::open(pool_dir)
+        .repo(name)
+        .adopt(clone_dir)
+        .discard_changes()?;
+    Ok(())
+}
+
+fn cmd_validate(
+    clone_dir: &Path,
+    pool_dir: &Path,
+    name: &str,
+    commit: &str,
+) -> Result<(), CliError> {
+    let clone = Pool::open(pool_dir).repo(name).adopt(clone_dir);
+    let mut problems: Vec<String> = Vec::new();
+    if !clone.path().exists() {
+        problems.push(format!("clone {} does not exist", clone.path().display()));
+    } else {
+        if !clone.is_clean()? {
+            problems.push(format!(
+                "clone {} is not clean (tracked or untracked changes present)",
+                clone.path().display()
+            ));
+        }
+        if !clone.has_commit(commit)? {
+            problems.push(format!(
+                "clone {} does not contain commit {}",
+                clone.path().display(),
+                commit
+            ));
+        }
+    }
     for p in &problems {
         println!("{}", p);
     }
@@ -223,34 +246,19 @@ fn cmd_status(pool_dir: &Path) -> Result<(), CliError> {
             pool_dir.display()
         )));
     }
-    let mut entries: Vec<_> = std::fs::read_dir(pool_dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .filter(|e| template_dir(&e.path()).exists())
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
-
-    if entries.is_empty() {
+    let pool = Pool::open(pool_dir);
+    let repos = pool.repos()?;
+    if repos.is_empty() {
         println!("(no repos in pool)");
         return Ok(());
     }
-
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let rd = entry.path();
-        let head = resolve_commit(&template_dir(&rd), "HEAD")
+    for repo in repos {
+        let head = repo
+            .resolve("HEAD")
             .map(|s| s[..s.len().min(12)].to_string())
             .unwrap_or_else(|_| "(unreadable)".to_string());
-        let cd = clones_dir(&rd);
-        let slots = if cd.exists() {
-            std::fs::read_dir(&cd)?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .count()
-        } else {
-            0
-        };
-        println!("{}  HEAD={}  recycled_slots={}", name, head, slots);
+        let slots = repo.recycled_slot_count()?;
+        println!("{}  HEAD={}  recycled_slots={}", repo.name(), head, slots);
     }
     Ok(())
 }
@@ -262,22 +270,10 @@ fn cmd_clean(pool_dir: &Path, name: Option<&str>) -> Result<(), CliError> {
             pool_dir.display()
         )));
     }
+    let pool = Pool::open(pool_dir);
     match name {
-        Some(n) => clean_clones(&repo_dir(pool_dir, n))?,
-        None => {
-            for entry in std::fs::read_dir(pool_dir)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let rd = entry.path();
-                // Only operate on real repo dirs (those with a template
-                // subdirectory). Anything else in the pool is ignored.
-                if template_dir(&rd).exists() {
-                    clean_clones(&rd)?;
-                }
-            }
-        }
+        Some(n) => pool.repo(n).clean()?,
+        None => pool.clean_all()?,
     }
     Ok(())
 }

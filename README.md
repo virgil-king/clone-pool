@@ -78,8 +78,8 @@ clone-pool status /tmp/mypool
 | `ensure <pool-dir> <name> --branch <b>` | Ensure the template has branch `<b>` (fetches if missing). Prints the SHA. |
 | `acquire <pool-dir> <name> <dest> --commit <sha>` | Allocate a clone at `<dest>`, checked out to `<sha>`. |
 | `release <clone-dir> <pool-dir> <name>` | Return a clone to the pool's recycled slots. Fails on dirty tracked files. |
-| `discard <clone-dir>` | Hard-reset and clean to throw away in-progress work. |
-| `validate <clone-dir> --commit <sha>` | Check the clone is clean and contains `<sha>`. Exits 1 on problems. |
+| `discard <clone-dir> <pool-dir> <name>` | Hard-reset and clean to throw away in-progress work. |
+| `validate <clone-dir> <pool-dir> <name> --commit <sha>` | Check the clone is clean and contains `<sha>`. Exits 1 on problems. |
 | `status <pool-dir>` | Show each template's HEAD and recycled slot count. |
 | `clean <pool-dir> [<name>]` | Remove recycled slots for one repo or all repos. Templates are kept. |
 
@@ -87,22 +87,56 @@ Exit codes: `0` success, `1` operation failure, `2` bad arguments.
 
 ## Library use
 
+The library exposes three opaque handle types — `Pool`, `RepoPool`, and
+`AllocatedClone` — and no direct path manipulation. Construction is
+cheap (no I/O); on-disk state appears lazily as you call methods.
+
 ```rust
-use clone_pool::{allocate, ensure_pool_branch, release, repo_dir};
+use clone_pool::Pool;
 use std::path::Path;
 
-let pool = Path::new("/tmp/mypool");
-let rd = repo_dir(pool, "myrepo");
+let pool = Pool::open("/tmp/mypool");
+let repo = pool.repo("myrepo");
 
-let sha = ensure_pool_branch(&rd, "https://github.com/foo/bar.git", Some("main"))?;
+// Initialize the template (idempotent).
+let sha = repo.init("https://github.com/foo/bar.git", Some("main"))?;
 
-let session = Path::new("/tmp/work");
-allocate(&rd, session, &sha)?;
+// Allocate a clone at a destination path.
+let clone = repo.allocate(Path::new("/tmp/work"), &sha)?;
 
-// ... use the clone ...
+// Use the clone:
+assert!(clone.is_clean()?);
+let head = clone.head()?;
+// ... edit files, commit, etc. via the path() ...
+let _ = clone.path();
 
-release(session, &rd)?;
+// Return it to the pool.
+clone.release()?;
 ```
+
+Other surface highlights:
+
+- `Pool::repos()` enumerates initialized repos; `Pool::clean_all()`
+  wipes every repo's recycled slots.
+- `RepoPool::resolve(refspec)`, `RepoPool::ensure_branch(branch)`,
+  `RepoPool::reclaim_orphans()`, `RepoPool::clean()`.
+- `RepoPool::retain_commits(clone, namespace, &shas)` /
+  `RepoPool::drop_retained(namespace)` — preserve in-progress commits
+  across `release`. `retain_commits` requires an `AllocatedClone`
+  handle (the source of the objects); the bare retain repo
+  cross-references retained refs by `<namespace>/<sha>`.
+- `RepoPool::adopt(path)` reconstructs an `AllocatedClone` handle from
+  a path — useful when the original handle was lost across a process
+  boundary (e.g. you persisted the path to a database).
+- `AllocatedClone` methods: `path`, `head`, `resolve`, `is_clean`,
+  `has_uncommitted_changes`, `has_commit`, `reset_to`,
+  `discard_changes`, `fetch_from_template`, `release`.
+
+Dropping an `AllocatedClone` without calling `release` leaves the
+allocation record on disk; a later `RepoPool::reclaim_orphans()` will
+sanitize the clone and recycle it. Auto-release on Drop is intentionally
+not used because release can fail (anchor mismatch, dirty tracked
+files) and callers should not ignore those errors.
 
 See `src/lib.rs` for the full API and tests.
 

@@ -127,6 +127,55 @@ the pool by one slot.
 
 **Risk.** Low. Adds a single rename on the error path.
 
+### [x] API-opaque. Hide implementation details behind opaque handles
+
+Replace the path-based free-function public API with three opaque
+handle types: `Pool`, `RepoPool`, `AllocatedClone`. Every old free
+function (`allocate`, `release`, `is_clean`, `has_commit`,
+`resolve_commit`, `reset_to`, `clone_local`, `shallow_clone`,
+`ensure_branch`, `ensure_pool_branch`, `clean_clones`,
+`retain_commits`, `drop_retained_refs`, `discard_changes`,
+`has_uncommitted_changes`, `is_process_alive`, `reclaim_orphans`)
+becomes a crate-private helper or a method on the new types. Path
+generators (`repo_dir`, `template_dir`, `clones_dir`, `allocated_dir`)
+and the `AllocationRecord` struct + schema const lose `pub`. Drop
+`validate_clones` / `setup_session` / `remove_clones` orchestrators
+entirely — they were 2-3 line caller loops.
+
+New public surface:
+
+- `Pool::{open, root, repo, repos, clean_all}`
+- `RepoPool::{root, name, is_initialized, init, ensure_branch,
+  resolve, allocate, adopt, retain_commits, drop_retained,
+  reclaim_orphans, clean, recycled_slot_count}`
+- `AllocatedClone::{path, head, resolve, is_clean,
+  has_uncommitted_changes, has_commit, reset_to, discard_changes,
+  fetch_from_template, release}`
+
+`adopt(path)` reconstructs a handle from a path — the CLI's release /
+discard / validate paths use this, and peer code that persists clone
+paths across process boundaries will too.
+
+**Outcome.** 600+ insertions / 360+ deletions across `src/lib.rs`,
+`src/main.rs`, `tests/local_only_repo.rs`, `README.md`. All 59 tests
+pass (4 new). Pre-existing `reclaim_orphans` lock-ordering bug
+(early-return outside lock) fixed in the same commit. Peer projects
+(skookum, council-skookum) still consume the old free-function API
+and need follow-up commits.
+
+### [ ] Follow-up: `AllocatedClone::reuse_at(commit)`
+
+`release()` consumes `self`, so the "release + immediately re-allocate
+at a new commit" pattern requires `clone.release()?; repo.allocate(path, sha)?`,
+which takes the pool lock twice and round-trips through slot rename.
+For high-churn callers (build sandboxes) this is wasteful. A
+`reuse_at(commit)` method could hold one lock through anchor-check →
+sanitize → in-place fetch + reset, without renaming the directory.
+
+**Risk.** Medium. Needs careful design — the in-place path skips the
+recycled-slot dance, so it must not break the slot-lifecycle invariants
+the allocation-record/reclaim logic relies on.
+
 ---
 
 ## Phase 1 — Safe, scoped fixes

@@ -1,9 +1,9 @@
-//! `resolve_commit` must succeed against repos with no origin remote,
+//! `RepoPool::resolve` must succeed against repos with no origin remote,
 //! provided the ref exists locally. It attempts local
 //! `rev-parse --verify` first and only falls back to a fetch from
 //! origin when local resolution fails.
 
-use clone_pool::resolve_commit;
+use clone_pool::Pool;
 use std::process::Command;
 use tempfile::tempdir;
 
@@ -20,40 +20,53 @@ fn run_git(dir: &std::path::Path, args: &[&str]) {
     );
 }
 
-/// Set up a minimal local-only repo with a single commit and NO origin remote.
-fn init_local_repo(repo: &std::path::Path) {
-    run_git(repo, &["init"]);
-    run_git(repo, &["config", "user.email", "test@example.com"]);
-    run_git(repo, &["config", "user.name", "test"]);
-    std::fs::write(repo.join("README"), "hello").unwrap();
-    run_git(repo, &["add", "."]);
-    run_git(repo, &["commit", "-m", "first"]);
-}
-
-#[test]
-fn resolve_commit_works_with_no_origin_remote() {
+/// Set up a minimal local-only repo with a single commit and NO origin
+/// remote, then point a `RepoPool` at it as its template directory.
+/// Returns (pool_root, repo_name) for opening with `Pool::open`.
+fn init_local_only_template() -> (tempfile::TempDir, String) {
     let tmp = tempdir().unwrap();
-    let repo = tmp.path();
-    init_local_repo(repo);
+    let pool_root = tmp.path();
+    let name = "local-only";
 
-    // Confirm there is no origin remote.
+    // Use the umbrella layout directly: <pool>/<name>/template/
+    let template = pool_root.join(name).join("template");
+    std::fs::create_dir_all(&template).unwrap();
+    run_git(&template, &["init"]);
+    run_git(&template, &["config", "user.email", "test@example.com"]);
+    run_git(&template, &["config", "user.name", "test"]);
+    std::fs::write(template.join("README"), "hello").unwrap();
+    run_git(&template, &["add", "."]);
+    run_git(&template, &["commit", "-m", "first"]);
+
+    // Confirm there is no origin remote on the template.
     let remotes = Command::new("git")
         .args(["remote"])
-        .current_dir(repo)
+        .current_dir(&template)
         .output()
         .unwrap();
     assert!(
         String::from_utf8_lossy(&remotes.stdout).trim().is_empty(),
-        "fixture repo must have no remotes"
+        "template must have no remotes for this test"
     );
 
+    (tmp, name.to_string())
+}
+
+#[test]
+fn resolve_works_with_no_origin_remote() {
+    let (tmp, name) = init_local_only_template();
+    let repo = Pool::open(tmp.path()).repo(&name);
+
     // Should resolve HEAD locally without trying to fetch from origin.
-    let sha = resolve_commit(repo, "HEAD").expect("HEAD must resolve in local-only repo");
+    let sha = repo
+        .resolve("HEAD")
+        .expect("HEAD must resolve in local-only repo");
     assert_eq!(sha.len(), 40, "expected full 40-char SHA, got: {sha}");
 
     // Should also resolve the default branch by name.
-    let branch_sha = resolve_commit(repo, "main")
-        .or_else(|_| resolve_commit(repo, "master"))
+    let branch_sha = repo
+        .resolve("main")
+        .or_else(|_| repo.resolve("master"))
         .expect("default branch must resolve in local-only repo");
     assert_eq!(
         branch_sha, sha,
@@ -62,32 +75,26 @@ fn resolve_commit_works_with_no_origin_remote() {
 }
 
 #[test]
-fn resolve_commit_resolves_full_sha_in_local_only_repo() {
-    let tmp = tempdir().unwrap();
-    let repo = tmp.path();
-    init_local_repo(repo);
+fn resolve_works_for_full_sha_in_local_only_repo() {
+    let (tmp, name) = init_local_only_template();
+    let repo = Pool::open(tmp.path()).repo(&name);
 
-    // Get the HEAD SHA via git directly (bypassing resolve_commit).
-    let out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    let expected_sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // Get HEAD via the public API itself; we want to round-trip the SHA.
+    let head_sha = repo.resolve("HEAD").unwrap();
 
-    // Resolving by full SHA must work without an origin.
-    let resolved =
-        resolve_commit(repo, &expected_sha).expect("full SHA must resolve in local-only repo");
-    assert_eq!(resolved, expected_sha);
+    let resolved = repo
+        .resolve(&head_sha)
+        .expect("full SHA must resolve in local-only repo");
+    assert_eq!(resolved, head_sha);
 }
 
 #[test]
-fn resolve_commit_fails_clearly_on_unresolvable_ref() {
-    let tmp = tempdir().unwrap();
-    let repo = tmp.path();
-    init_local_repo(repo);
+fn resolve_fails_clearly_on_unresolvable_ref() {
+    let (tmp, name) = init_local_only_template();
+    let repo = Pool::open(tmp.path()).repo(&name);
 
-    let err = resolve_commit(repo, "nonexistent_ref_xyz")
+    let err = repo
+        .resolve("nonexistent_ref_xyz")
         .expect_err("must fail on a ref that doesn't exist locally or on origin");
     let msg = err.to_string();
 
