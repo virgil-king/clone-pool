@@ -946,7 +946,12 @@ fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
 /// `Pool` is a cheap handle (just a path); construction does no I/O and
 /// does not create on-disk state. Per-repo state is created lazily by
 /// [`RepoPool::init`] or [`RepoPool::allocate`].
-#[derive(Debug, Clone)]
+///
+/// Serializes transparently as its root path string (via `serde`), so
+/// callers can persist a `Pool` field in their config without writing
+/// custom (de)serialization.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Pool {
     root: PathBuf,
 }
@@ -1005,7 +1010,12 @@ impl Pool {
 /// repo, anchor, and allocation records. All clones produced by this
 /// pool share a single anchor commit (the template's HEAD at first
 /// allocation), enforced by [`AllocatedClone::release`].
-#[derive(Debug, Clone)]
+///
+/// Serializes transparently as its umbrella directory path string (via
+/// `serde`), so callers can persist a `RepoPool` field in their config
+/// without writing custom (de)serialization.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct RepoPool {
     root: PathBuf,
 }
@@ -1428,6 +1438,30 @@ mod tests {
         clone.release().unwrap();
         // Slot 0 must exist in the recycled clones dir.
         assert!(clones_dir(&rd).join("0").exists());
+    }
+
+    /// `Pool` and `RepoPool` serialize transparently as their path —
+    /// callers can persist them in JSON / TOML config without writing
+    /// custom (de)serialization. Round-trip preserves equality.
+    #[test]
+    fn pool_and_repo_pool_serde_round_trip() {
+        let pool = Pool::open("/some/pool");
+        let json = serde_json::to_string(&pool).unwrap();
+        assert_eq!(
+            json, r#""/some/pool""#,
+            "Pool must serialize as a path string"
+        );
+        let back: Pool = serde_json::from_str(&json).unwrap();
+        assert_eq!(pool, back);
+
+        let repo = RepoPool::open("/some/pool/myrepo");
+        let json = serde_json::to_string(&repo).unwrap();
+        assert_eq!(
+            json, r#""/some/pool/myrepo""#,
+            "RepoPool must serialize as a path string"
+        );
+        let back: RepoPool = serde_json::from_str(&json).unwrap();
+        assert_eq!(repo, back);
     }
 
     /// `AllocatedClone::head` returns the current HEAD SHA, tracks
