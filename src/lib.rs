@@ -389,13 +389,19 @@ pub fn write_pool_anchor(repo_dir: &Path, commit: &str) -> io::Result<()> {
 /// Holds an exclusive `flock` on `repo_dir` for the duration of the call,
 /// so concurrent allocators and releasers on the same pool serialize.
 ///
-/// On success writes an allocation record at
-/// `<repo_dir>/allocated/<slot_id>.json` so that a later
-/// [`reclaim_orphans`] pass can return the clone to the pool if the
-/// owning process dies before [`release`] runs. The record is
-/// best-effort: if writing it fails after the clone has already been
-/// materialized, the error is returned but the clone is left in place
-/// (the caller can still release it manually).
+/// **Crash safety.** The allocation record is written *before*
+/// materialization, naming `dest` as the destination this process owns.
+/// If the process dies anywhere during materialization, a later
+/// [`reclaim_orphans`] pass finds the record and:
+///
+/// - If `dest` doesn't exist (record written but clone never started), it
+///   drops the record.
+/// - If `dest` exists but is half-formed (clone started but not finished),
+///   it force-removes the directory and drops the record.
+/// - If `dest` is a valid clone, it sanitizes and recycles it as a slot.
+///
+/// On a fatal materialization error returned from this call, the partial
+/// `dest` is cleaned up and the record is removed before returning.
 pub fn allocate(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<()> {
     let template = template_dir(repo_dir);
     let _lock = PoolLock::acquire(repo_dir)?;
@@ -403,59 +409,65 @@ pub fn allocate(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<(
         let head = resolve_commit(&template, "HEAD")?;
         write_pool_anchor(repo_dir, &head)?;
     }
+    // Reserve the destination first so a crash during materialization
+    // leaves a record that `reclaim_orphans` can resolve. The record's
+    // dest_path is canonicalized at this point, but `dest` does not yet
+    // exist, so `slot_id_for` falls back to the raw path — that's fine
+    // as long as we use the same raw path on every subsequent lookup,
+    // which we do (callers pass `dest` to `release`, and the record is
+    // identified by hash of canonicalize(dest) || dest, deterministic
+    // for the same input path).
+    write_allocation_record(repo_dir, dest, base_commit)?;
+
+    let materialize_result = materialize_allocation(repo_dir, &template, dest, base_commit);
+    if let Err(e) = materialize_result {
+        let _ = std::fs::remove_dir_all(dest);
+        remove_allocation_record(repo_dir, dest);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The body of [`allocate`] that actually materializes a clone at `dest`.
+/// Split out so the allocate path can be wrapped in fail-then-cleanup
+/// logic against a pre-written allocation record.
+fn materialize_allocation(
+    repo_dir: &Path,
+    template: &Path,
+    dest: &Path,
+    base_commit: &str,
+) -> io::Result<()> {
     let cd = clones_dir(repo_dir);
     if let Some(slot_path) = take_free_slot(&cd, base_commit)? {
         std::fs::rename(&slot_path, dest)?;
-        if let Err(e) = prepare_clone(dest, &template, base_commit) {
-            // Clean up so next attempt doesn't find a stale dir
-            let _ = std::fs::remove_dir_all(dest);
-            return Err(e);
-        }
-    } else {
-        // Check the bare retain repo for the requested commit before falling
-        // back to a fresh template clone. This handles the AskManager yield
-        // path: after a yield, the WIP commit lives in `retained.git` rather
-        // than in any slot or the template. Without this check, allocate would
-        // fall through to `clone_local + reset_to` which fails with "fatal:
-        // reference is not a tree" for a SHA that doesn't exist in the
-        // template.
-        let retain_repo = retain_repo_path(repo_dir);
-        if retain_repo.exists() && has_commit(&retain_repo, base_commit)? {
-            // Clone a fresh working tree from the template so `dest` has a full
-            // remote-tracking setup, then fetch the retained commit from the
-            // bare retain repo into it and check out at `base_commit`.
-            clone_local(&template, dest)?;
-            let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
-            })?;
-            if let Err(e) = (|| -> io::Result<()> {
-                // Fetch all retained objects from the bare repo into the clone.
-                // Using a wildcard refspec ensures we get all refs in one shot,
-                // including the specific SHA we need.
-                run_git(
-                    dest,
-                    &["fetch", retain_repo_str, "+refs/retained/*:refs/retained/*"],
-                )?;
-                reset_to(dest, base_commit)
-            })() {
-                let _ = std::fs::remove_dir_all(dest);
-                return Err(e);
-            }
-        } else {
-            // No recycled clones and no retain repo hit — clone fresh from
-            // template.
-            clone_local(&template, dest)?;
-            if let Err(e) = reset_to(dest, base_commit) {
-                let _ = std::fs::remove_dir_all(dest);
-                return Err(e);
-            }
-        }
+        prepare_clone(dest, template, base_commit)?;
+        return Ok(());
     }
-    // Record the allocation while still holding the pool lock so that
-    // a concurrent `reclaim_orphans` either sees the record or sees
-    // the slot still in `clones/`, never both.
-    write_allocation_record(repo_dir, dest, base_commit)?;
-    Ok(())
+    // Check the bare retain repo for the requested commit before falling
+    // back to a fresh template clone. This handles the AskManager yield
+    // path: after a yield, the WIP commit lives in `retained.git` rather
+    // than in any slot or the template. Without this check, allocate would
+    // fall through to `clone_local + reset_to` which fails with "fatal:
+    // reference is not a tree" for a SHA that doesn't exist in the
+    // template.
+    let retain_repo = retain_repo_path(repo_dir);
+    if retain_repo.exists() && has_commit(&retain_repo, base_commit)? {
+        clone_local(template, dest)?;
+        let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
+        })?;
+        // Fetch all retained objects from the bare repo into the clone.
+        // Using a wildcard refspec ensures we get all refs in one shot,
+        // including the specific SHA we need.
+        run_git(
+            dest,
+            &["fetch", retain_repo_str, "+refs/retained/*:refs/retained/*"],
+        )?;
+        return reset_to(dest, base_commit);
+    }
+    // No recycled clones and no retain repo hit — clone fresh from template.
+    clone_local(template, dest)?;
+    reset_to(dest, base_commit)
 }
 
 /// Fetch missing commit and reset. Used after moving a recycled clone to dest.
@@ -820,12 +832,14 @@ struct AllocationEnvelope {
 /// is stable for a given absolute path, so re-allocating to the same
 /// destination (which shouldn't happen under normal use, but might
 /// under a crash + retry) overwrites the prior record.
+/// Hash the destination path as the record's slot id. Uses the raw path
+/// — not `canonicalize` — because the record is written *before* `dest`
+/// exists (and `canonicalize` would silently fall back to the raw path
+/// at write-time and produce a *different* result at release-time once
+/// the path resolves through any symlinks). Stable input → stable id.
 fn slot_id_for(dest: &Path) -> String {
-    let canonical = std::fs::canonicalize(dest)
-        .ok()
-        .unwrap_or_else(|| dest.to_path_buf());
     let mut hasher = DefaultHasher::new();
-    canonical.hash(&mut hasher);
+    dest.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
@@ -916,18 +930,24 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
     Ok(env.record)
 }
 
-/// Walk every known allocation record and reclaim those whose owning
-/// PID is no longer alive.
+/// Walk every known allocation record and process those whose owning
+/// PID is no longer alive. For each:
 ///
-/// For each orphan: the clone at `dest_path` is force-cleaned
-/// (`git reset --hard HEAD` + `git clean -fdx`, same sanitization as
-/// [`release`]), renamed into a fresh recycled slot under
-/// `<repo_dir>/clones/`, and the allocation record removed. Live
+/// - If `dest_path` is a valid clone, it is force-cleaned
+///   (`git reset --hard HEAD` + `git clean -fdx`) and renamed into a
+///   fresh recycled slot under `<repo_dir>/clones/`.
+/// - If `dest_path` is half-materialized (crash mid-clone), it is
+///   force-removed.
+/// - If `dest_path` is gone (record outlived its clone), nothing on
+///   disk changes.
+///
+/// In every case the allocation record itself is removed. Live
 /// allocations are left untouched.
 ///
-/// Returns the count of reclaimed clones. Errors are propagated — a
-/// partial pass is possible (earlier orphans reclaimed before a later
-/// failure).
+/// Returns the number of dead-PID records *processed*, regardless of
+/// whether they corresponded to a reclaimable slot, a half-formed
+/// directory, or a phantom. Errors are propagated — a partial pass is
+/// possible (earlier records processed before a later failure).
 ///
 /// Safe to call multiple times; holds the same exclusive `flock` as
 /// [`allocate`] and [`release`] so it never races them.
@@ -939,7 +959,7 @@ pub fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
     // Serialize with concurrent allocate/release on the same pool.
     let _lock = PoolLock::acquire(repo_dir)?;
 
-    let mut reclaimed = 0usize;
+    let mut processed = 0usize;
     for entry in std::fs::read_dir(&alloc_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -964,25 +984,40 @@ pub fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
         }
         reclaim_one(repo_dir, &record)?;
         let _ = std::fs::remove_file(&path);
-        reclaimed += 1;
+        processed += 1;
     }
-    Ok(reclaimed)
+    Ok(processed)
 }
 
 /// Force-clean a stranded clone at `record.dest_path` and rename it
 /// into a fresh recycled slot under `<repo_dir>/clones/`.
+///
+/// Handles three states `dest` may be in:
+///
+/// - **Absent.** The owner crashed before materialization started (or
+///   after a clean rename). Nothing to do.
+/// - **Half-materialized.** The owner crashed mid-`clone_local` or
+///   mid-fetch — `dest` exists but isn't a valid git tree. The
+///   sanitization commands fail; we wipe the directory and drop the
+///   record so the path is reusable.
+/// - **Valid clone.** Sanitize (`reset --hard HEAD` + `clean -fdx`)
+///   and rename into the next free slot.
 fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> io::Result<()> {
     let dest = &record.dest_path;
     if !dest.exists() {
-        // Clone already gone (maybe the owner got as far as renaming
-        // but not as far as clearing the record). Nothing to recycle.
         return Ok(());
     }
     // Match `release`'s sanitization. We bypass the
     // `has_uncommitted_changes` check because the clone might be
-    // dirty — that's the whole point of reclaim.
-    run_git(dest, &["reset", "--hard", "HEAD"])?;
-    run_git(dest, &["clean", "-fdx"])?;
+    // dirty — that's the whole point of reclaim. If either step fails,
+    // the dest isn't a valid git tree (probably a crash during
+    // `clone_local`); force-remove it and treat the record as purged.
+    if run_git(dest, &["reset", "--hard", "HEAD"]).is_err()
+        || run_git(dest, &["clean", "-fdx"]).is_err()
+    {
+        std::fs::remove_dir_all(dest)?;
+        return Ok(());
+    }
 
     let cd = clones_dir(repo_dir);
     std::fs::create_dir_all(&cd)?;
@@ -2305,6 +2340,33 @@ mod tests {
             err.to_string().contains("schema_version"),
             "expected schema_version error, got: {err}",
         );
+    }
+
+    /// A half-materialized `dest` (created but not a valid git tree —
+    /// e.g. the owning process crashed mid-`clone_local`) must be
+    /// force-removed by `reclaim_orphans` rather than failing the pass.
+    /// Without this, a crashed allocate that pre-wrote its record would
+    /// leak the `dest` directory permanently.
+    #[test]
+    fn reclaim_orphans_force_removes_half_materialized_dest() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rd = tmp.path().join("myrepo");
+
+        // Build a record + a non-git directory at dest_path. The record
+        // points at a dir that exists but has no `.git` — exactly the
+        // shape a mid-clone_local crash leaves behind.
+        let half = tmp.path().join("half-clone");
+        std::fs::create_dir_all(&half).unwrap();
+        std::fs::write(half.join("placeholder"), "garbage").unwrap();
+        write_record_with_pid(&rd, &half, "abc123", dead_pid());
+        assert!(half.exists());
+
+        let count = reclaim_orphans(&rd).unwrap();
+        assert_eq!(count, 1);
+        assert!(!half.exists(), "half-materialized dest must be removed");
+        assert_eq!(count_records(&allocated_dir(&rd)), 0);
+        // No slot was produced — the half-formed clone couldn't be recycled.
+        assert_eq!(count_slots(&rd), 0);
     }
 
     #[test]
