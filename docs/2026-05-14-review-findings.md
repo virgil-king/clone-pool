@@ -85,6 +85,18 @@ migration. **Subsumes original C3 (clean --all template-wipe) and
 C4 (lock relocation).** Peer projects (skookum, council-skookum)
 still consume the old API and need follow-up commits.
 
+### [ ] Follow-up: Restore slot on `prepare_clone` failure
+
+In `allocate`'s slot path, if `prepare_clone` fails after the slot has
+been renamed into `dest`, the wrapper does `remove_dir_all(dest)` —
+permanently losing a previously-valid recycled slot. Pre-existing
+behavior since before C-persist; flagged during C-persist-followup
+review. Fix: rename `dest` back into `clones/` (under the same lock)
+when `prepare_clone` errors, so transient fetch failures don't shrink
+the pool by one slot.
+
+**Risk.** Low. Adds a single rename on the error path.
+
 ---
 
 ## Phase 1 — Safe, scoped fixes
