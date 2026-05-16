@@ -365,7 +365,12 @@ pub fn ensure_pool_branch(
 /// Read the pool anchor — a commit that every clone allocated from this
 /// pool's template must contain. Used by [`release`] to detect a clone that
 /// was misrouted to the wrong pool. Returns `None` if no anchor file exists.
-pub fn read_pool_anchor(repo_dir: &Path) -> io::Result<Option<String>> {
+///
+/// Crate-private: the anchor is internal pool state managed by
+/// [`allocate`] and [`release`], both of which hold the pool lock.
+/// Exposing read/write externally would make correctness depend on
+/// callers following the locking protocol.
+fn read_pool_anchor(repo_dir: &Path) -> io::Result<Option<String>> {
     match std::fs::read_to_string(anchor_path(repo_dir)) {
         Ok(s) => Ok(Some(s.trim().to_string())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -375,7 +380,9 @@ pub fn read_pool_anchor(repo_dir: &Path) -> io::Result<Option<String>> {
 
 /// Set the pool anchor commit. Creates `repo_dir` if missing.
 /// Overwrites any existing anchor.
-pub fn write_pool_anchor(repo_dir: &Path, commit: &str) -> io::Result<()> {
+///
+/// Crate-private; see [`read_pool_anchor`] for the rationale.
+fn write_pool_anchor(repo_dir: &Path, commit: &str) -> io::Result<()> {
     std::fs::create_dir_all(repo_dir)?;
     std::fs::write(anchor_path(repo_dir), commit)
 }
@@ -511,9 +518,35 @@ pub fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
 /// files are cleaned up automatically. On success, resets and moves to a
 /// free slot inside `<repo_dir>/clones/`.
 ///
-/// Holds an exclusive `flock` on `repo_dir` while choosing the slot
-/// index and renaming, so concurrent releases get distinct slots.
+/// Ordering contract (all under one pool-lock acquisition):
+/// 1. anchor check — reject misrouted clones before touching them
+/// 2. dirty-tree check — reject if tracked-file changes exist
+/// 3. sanitize — `git reset --hard HEAD` + `git clean -fdx`
+/// 4. rename into the next free slot
+/// 5. drop the allocation record
+///
+/// The anchor check must be under the lock to close a TOCTOU against a
+/// concurrent [`allocate`] that may be writing the anchor for a brand-new
+/// pool. Lock-hold is bounded by the cost of `git clean -fdx`, which
+/// scales with the *untracked* footprint of the clone (build artifacts,
+/// generated files) — not by tracked-file changes. For pools backed by
+/// repos with large build trees this can be seconds, not milliseconds.
 pub fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
+    let _lock = PoolLock::acquire(repo_dir)?;
+    if let Some(anchor) = read_pool_anchor(repo_dir)? {
+        if !has_commit(clone_dir, &anchor)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "clone at {} does not contain pool anchor commit {} \
+                     (likely released to the wrong pool — anchor commit \
+                     absent from clone's object database)",
+                    clone_dir.display(),
+                    anchor
+                ),
+            ));
+        }
+    }
     if has_uncommitted_changes(clone_dir)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -523,23 +556,9 @@ pub fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
             ),
         ));
     }
-    if let Some(anchor) = read_pool_anchor(repo_dir)? {
-        if !has_commit(clone_dir, &anchor)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "clone at {} does not contain pool anchor commit {} \
-                     (likely released to the wrong pool — clone has unrelated history)",
-                    clone_dir.display(),
-                    anchor
-                ),
-            ));
-        }
-    }
     run_git(clone_dir, &["reset", "--hard", "HEAD"])?;
     run_git(clone_dir, &["clean", "-fdx"])?;
 
-    let _lock = PoolLock::acquire(repo_dir)?;
     let cd = clones_dir(repo_dir);
     std::fs::create_dir_all(&cd)?;
     let slot = next_slot_index(&cd)?;
@@ -2025,6 +2044,48 @@ mod tests {
         );
         // Clone must not be moved on rejection.
         assert!(unrelated.exists());
+    }
+
+    /// Anchor check fires before `release` mutates the clone, so a
+    /// misrouted clone's untracked files survive the rejection — proving
+    /// no `git clean -fdx` ran. Regression for the prior ordering that
+    /// did reset+clean before checking the anchor.
+    #[test]
+    fn release_rejects_misrouted_clone_without_mutating_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // Pool A with a distinct anchor.
+        let dir_a = tmp.path().join("a");
+        fs::create_dir(&dir_a).unwrap();
+        let source_a = create_source_repo(&dir_a);
+        let work_a = dir_a.join("source-work");
+        fs::write(work_a.join("a-only.txt"), "marker for A").unwrap();
+        run_git(&work_a, &["add", "."]).unwrap();
+        run_git(&work_a, &["commit", "--no-verify", "-m", "a-marker"]).unwrap();
+        run_git(&work_a, &["push"]).unwrap();
+        let rd_a = setup_repo(&dir_a, "repo", &source_a);
+        let warmup = tmp.path().join("warmup");
+        let commit_a = head_commit(&template_dir(&rd_a));
+        allocate(&rd_a, &warmup, &commit_a).unwrap();
+        release(&warmup, &rd_a).unwrap();
+
+        // Misrouted clone from an unrelated repo, with an untracked file
+        // a clean -fdx would wipe.
+        let dir_b = tmp.path().join("b");
+        fs::create_dir(&dir_b).unwrap();
+        let source_b = create_source_repo(&dir_b);
+        let unrelated = tmp.path().join("unrelated");
+        clone_local(&source_b, &unrelated).unwrap();
+        let untracked = unrelated.join("scratch.txt");
+        fs::write(&untracked, "would be wiped by clean -fdx").unwrap();
+
+        let err = release(&unrelated, &rd_a).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            untracked.exists(),
+            "untracked file must survive — anchor check should reject \
+             before reset/clean runs",
+        );
     }
 
     #[test]

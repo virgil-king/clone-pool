@@ -48,6 +48,36 @@ keeping both blocks. 168 lines + 4 tests. All 41 tests pass.
 Reviewer flagged a tiny TOCTOU in `release` (anchor read outside
 lock) — captured as follow-up. No peer callers of the new API.
 
+### [x] C0-followup. Anchor check TOCTOU + API encapsulation
+
+Reordered `release` to take the pool lock first, then run the anchor
+check, dirty-tree check, sanitize, rename, and record-drop — all
+under one lock acquisition. Previous order did `has_uncommitted` +
+`reset --hard` + `clean -fdx` *outside* the lock, then acquired the
+lock just for the rename, with the anchor read also outside. TOCTOU
+window: brand-new pool's anchor could be written by a concurrent
+`allocate` between `release`'s anchor read and lock acquisition,
+admitting a misrouted clone.
+
+Also dropped `pub` from `read_pool_anchor` / `write_pool_anchor`.
+Their correctness depends on holding the pool lock; encoding that
+as a doc comment for external callers is fragile. The only callers
+in this repo and the peer projects (skookum, council-skookum) are
+`allocate` (which holds the lock) and in-crate tests.
+
+Softened the misrouted-clone error wording from "clone has unrelated
+history" to "anchor commit absent from clone's object database" —
+`has_commit` checks object presence via `git cat-file -e`, not graph
+reachability, so "unrelated history" was technically misleading.
+
+**Outcome.** ~40 lines of changes. New regression test
+`release_rejects_misrouted_clone_without_mutating_it` pins that an
+untracked file in a misrouted clone survives rejection (proving no
+`git clean -fdx` runs before the anchor check). All 60 tests pass.
+Concurrent-release coverage already exists at
+`concurrent_releases_produce_distinct_slots` and still passes under
+the new ordering.
+
 ### [x] C-persist. Rebase `origin/persistence-v1` onto main — `f38904c`
 
 Allocation tracking + `reclaim_orphans`. Per-allocation JSON records
