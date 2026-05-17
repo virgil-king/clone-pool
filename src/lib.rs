@@ -593,6 +593,15 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<()> {
 /// The body of [`allocate`] that actually materializes a clone at `dest`.
 /// Split out so the allocate path can be wrapped in fail-then-cleanup
 /// logic against a pre-written allocation record.
+///
+/// Slot-recovery contract: if `prepare_clone` fails on a slot that was
+/// just renamed out of `clones/`, the half-prepared `dest` is renamed
+/// back into `clones/` under the (still-held) pool lock before the
+/// error propagates. The slot is a previously-valid recycled clone
+/// whose only fault was a transient fetch failure, so wiping it would
+/// silently shrink the pool by one slot on every transient hiccup.
+/// Fresh-clone failures, by contrast, leave behind an unrecoverable
+/// partial directory and fall through to the wrapper's `remove_dir_all`.
 fn materialize_allocation(
     repo_dir: &Path,
     template: &Path,
@@ -602,7 +611,27 @@ fn materialize_allocation(
     let cd = clones_dir(repo_dir);
     if let Some(slot_path) = take_free_slot(&cd, base_commit)? {
         std::fs::rename(&slot_path, dest)?;
-        prepare_clone(dest, template, base_commit)?;
+        if let Err(e) = prepare_clone(dest, template, base_commit) {
+            // The slot was a valid recycled clone; restore it to
+            // `clones/` so a transient `prepare_clone` failure (e.g. a
+            // flaky `git fetch`) doesn't permanently shrink the pool.
+            // The pool lock acquired in `allocate` is still held, so
+            // the slot-name assignment is race-free.
+            std::fs::create_dir_all(&cd)?;
+            let slot = next_slot_index(&cd)?;
+            let restored = cd.join(slot.to_string());
+            if let Err(rename_err) = std::fs::rename(dest, &restored) {
+                // Restoration failed — fall through to the wrapper's
+                // `remove_dir_all` to avoid leaking a half-prepared
+                // dest. Annotate the original error so the operator
+                // sees both causes.
+                return Err(io::Error::other(format!(
+                    "{e}; additionally failed to restore slot to {}: {rename_err}",
+                    restored.display()
+                )));
+            }
+            return Err(e);
+        }
         return Ok(());
     }
     // Check the bare retain repo for the requested commit before falling
@@ -2781,6 +2810,60 @@ mod tests {
 
         assert!(dest.exists());
         assert_eq!(head_commit(&dest), commit);
+    }
+
+    #[test]
+    fn allocate_preserves_slot_when_prepare_clone_fails() {
+        // Regression: when `prepare_clone` fails on a slot that was just
+        // renamed out of `clones/` (e.g. transient fetch failure or an
+        // unresolvable commit), the slot must be restored to `clones/`
+        // rather than wiped — otherwise every transient hiccup
+        // permanently shrinks the pool by one slot.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let cd = clones_dir(&rd);
+
+        // Pre-populate one recycled slot by releasing a known-good clone.
+        let first = tmp.path().join("first");
+        clone_local(&template_dir(&rd), &first).unwrap();
+        release(&first, &rd).unwrap();
+        let slots_before = std::fs::read_dir(&cd).unwrap().count();
+        assert_eq!(slots_before, 1, "expected exactly one slot after release");
+
+        // Allocate with a bogus SHA. `take_free_slot` returns the only
+        // slot as a fallback; the rename succeeds but `prepare_clone`
+        // fails inside `reset_to` because the commit can't be resolved
+        // anywhere (template or slot).
+        let dest = tmp.path().join("doomed");
+        let bogus = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let err = allocate(&rd, &dest, bogus).expect_err("allocate should fail on bogus SHA");
+        assert!(
+            err.to_string().contains(bogus) || err.to_string().contains("deadbeef"),
+            "error should mention the missing commit, got: {err}"
+        );
+
+        // The slot must be back in `clones/`, restored under the same
+        // pool lock. Half-prepared `dest` must not leak.
+        assert!(!dest.exists(), "doomed dest should not leak after failure");
+        let slots_after = std::fs::read_dir(&cd).unwrap().count();
+        assert_eq!(
+            slots_after, slots_before,
+            "slot count must be preserved across prepare_clone failure"
+        );
+
+        // The restored slot is still a usable clone: a re-allocate at
+        // the (valid) template HEAD picks it up cleanly.
+        let commit = head_commit(&template_dir(&rd));
+        let dest2 = tmp.path().join("recovered");
+        allocate(&rd, &dest2, &commit).unwrap();
+        assert!(dest2.exists());
+        assert_eq!(head_commit(&dest2), commit);
+        // And the recycled pool is now drained (slot was consumed by
+        // the successful second allocate), confirming the restored slot
+        // was a first-class member of `clones/`.
+        let slots_final = std::fs::read_dir(&cd).unwrap().count();
+        assert_eq!(slots_final, 0);
     }
 
     #[test]
