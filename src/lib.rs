@@ -751,13 +751,19 @@ fn materialize_allocation(
                 let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
                 })?;
-                // Fetch all retained objects from the bare repo into the clone.
-                // Using a wildcard refspec ensures we get all refs in one shot,
-                // including the specific SHA we need.
-                run_git(
-                    dest,
-                    &["fetch", retain_repo_str, "+refs/retained/*:refs/retained/*"],
-                )?;
+                // Fetch only the requested SHA's reachable objects from
+                // the bare retain repo. A wildcard refspec like
+                // `+refs/retained/*:refs/retained/*` would also pull
+                // every other namespace's retained refs into the clone,
+                // which then travel with the slot when it's recycled
+                // and leak into unrelated allocations. Direct SHA fetch
+                // lands the objects under FETCH_HEAD without creating
+                // any `refs/retained/**` ref in the clone — `reset_to`
+                // below pins them as reachable from HEAD. The retain
+                // repo is a local bare git repo, so SHA-direct fetches
+                // always work (no `uploadpack.allowAnySHA1InWant`
+                // needed for local-path remotes).
+                run_git(dest, &["fetch", "--no-tags", retain_repo_str, base_commit])?;
                 return reset_to(dest, base_commit);
             }
             // No recycled clones and no retain repo hit — clone fresh from template.
@@ -800,6 +806,34 @@ fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
         return Err(io::Error::other(format!("git status failed: {}", stderr)));
     }
     Ok(!output.stdout.is_empty())
+}
+
+/// Delete every `refs/retained/**` ref from a clone's local refs.
+///
+/// Called from [`release`] before a clone is renamed into a recycled slot,
+/// so retained refs from one job never leak into the next allocator that
+/// claims the slot. The retain repo at `<repo_dir>/retained.git/` is the
+/// authoritative store for retained commits — clones should never carry
+/// `refs/retained/**` of their own once they're back in the pool.
+///
+/// Listing uses `for-each-ref --format=%(refname) refs/retained` and each
+/// match is deleted with `update-ref -d`. A clone with no such refs is a
+/// no-op (the for-each-ref output is empty). Caller must hold the pool
+/// lock; deletions are best-effort scoped to refs under `refs/retained/`,
+/// nothing else is touched.
+fn strip_retained_refs(clone_dir: &Path) -> io::Result<()> {
+    let listing = git_output(
+        clone_dir,
+        &["for-each-ref", "--format=%(refname)", "refs/retained"],
+    )?;
+    for refname in listing.lines() {
+        let refname = refname.trim();
+        if refname.is_empty() {
+            continue;
+        }
+        run_git(clone_dir, &["update-ref", "-d", refname])?;
+    }
+    Ok(())
 }
 
 /// Release a repo clone back to the pool for reuse.
@@ -848,6 +882,14 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
     }
     run_git(clone_dir, &["reset", "--hard", "HEAD"])?;
     run_git(clone_dir, &["clean", "-fdx"])?;
+    // Strip any `refs/retained/**` refs the clone accumulated (e.g. via
+    // the wildcard fetch path that predated C6, or any future code that
+    // writes such refs into a clone). Without this, a recycled slot
+    // would carry one job's retained refs into the next allocator that
+    // picks it up. Done under the pool lock, after the dirty/anchor
+    // checks pass and before the slot rename, so concurrent allocators
+    // never observe a partially-stripped slot.
+    strip_retained_refs(clone_dir)?;
 
     let cd = clones_dir(repo_dir);
     std::fs::create_dir_all(&cd)?;
@@ -2700,6 +2742,148 @@ mod tests {
         assert!(
             has_commit(&dest, &wip_sha).unwrap(),
             "dest should contain the WIP SHA"
+        );
+    }
+
+    /// C6 regression: after `allocate` materializes via the retain-repo
+    /// path, the destination clone must contain the requested SHA's
+    /// objects but must NOT carry any `refs/retained/**` refs. The old
+    /// wildcard refspec (`+refs/retained/*:refs/retained/*`) pulled
+    /// every retained namespace into the clone, which then leaked into
+    /// the recycled slot on release. SHA-direct fetch lands objects
+    /// under FETCH_HEAD only.
+    #[test]
+    fn allocate_via_retain_does_not_pull_refs_retained_into_clone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let template = template_dir(&rd);
+        let base_commit = head_commit(&template);
+
+        // Build a WIP clone and create two distinct WIP commits, retained
+        // under separate namespaces. The allocate call below requests
+        // only the first one; the second's refs/retained ref must not
+        // appear in the destination clone.
+        let wip_clone = tmp.path().join("wip-clone");
+        clone_local(&template, &wip_clone).unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@test.com"])
+            .current_dir(&wip_clone)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&wip_clone)
+            .output()
+            .unwrap();
+
+        fs::write(wip_clone.join("a.txt"), "a").unwrap();
+        run_git(&wip_clone, &["add", "."]).unwrap();
+        run_git(&wip_clone, &["commit", "--no-verify", "-m", "wip a"]).unwrap();
+        let wip_a = head_commit(&wip_clone);
+        retain_commits(&wip_clone, &rd, "pr-a", std::slice::from_ref(&wip_a)).unwrap();
+
+        run_git(&wip_clone, &["reset", "--hard", &base_commit]).unwrap();
+        fs::write(wip_clone.join("b.txt"), "b").unwrap();
+        run_git(&wip_clone, &["add", "."]).unwrap();
+        run_git(&wip_clone, &["commit", "--no-verify", "-m", "wip b"]).unwrap();
+        let wip_b = head_commit(&wip_clone);
+        retain_commits(&wip_clone, &rd, "pr-b", std::slice::from_ref(&wip_b)).unwrap();
+
+        // Allocate a destination requesting only `wip_a`. No recycled
+        // slot exists, so `materialize_allocation` takes the retain-repo
+        // path: clone_local from template, then SHA-direct fetch, then
+        // reset_to.
+        let dest = tmp.path().join("dest");
+        allocate(&rd, &dest, &wip_a).unwrap();
+
+        assert_eq!(
+            head_commit(&dest),
+            wip_a,
+            "dest HEAD should be at the requested WIP SHA"
+        );
+        assert!(
+            has_commit(&dest, &wip_a).unwrap(),
+            "dest must contain the requested SHA"
+        );
+
+        // The destination must NOT carry any refs/retained/** refs.
+        let retained = git_output(
+            &dest,
+            &["for-each-ref", "--format=%(refname)", "refs/retained"],
+        )
+        .unwrap();
+        assert!(
+            retained.is_empty(),
+            "dest should have no refs/retained/** refs, got: {retained:?}"
+        );
+
+        // Specifically: the other namespace's ref must not have leaked
+        // in even though both refs live in the retain repo.
+        let other_ref = format!("refs/retained/pr-b/{wip_b}");
+        let check = Command::new("git")
+            .args(["rev-parse", "--verify", &other_ref])
+            .current_dir(&dest)
+            .output()
+            .unwrap();
+        assert!(
+            !check.status.success(),
+            "other namespace's retained ref must not appear in dest"
+        );
+    }
+
+    /// C6 regression: even if a clone somehow carries `refs/retained/**`
+    /// refs at release time, `release` must strip them before the slot
+    /// rename so the recycled slot never serves stale retained refs to
+    /// the next allocator. Simulates the leak by writing a retained ref
+    /// directly into the clone (mirrors what the pre-C6 wildcard fetch
+    /// would have left behind).
+    #[test]
+    fn release_strips_retained_refs_before_recycling_slot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let template = template_dir(&rd);
+        let base_commit = head_commit(&template);
+
+        // First allocate writes the pool anchor; we need a clone to release.
+        let dest = tmp.path().join("dest");
+        allocate(&rd, &dest, &base_commit).unwrap();
+
+        // Plant a refs/retained/** ref pointing at HEAD, simulating what
+        // a wildcard-fetch (pre-C6) or any future code path that writes
+        // retained refs into a clone would have left.
+        let stale_ref = "refs/retained/leftover/abc";
+        run_git(&dest, &["update-ref", stale_ref, &base_commit]).unwrap();
+        let before = git_output(
+            &dest,
+            &["for-each-ref", "--format=%(refname)", "refs/retained"],
+        )
+        .unwrap();
+        assert!(
+            before.lines().any(|l| l.trim() == stale_ref),
+            "precondition: planted ref should be visible, got: {before:?}"
+        );
+
+        release(&dest, &rd).unwrap();
+
+        // Find the recycled slot directory (next_slot_index starts at 0).
+        let cd = clones_dir(&rd);
+        let slot = cd.join("0");
+        assert!(
+            slot.exists(),
+            "recycled slot dir should exist at {}",
+            slot.display()
+        );
+
+        let after = git_output(
+            &slot,
+            &["for-each-ref", "--format=%(refname)", "refs/retained"],
+        )
+        .unwrap();
+        assert!(
+            after.is_empty(),
+            "recycled slot must have no refs/retained/** refs, got: {after:?}"
         );
     }
 
