@@ -128,6 +128,15 @@ Other surface highlights:
   across `release`. `retain_commits` requires an `AllocatedClone`
   handle (the source of the objects); the bare retain repo
   cross-references retained refs by `<namespace>/<sha>`.
+- `RepoPool::preflight_push_retained(sha, target_branch)` /
+  `RepoPool::push_retained_to_upstream(sha, target_branch, expected_target_at)`
+  — GitHub-style pre-merge check + atomic apply. Preflight snapshots
+  upstream's current branch tip and checks fast-forward eligibility;
+  push does a `--force-with-lease` compare-and-swap from the retain
+  repo to the template's `origin`. No clone allocated and no template
+  mutation. Concurrent mergers see `Pushed` (winner), `AlreadyAtTip`
+  (same SHA), `LeaseStale` (retry after re-preflight), or
+  `NotFastForward` (terminal — must rebase).
 - `RepoPool::adopt(path)` reconstructs an `AllocatedClone` handle from
   a path — useful when the original handle was lost across a process
   boundary (e.g. you persisted the path to a database).

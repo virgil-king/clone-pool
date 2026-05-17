@@ -137,6 +137,78 @@ fn git_output(dir: &Path, args: &[&str]) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Read the template's `origin` remote URL. Used by the push primitives
+/// so the pool knows where upstream lives without callers passing it.
+fn template_origin_url(repo_dir: &Path) -> io::Result<String> {
+    let template = template_dir(repo_dir);
+    git_output(&template, &["config", "--get", "remote.origin.url"]).map_err(|e| {
+        io::Error::other(format!(
+            "template {} has no origin remote: {e}",
+            template.display()
+        ))
+    })
+}
+
+/// `git ls-remote <upstream_url> refs/heads/<branch>` — read upstream's
+/// current SHA for `branch`. Returns `None` when the branch does not
+/// exist upstream (ls-remote succeeds with empty stdout).
+fn ls_remote_branch(upstream_url: &str, branch: &str) -> io::Result<Option<String>> {
+    let refname = format!("refs/heads/{branch}");
+    let output = Command::new("git")
+        .args(["ls-remote", upstream_url, &refname])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "git ls-remote {upstream_url} {refname} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return Ok(None);
+    }
+    // ls-remote line: "<sha>\t<refname>"
+    let sha = first_line
+        .split('\t')
+        .next()
+        .ok_or_else(|| io::Error::other("malformed ls-remote output"))?;
+    Ok(Some(sha.to_string()))
+}
+
+/// Single-SHA fetch from upstream into `dir` so the ancestry check can
+/// reason about a commit that's currently only known upstream. Stores
+/// it under FETCH_HEAD (and as a reachable object); no branch ref is
+/// created in `dir`.
+fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
+    // `git fetch <url> <sha>` requires the server to permit fetching
+    // arbitrary SHAs (uploadpack.allowAnySHA1InWant or allowReachable).
+    // For local-path remotes (the common test fixture) it always works;
+    // for remote servers, allowReachableSHA1InWant=true is the default.
+    run_git(dir, &["fetch", "--no-tags", upstream_url, sha])
+}
+
+/// `git merge-base --is-ancestor` in `dir`. Returns `true` if `ancestor`
+/// is an ancestor of `descendant`. Both must be reachable in `dir`.
+fn is_ancestor_in(dir: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
+    let status = Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(dir)
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        Some(c) => Err(io::Error::other(format!(
+            "git merge-base --is-ancestor in {} exited {c}",
+            dir.display()
+        ))),
+        None => Err(io::Error::other(format!(
+            "git merge-base --is-ancestor in {} terminated by signal",
+            dir.display()
+        ))),
+    }
+}
+
 /// Check if a commit exists in a repo.
 ///
 /// Shells out to `git cat-file -e <commit>`. Exit semantics:
@@ -1020,6 +1092,65 @@ pub struct RepoPool {
     root: PathBuf,
 }
 
+/// Advisory result of [`RepoPool::preflight_push_retained`]. Models a
+/// GitHub-style pre-merge check: snapshot the upstream's current state
+/// at this instant and report whether a fast-forward would land.
+///
+/// **Treat as advisory.** Between preflight and
+/// [`RepoPool::push_retained_to_upstream`], upstream may move. The push
+/// uses a `--force-with-lease` compare-and-swap based on the SHA you
+/// pass it (typically `target_at` from this result) so concurrent merges
+/// are rejected rather than silently overwritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightResult {
+    /// Upstream's current SHA for `target_branch`. `None` if the branch
+    /// does not exist upstream.
+    pub target_at: Option<String>,
+    /// `Some(true)` if the proposed SHA is a fast-forward over
+    /// `target_at` (i.e. `target_at` is an ancestor of the proposed SHA).
+    /// `Some(false)` if not (would require a rebase or non-FF push).
+    /// `None` when the target branch is missing.
+    pub fast_forward_ok: Option<bool>,
+    /// True if the proposed SHA equals `target_at` — pushing would be a
+    /// no-op. Distinct from `fast_forward_ok` because callers may want
+    /// to surface "already merged" differently from "would be a merge".
+    pub already_at_tip: bool,
+}
+
+/// Outcome of [`RepoPool::push_retained_to_upstream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// Push succeeded. Upstream's `target_branch` advanced from
+    /// `previous_tip` to `merged_sha` (the SHA the caller pushed).
+    /// `previous_tip` is the same value the caller passed as
+    /// `expected_target_at` — its correctness is established by
+    /// `--force-with-lease`'s atomic server-side check (which succeeded,
+    /// otherwise we would not be in this variant).
+    Pushed {
+        merged_sha: String,
+        previous_tip: String,
+    },
+    /// The proposed SHA already was the target tip — no push attempted.
+    AlreadyAtTip { tip: String },
+    /// `--force-with-lease` rejected: upstream's `target_branch` is no
+    /// longer at `expected_target_at`. `current_tip` is where it is now.
+    /// Caller should re-preflight and retry with the new `target_at`.
+    LeaseStale {
+        current_tip: String,
+        expected: String,
+    },
+    /// The push was rejected as not a fast-forward — `sha` is not a
+    /// descendant of `current_tip`. Caller must rebase or pick a
+    /// different push strategy; retrying as-is won't help.
+    NotFastForward { current_tip: String },
+    /// `target_branch` does not exist upstream. Caller should create it
+    /// out-of-band before attempting the push.
+    TargetBranchMissing,
+    /// Some other git failure (network, auth, transport, ...). The
+    /// `reason` is the captured stderr, suitable for surfacing in logs.
+    OtherGitError { reason: String },
+}
+
 impl RepoPool {
     /// Construct a handle for the repo at umbrella directory `repo_dir`.
     /// No I/O. Equivalent to `Pool::open(repo_dir.parent()).repo(repo_dir.file_name())`
@@ -1133,6 +1264,167 @@ impl RepoPool {
     /// Idempotent. Use at job teardown to reclaim retained objects.
     pub fn drop_retained(&self, namespace: &str) -> io::Result<()> {
         drop_retained_refs(&self.root, namespace)
+    }
+
+    /// GitHub-style pre-merge check: snapshot upstream's current SHA for
+    /// `target_branch` and report whether `sha` would land as a fast-
+    /// forward. `sha` must be reachable from the retain repo (typically
+    /// because [`Self::retain_commits`] was previously called for it).
+    ///
+    /// The result is advisory only — upstream may move between this call
+    /// and [`Self::push_retained_to_upstream`]. The push uses a
+    /// compare-and-swap (`--force-with-lease`) so concurrent merges are
+    /// rejected rather than overwritten; pass `target_at` from this
+    /// result as the push's `expected_target_at` argument.
+    pub fn preflight_push_retained(
+        &self,
+        sha: &str,
+        target_branch: &str,
+    ) -> io::Result<PreflightResult> {
+        let upstream_url = template_origin_url(&self.root)?;
+        let retain_repo = retain_repo_path(&self.root);
+        if !retain_repo.exists() || !has_commit(&retain_repo, sha)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "sha {sha} not present in retain repo for pool {}",
+                    self.root.display()
+                ),
+            ));
+        }
+        let target_at = ls_remote_branch(&upstream_url, target_branch)?;
+        let (fast_forward_ok, already_at_tip) = match &target_at {
+            None => (None, false),
+            Some(t) if t == sha => (Some(true), true),
+            Some(t) => {
+                // Ancestry check needs both `t` and `sha` in a single
+                // git repo. The retain repo already has `sha`; we fetch
+                // `t` into it temporarily. This writes FETCH_HEAD and
+                // transient objects to the retain repo without holding
+                // the pool lock — git's per-repo file locking keeps
+                // this safe against concurrent retain_commits, but the
+                // side-effect on FETCH_HEAD is part of the contract
+                // (consumers reading FETCH_HEAD on the retain repo
+                // should not assume it reflects anything meaningful).
+                fetch_sha_into(&retain_repo, &upstream_url, t)?;
+                let is_anc = is_ancestor_in(&retain_repo, t, sha)?;
+                (Some(is_anc), false)
+            }
+        };
+        Ok(PreflightResult {
+            target_at,
+            fast_forward_ok,
+            already_at_tip,
+        })
+    }
+
+    /// Atomic apply: push `sha` upstream as `target_branch`, but only if
+    /// upstream's `target_branch` is currently at `expected_target_at`
+    /// (a compare-and-swap via `git push --force-with-lease`). On a
+    /// stale lease, returns [`PushOutcome::LeaseStale`] with the current
+    /// upstream SHA so the caller can re-preflight and retry.
+    ///
+    /// Pushes directly from the retain repo to the template's `origin`
+    /// remote — no working clone is allocated and the template itself is
+    /// not mutated.
+    ///
+    /// **Retry policy.** No internal retry. Callers that loop on
+    /// `LeaseStale` should bound their attempt count and apply backoff;
+    /// under continuous merge contention an unlucky retrier can be
+    /// starved by newer arrivals even though no livelock exists (every
+    /// successful push monotonically advances the branch, and every
+    /// failed retry terminates with `NotFastForward` once divergence
+    /// makes FF impossible).
+    pub fn push_retained_to_upstream(
+        &self,
+        sha: &str,
+        target_branch: &str,
+        expected_target_at: &str,
+    ) -> io::Result<PushOutcome> {
+        let upstream_url = template_origin_url(&self.root)?;
+        let retain_repo = retain_repo_path(&self.root);
+        if !retain_repo.exists() || !has_commit(&retain_repo, sha)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "sha {sha} not present in retain repo for pool {}",
+                    self.root.display()
+                ),
+            ));
+        }
+        // Short-circuit AlreadyAtTip without touching the network beyond
+        // the lease check: read upstream's current view first.
+        let current_tip = ls_remote_branch(&upstream_url, target_branch)?;
+        match &current_tip {
+            None => return Ok(PushOutcome::TargetBranchMissing),
+            Some(t) if t == sha => {
+                return Ok(PushOutcome::AlreadyAtTip { tip: t.clone() });
+            }
+            Some(t) if t != expected_target_at => {
+                return Ok(PushOutcome::LeaseStale {
+                    current_tip: t.clone(),
+                    expected: expected_target_at.to_string(),
+                });
+            }
+            _ => {}
+        }
+        // Lease matches; attempt the push.
+        let refspec = format!("{sha}:refs/heads/{target_branch}");
+        let lease = format!("refs/heads/{target_branch}:{expected_target_at}");
+        let out = Command::new("git")
+            .args([
+                "push",
+                "--no-verify",
+                &format!("--force-with-lease={lease}"),
+                &upstream_url,
+                &refspec,
+            ])
+            .current_dir(&retain_repo)
+            .output()?;
+        if out.status.success() {
+            return Ok(PushOutcome::Pushed {
+                merged_sha: sha.to_string(),
+                previous_tip: expected_target_at.to_string(),
+            });
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Disambiguate failure modes. force-with-lease rejection emits
+        // "stale info" or "rejected" with a non-fast-forward hint;
+        // partial substring matches let us classify without being
+        // brittle to git version-specific wording.
+        if stderr.contains("stale info") {
+            // The lease matched at our read but git's own pre-push lease
+            // check saw something else — re-read and surface.
+            let now_at = ls_remote_branch(&upstream_url, target_branch)?
+                .unwrap_or_else(|| expected_target_at.to_string());
+            return Ok(PushOutcome::LeaseStale {
+                current_tip: now_at,
+                expected: expected_target_at.to_string(),
+            });
+        }
+        if stderr.contains("non-fast-forward") || stderr.contains("fast-forward") {
+            let now_at = ls_remote_branch(&upstream_url, target_branch)?
+                .unwrap_or_else(|| expected_target_at.to_string());
+            return Ok(PushOutcome::NotFastForward {
+                current_tip: now_at,
+            });
+        }
+        // Lost-response idempotency: if the push actually succeeded
+        // upstream but git's local process died before reporting success
+        // (network blip, signal, etc.), upstream is now at `sha`. A
+        // retry would otherwise see `LeaseStale` and the caller would
+        // think they need to re-merge. Catch that here.
+        if let Some(now_at) = ls_remote_branch(&upstream_url, target_branch)? {
+            if now_at == sha {
+                return Ok(PushOutcome::Pushed {
+                    merged_sha: sha.to_string(),
+                    previous_tip: expected_target_at.to_string(),
+                });
+            }
+        }
+        Ok(PushOutcome::OtherGitError {
+            reason: stderr.trim().to_string(),
+        })
     }
 
     /// Walk allocation records, recycle clones whose owner PID is dead.
@@ -1540,6 +1832,216 @@ mod tests {
             clone.has_commit(&new_head).unwrap(),
             "fetch must pull in new objects"
         );
+    }
+
+    // --- Push-retained primitives: preflight + push_retained_to_upstream ---
+
+    /// Helper for push-retained tests: allocate a clone, commit an
+    /// artifact on top of `base`, retain it, release. Returns the
+    /// artifact's SHA. Mirrors what the implementer-flow would produce.
+    fn build_and_retain_artifact(
+        tmp: &Path,
+        pool: &RepoPool,
+        base: &str,
+        contents: &str,
+    ) -> String {
+        let dest = tmp.join(format!("alloc-{contents}"));
+        let clone = pool.allocate(&dest, base).unwrap();
+        run_git(clone.path(), &["config", "user.email", "test@test.com"]).unwrap();
+        run_git(clone.path(), &["config", "user.name", "Test"]).unwrap();
+        fs::write(clone.path().join("artifact.txt"), contents).unwrap();
+        run_git(clone.path(), &["add", "."]).unwrap();
+        run_git(clone.path(), &["commit", "--no-verify", "-m", "artifact"]).unwrap();
+        let sha = git_output(clone.path(), &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap();
+        pool.retain_commits(&clone, "test-ns", std::slice::from_ref(&sha))
+            .unwrap();
+        clone.reset_to(base).unwrap();
+        clone.release().unwrap();
+        sha
+    }
+
+    /// Determine the branch the source repo's HEAD is on (handles repos
+    /// initialized with either `main` or `master` as default).
+    fn source_default_branch(source: &Path) -> String {
+        git_output(source, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|_| "master".into())
+    }
+
+    #[test]
+    fn preflight_push_retained_reports_fast_forward_over_current_tip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+        let branch = source_default_branch(&source);
+
+        let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
+
+        let pf = pool.preflight_push_retained(&artifact, &branch).unwrap();
+        assert_eq!(pf.target_at.as_deref(), Some(base.as_str()));
+        assert_eq!(pf.fast_forward_ok, Some(true));
+        assert!(!pf.already_at_tip);
+    }
+
+    #[test]
+    fn preflight_push_retained_reports_already_at_tip_when_sha_matches() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+        let branch = source_default_branch(&source);
+
+        // Retain `base` itself (the current upstream tip).
+        let dest = tmp.path().join("alloc-base");
+        let clone = pool.allocate(&dest, &base).unwrap();
+        pool.retain_commits(&clone, "test-ns", std::slice::from_ref(&base))
+            .unwrap();
+        clone.release().unwrap();
+
+        let pf = pool.preflight_push_retained(&base, &branch).unwrap();
+        assert_eq!(pf.target_at.as_deref(), Some(base.as_str()));
+        assert!(pf.already_at_tip);
+    }
+
+    #[test]
+    fn preflight_push_retained_reports_missing_target_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+
+        let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
+
+        let pf = pool
+            .preflight_push_retained(&artifact, "branch-that-does-not-exist")
+            .unwrap();
+        assert!(pf.target_at.is_none());
+        assert!(pf.fast_forward_ok.is_none());
+        assert!(!pf.already_at_tip);
+    }
+
+    #[test]
+    fn push_retained_to_upstream_advances_branch_when_lease_holds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+        let branch = source_default_branch(&source);
+
+        let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
+        let pf = pool.preflight_push_retained(&artifact, &branch).unwrap();
+        let expected = pf.target_at.unwrap();
+
+        let outcome = pool
+            .push_retained_to_upstream(&artifact, &branch, &expected)
+            .unwrap();
+        match outcome {
+            PushOutcome::Pushed {
+                merged_sha,
+                previous_tip,
+            } => {
+                assert_eq!(merged_sha, artifact);
+                assert_eq!(previous_tip, expected);
+            }
+            other => panic!("expected Pushed, got {other:?}"),
+        }
+
+        // Upstream now points to the artifact.
+        let upstream_url = source.to_string_lossy().to_string();
+        let now_at = ls_remote_branch(&upstream_url, &branch).unwrap();
+        assert_eq!(now_at.as_deref(), Some(artifact.as_str()));
+    }
+
+    #[test]
+    fn push_retained_to_upstream_rejects_stale_lease() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+        let branch = source_default_branch(&source);
+
+        // First merger lands an artifact upstream successfully.
+        let artifact1 = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
+        let pf1 = pool.preflight_push_retained(&artifact1, &branch).unwrap();
+        let expected1 = pf1.target_at.unwrap();
+        let outcome1 = pool
+            .push_retained_to_upstream(&artifact1, &branch, &expected1)
+            .unwrap();
+        assert!(matches!(outcome1, PushOutcome::Pushed { .. }));
+
+        // Second merger preflights against the OLD tip, then tries to
+        // push — the lease check must reject (upstream is now at
+        // artifact1, not base).
+        //
+        // To exercise this we build a second artifact descending from
+        // artifact1 (so it would be a valid fast-forward against the
+        // *current* tip), but pass `base` as `expected_target_at` to
+        // simulate a stale preflight.
+        let work = tmp.path().join("source-work");
+        // Bring artifact1 into source-work so we can branch from it.
+        run_git(&work, &["fetch", "origin"]).unwrap();
+        run_git(&work, &["reset", "--hard", &artifact1]).unwrap();
+        fs::write(work.join("v2.txt"), "v2").unwrap();
+        run_git(&work, &["add", "."]).unwrap();
+        run_git(&work, &["commit", "--no-verify", "-m", "v2 from source"]).unwrap();
+        let artifact2 = git_output(&work, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap();
+        // Push artifact2 into the retain repo so the pool has it.
+        let retain_repo = retain_repo_path(&rd);
+        let retain_str = retain_repo.to_str().unwrap();
+        run_git(
+            &work,
+            &[
+                "push",
+                "--no-verify",
+                retain_str,
+                &format!("{artifact2}:refs/retained/test-ns/{artifact2}"),
+            ],
+        )
+        .unwrap();
+
+        let outcome2 = pool
+            .push_retained_to_upstream(&artifact2, &branch, &base)
+            .unwrap();
+        match outcome2 {
+            PushOutcome::LeaseStale {
+                current_tip,
+                expected,
+            } => {
+                assert_eq!(current_tip, artifact1);
+                assert_eq!(expected, base);
+            }
+            other => panic!("expected LeaseStale, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn push_retained_to_upstream_short_circuits_already_at_tip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+        let branch = source_default_branch(&source);
+
+        // Retain `base` itself, then "push" it — upstream's tip already
+        // equals base, no push attempted.
+        let dest = tmp.path().join("alloc-base");
+        let clone = pool.allocate(&dest, &base).unwrap();
+        pool.retain_commits(&clone, "test-ns", std::slice::from_ref(&base))
+            .unwrap();
+        clone.release().unwrap();
+
+        let outcome = pool
+            .push_retained_to_upstream(&base, &branch, &base)
+            .unwrap();
+        match outcome {
+            PushOutcome::AlreadyAtTip { tip } => assert_eq!(tip, base),
+            other => panic!("expected AlreadyAtTip, got {other:?}"),
+        }
     }
 
     /// `RepoPool::adopt` lets you reconstruct an `AllocatedClone` from a
