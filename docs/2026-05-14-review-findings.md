@@ -176,6 +176,38 @@ sanitize → in-place fetch + reset, without renaming the directory.
 recycled-slot dance, so it must not break the slot-lifecycle invariants
 the allocation-record/reclaim logic relies on.
 
+### [x] Follow-up: Use git porcelain mode throughout clone-pool
+
+`push_retained_to_upstream` previously classified push outcomes
+(LeaseStale, NotFastForward, etc.) by substring-matching `git push`'s
+human-facing stderr — fragile across git versions. `git push
+--porcelain` emits one line per ref prefixed `!` (rejected) `+`
+(forced) `*` (new) `-` (deleted) with a structured reason code
+(`stale info`, `non-fast-forward`, `fetch first`, ...). Switching to
+porcelain is more robust and cleaner.
+
+Apply the same principle to every git command in clone-pool where
+output parsing is fragile (e.g. status, fetch). Goal: eliminate
+substring matching on human-facing output.
+
+**Outcome.** `push_retained_to_upstream` now invokes
+`git push --porcelain` and classifies the rejected-ref line by
+`<flag>` (`!` rejected) and the `(<reason>)` field — `stale info` →
+`LeaseStale`, `non-fast-forward`/`fetch first` → `NotFastForward`,
+anything else → `OtherGitError`. The lost-response idempotency
+fallback (ls-remote re-check) is preserved.
+
+**Audit findings.** Every other git invocation in `src/lib.rs` was
+inspected. The remaining sites are already structured:
+`is_clean` / `has_uncommitted_changes` use `git status --porcelain`,
+`drop_retained_refs` uses `git for-each-ref --format=%(refname)`,
+`ls_remote_branch` parses tab-separated `ls-remote` output,
+`resolve_commit` parses raw `rev-parse` SHA output, and
+`has_commit` / `is_ancestor_in` rely on exit codes only.
+`clone_local` / `shallow_clone` / `retain_commits`'s inner `git
+push` only embed stderr in error messages without classifying it.
+No further conversions were required.
+
 ---
 
 ## Phase 1 — Safe, scoped fixes

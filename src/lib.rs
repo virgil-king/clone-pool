@@ -149,6 +149,108 @@ fn template_origin_url(repo_dir: &Path) -> io::Result<String> {
     })
 }
 
+/// One parsed line of `git push --porcelain` per-ref output.
+///
+/// Porcelain emits one line per ref with the form
+/// `<flag>\t<from>:<to>\t<summary>[ (<reason>)]` where `<flag>` is one of
+/// space (regular fast-forward), `+` (forced update), `-` (deletion),
+/// `*` (new ref), `!` (rejected), `=` (up to date). `<reason>` — only
+/// present on rejection or some forced updates — is a stable code like
+/// `stale info`, `non-fast-forward`, `fetch first`, `remote rejected`.
+///
+/// The variants reflect what callers actually classify against. Header
+/// (`To <url>`) and trailer (`Done`) lines parse as `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PushPorcelainStatus {
+    /// Ref was rejected. `reason` is the contents of `(...)` if present.
+    Rejected { reason: Option<String> },
+    /// Ref was updated successfully (fast-forward, forced, new, or
+    /// deleted). Carried for completeness; current callers only need
+    /// the rejection branch but parsing both keeps the helper honest.
+    Updated,
+    /// Ref was already up to date — no transfer happened.
+    UpToDate,
+}
+
+/// Classification of a `git push --porcelain` rejection that drives
+/// `push_retained_to_upstream`'s `PushOutcome` mapping.
+///
+/// Distilled from the full porcelain output rather than passed line-by-
+/// line so the classifier is a pure function of the stdout string and
+/// can be unit-tested with crafted inputs (real `git push` failure
+/// modes that the production callsite traverses — `stale info`,
+/// `non-fast-forward`, `fetch first`, server-side rejections — are
+/// hard to provoke deterministically through git itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PushFailureClass {
+    /// `--force-with-lease` rejected with `(stale info)`. Caller
+    /// should re-preflight and retry.
+    LeaseStale,
+    /// Push rejected as non-fast-forward (`(non-fast-forward)` or the
+    /// server-side equivalent `(fetch first)`).
+    NotFastForward,
+    /// A rejection line was found but the reason isn't one we
+    /// classify. `reason` is the contents of `(...)` for diagnostics
+    /// (`None` if no reason was attached).
+    OtherRejection { reason: Option<String> },
+    /// No rejection line at all — git failed for a reason that didn't
+    /// produce a per-ref status (transport error, auth, etc.). The
+    /// caller falls back to stderr for the operator message.
+    NoRejection,
+}
+
+/// Classify `git push --porcelain` stdout. Iterates the per-ref status
+/// lines and returns the first rejection found, mapped to the variants
+/// `push_retained_to_upstream` knows how to convert into a
+/// `PushOutcome`. Pure function — no I/O.
+fn classify_push_porcelain(stdout: &str) -> PushFailureClass {
+    for line in stdout.lines() {
+        let Some(PushPorcelainStatus::Rejected { reason }) = parse_push_porcelain_line(line) else {
+            continue;
+        };
+        return match reason.as_deref() {
+            Some("stale info") => PushFailureClass::LeaseStale,
+            Some("non-fast-forward") | Some("fetch first") => PushFailureClass::NotFastForward,
+            _ => PushFailureClass::OtherRejection { reason },
+        };
+    }
+    PushFailureClass::NoRejection
+}
+
+/// Parse a single `git push --porcelain` output line.
+///
+/// Returns `None` for non-ref lines (the header `To <url>`, the
+/// trailing `Done`, blank lines, and anything else that doesn't begin
+/// with a recognized flag). Returns `Some(_)` for any per-ref line so
+/// callers can iterate `lines().filter_map(parse_push_porcelain_line)`.
+///
+/// Robust to either tab or space as the field separator — git's
+/// porcelain documentation specifies tabs, but defensively allowing
+/// either guards against accidental TTY-mode contamination.
+fn parse_push_porcelain_line(line: &str) -> Option<PushPorcelainStatus> {
+    // Lines must start with one of the documented flag characters
+    // followed by a separator. Anything else (e.g. `To <url>`, `Done`,
+    // empty) is not a per-ref status line.
+    let mut chars = line.chars();
+    let flag = chars.next()?;
+    let sep = chars.next()?;
+    if !matches!(sep, '\t' | ' ') {
+        return None;
+    }
+    // Extract the reason from the trailing `(...)`, if any. Per-ref
+    // lines that carry a reason place it at the end of the line.
+    let reason = line
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .map(|s| s.trim().to_string());
+    match flag {
+        '!' => Some(PushPorcelainStatus::Rejected { reason }),
+        '=' => Some(PushPorcelainStatus::UpToDate),
+        ' ' | '+' | '-' | '*' => Some(PushPorcelainStatus::Updated),
+        _ => None,
+    }
+}
+
 /// `git ls-remote <upstream_url> refs/heads/<branch>` — read upstream's
 /// current SHA for `branch`. Returns `None` when the branch does not
 /// exist upstream (ls-remote succeeds with empty stdout).
@@ -1374,6 +1476,7 @@ impl RepoPool {
         let out = Command::new("git")
             .args([
                 "push",
+                "--porcelain",
                 "--no-verify",
                 &format!("--force-with-lease={lease}"),
                 &upstream_url,
@@ -1387,44 +1490,66 @@ impl RepoPool {
                 previous_tip: expected_target_at.to_string(),
             });
         }
+        // Failure classification uses `--porcelain`'s structured per-ref
+        // output rather than human-facing stderr. Each ref pushed (or
+        // rejected) emits one stdout line:
+        //
+        //   <flag> <from>:<to> <summary> (<reason>)
+        //
+        // where `<flag>` is `!` (rejected), `+` (forced update), `*`
+        // (new ref), `-` (deletion), `=` (up to date), or space
+        // (regular fast-forward). `<reason>` — when present — is a
+        // stable, machine-readable code: `stale info`, `non-fast-forward`,
+        // `fetch first`, `remote rejected`, etc. We push exactly one
+        // refspec, so we expect at most one matching line.
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        // Disambiguate failure modes. force-with-lease rejection emits
-        // "stale info" or "rejected" with a non-fast-forward hint;
-        // partial substring matches let us classify without being
-        // brittle to git version-specific wording.
-        if stderr.contains("stale info") {
-            // The lease matched at our read but git's own pre-push lease
-            // check saw something else — re-read and surface.
-            let now_at = ls_remote_branch(&upstream_url, target_branch)?
-                .unwrap_or_else(|| expected_target_at.to_string());
-            return Ok(PushOutcome::LeaseStale {
-                current_tip: now_at,
-                expected: expected_target_at.to_string(),
-            });
-        }
-        if stderr.contains("non-fast-forward") || stderr.contains("fast-forward") {
-            let now_at = ls_remote_branch(&upstream_url, target_branch)?
-                .unwrap_or_else(|| expected_target_at.to_string());
-            return Ok(PushOutcome::NotFastForward {
-                current_tip: now_at,
-            });
-        }
-        // Lost-response idempotency: if the push actually succeeded
-        // upstream but git's local process died before reporting success
-        // (network blip, signal, etc.), upstream is now at `sha`. A
-        // retry would otherwise see `LeaseStale` and the caller would
-        // think they need to re-merge. Catch that here.
-        if let Some(now_at) = ls_remote_branch(&upstream_url, target_branch)? {
-            if now_at == sha {
-                return Ok(PushOutcome::Pushed {
-                    merged_sha: sha.to_string(),
-                    previous_tip: expected_target_at.to_string(),
-                });
+        match classify_push_porcelain(&stdout) {
+            PushFailureClass::LeaseStale => {
+                // Lease matched at our read but git's own pre-push lease
+                // check saw something else — re-read and surface
+                // upstream's current tip.
+                let now_at = ls_remote_branch(&upstream_url, target_branch)?
+                    .unwrap_or_else(|| expected_target_at.to_string());
+                Ok(PushOutcome::LeaseStale {
+                    current_tip: now_at,
+                    expected: expected_target_at.to_string(),
+                })
+            }
+            PushFailureClass::NotFastForward => {
+                let now_at = ls_remote_branch(&upstream_url, target_branch)?
+                    .unwrap_or_else(|| expected_target_at.to_string());
+                Ok(PushOutcome::NotFastForward {
+                    current_tip: now_at,
+                })
+            }
+            class @ (PushFailureClass::OtherRejection { .. } | PushFailureClass::NoRejection) => {
+                // Lost-response idempotency: if the push actually
+                // succeeded upstream but git's local process died
+                // before reporting success (network blip, signal,
+                // etc.), upstream is now at `sha`. A naive retry would
+                // see `LeaseStale` and the caller would think they
+                // need to re-merge. Catch that here.
+                if let Some(now_at) = ls_remote_branch(&upstream_url, target_branch)? {
+                    if now_at == sha {
+                        return Ok(PushOutcome::Pushed {
+                            merged_sha: sha.to_string(),
+                            previous_tip: expected_target_at.to_string(),
+                        });
+                    }
+                }
+                let reason = match class {
+                    PushFailureClass::OtherRejection { reason: Some(code) } => {
+                        format!("rejected ({code}); stderr: {}", stderr.trim())
+                    }
+                    PushFailureClass::OtherRejection { reason: None } => {
+                        format!("rejected; stderr: {}", stderr.trim())
+                    }
+                    _ => stderr.trim().to_string(),
+                };
+                Ok(PushOutcome::OtherGitError { reason })
             }
         }
-        Ok(PushOutcome::OtherGitError {
-            reason: stderr.trim().to_string(),
-        })
     }
 
     /// Walk allocation records, recycle clones whose owner PID is dead.
@@ -2042,6 +2167,142 @@ mod tests {
             PushOutcome::AlreadyAtTip { tip } => assert_eq!(tip, base),
             other => panic!("expected AlreadyAtTip, got {other:?}"),
         }
+    }
+
+    /// `classify_push_porcelain` maps every per-ref rejection reason
+    /// the production callsite cares about into the corresponding
+    /// `PushFailureClass`. Crafted porcelain inputs exercise paths
+    /// that are impractical to provoke deterministically through a
+    /// real `git push` (lease-race timing windows, server-side
+    /// `denyNonFastForwards`, etc.) — the classifier is pure, so
+    /// inputs synthesized here are equivalent to git's emitted output.
+    #[test]
+    fn classify_push_porcelain_maps_known_reasons() {
+        // Stale-info → LeaseStale. Header lines and trailers must be
+        // ignored so the classifier handles the full real output, not
+        // just the one rejection line.
+        let stdout = "To /tmp/upstream\n\
+                      !\trefs/heads/main:refs/heads/main\t[rejected] (stale info)\n\
+                      Done\n";
+        assert_eq!(
+            classify_push_porcelain(stdout),
+            PushFailureClass::LeaseStale,
+        );
+
+        // Non-fast-forward → NotFastForward.
+        let stdout = "To /tmp/upstream\n\
+                      !\trefs/heads/main:refs/heads/main\t[rejected] (non-fast-forward)\n";
+        assert_eq!(
+            classify_push_porcelain(stdout),
+            PushFailureClass::NotFastForward,
+        );
+
+        // `fetch first` is the server-side equivalent; same class.
+        let stdout = "!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\n";
+        assert_eq!(
+            classify_push_porcelain(stdout),
+            PushFailureClass::NotFastForward,
+        );
+
+        // Unknown rejection reason → OtherRejection, carrying the
+        // code for operator diagnostics.
+        let stdout =
+            "!\trefs/heads/main:refs/heads/main\t[remote rejected] (pre-receive hook declined)\n";
+        assert_eq!(
+            classify_push_porcelain(stdout),
+            PushFailureClass::OtherRejection {
+                reason: Some("pre-receive hook declined".to_string()),
+            },
+        );
+
+        // Rejection with no reason still classifies as a rejection
+        // (with `reason: None`) so the outer code can format a
+        // diagnostic without losing the fact that a rejection
+        // happened.
+        let stdout = "!\trefs/heads/main:refs/heads/main\t[rejected]\n";
+        assert_eq!(
+            classify_push_porcelain(stdout),
+            PushFailureClass::OtherRejection { reason: None },
+        );
+
+        // No per-ref status line at all → NoRejection. Real example:
+        // git failed early (transport, auth, DNS) before any ref was
+        // attempted, so stdout is empty / header-only.
+        assert_eq!(
+            classify_push_porcelain("To /tmp/upstream\nDone\n"),
+            PushFailureClass::NoRejection,
+        );
+        assert_eq!(classify_push_porcelain(""), PushFailureClass::NoRejection);
+    }
+
+    /// `parse_push_porcelain_line` distinguishes the documented flag
+    /// characters and extracts the trailing `(reason)`.
+    #[test]
+    fn parse_push_porcelain_line_classifies_known_flags() {
+        // Rejected with a reason — the case `push_retained_to_upstream`
+        // classification depends on.
+        let rejected = parse_push_porcelain_line(
+            "!\trefs/heads/main:refs/heads/main\t[rejected] (stale info)",
+        );
+        assert_eq!(
+            rejected,
+            Some(PushPorcelainStatus::Rejected {
+                reason: Some("stale info".to_string()),
+            }),
+        );
+
+        let non_ff = parse_push_porcelain_line(
+            "!\trefs/heads/main:refs/heads/main\t[rejected] (non-fast-forward)",
+        );
+        assert_eq!(
+            non_ff,
+            Some(PushPorcelainStatus::Rejected {
+                reason: Some("non-fast-forward".to_string()),
+            }),
+        );
+
+        // Rejected with no reason — caller falls through to
+        // `OtherGitError` rather than misclassifying.
+        let rejected_no_reason =
+            parse_push_porcelain_line("!\trefs/heads/main:refs/heads/main\t[rejected]");
+        assert_eq!(
+            rejected_no_reason,
+            Some(PushPorcelainStatus::Rejected { reason: None }),
+        );
+
+        // Success flags — `Updated`. We don't need to distinguish ` `
+        // vs `+` vs `*` vs `-` since the outer call already short-
+        // circuits via `out.status.success()`.
+        assert_eq!(
+            parse_push_porcelain_line(" \trefs/heads/x:refs/heads/x\t<sha1>..<sha2>"),
+            Some(PushPorcelainStatus::Updated),
+        );
+        assert_eq!(
+            parse_push_porcelain_line("+\trefs/heads/x:refs/heads/x\t<sha1>...<sha2>"),
+            Some(PushPorcelainStatus::Updated),
+        );
+        assert_eq!(
+            parse_push_porcelain_line("*\trefs/heads/new:refs/heads/new\t[new branch]"),
+            Some(PushPorcelainStatus::Updated),
+        );
+        assert_eq!(
+            parse_push_porcelain_line("-\t:refs/heads/gone\t[deleted]"),
+            Some(PushPorcelainStatus::Updated),
+        );
+
+        // Up-to-date — distinct because it implies no transfer.
+        assert_eq!(
+            parse_push_porcelain_line("=\trefs/heads/x:refs/heads/x\t[up to date]"),
+            Some(PushPorcelainStatus::UpToDate),
+        );
+
+        // Non-ref lines must parse as `None` so callers can
+        // `lines().filter_map(parse_push_porcelain_line)`.
+        assert!(parse_push_porcelain_line("To git@example.com:foo/bar.git").is_none());
+        assert!(parse_push_porcelain_line("Done").is_none());
+        assert!(parse_push_porcelain_line("").is_none());
+        // Unknown leading char — defensive `None`.
+        assert!(parse_push_porcelain_line("X\tfoo").is_none());
     }
 
     /// `RepoPool::adopt` lets you reconstruct an `AllocatedClone` from a
