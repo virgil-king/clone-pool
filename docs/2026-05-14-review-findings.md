@@ -295,14 +295,25 @@ The README is silent on three things callers should know about:
 
 **Action.** Three short README sections.
 
-### [ ] C9. Design-doc follow-up
+### [x] C9. Design-doc follow-up
 
 `docs/2026-04-14-clone-pool-design.md` claims verbatim extraction
 from a kbtz commit but the `.retained.git` machinery landed later.
 
-**Action.** Add a short companion doc `docs/2026-05-14-retained-objects.md`
-covering the retain-repo design, namespace semantics, and the
-allocate/release leakage gotcha addressed by C6.
+**Outcome.** Added `docs/2026-05-17-retained-objects.md` — companion
+design doc covering motivation (AskManager yield), umbrella layout
+(`<repo_dir>/retained.git/`), ref-namespacing (`refs/retained/<ns>/<sha>`),
+the full lifecycle (`retain_commits`, allocate's retain hit path,
+`drop_retained`, `push_retained_to_upstream`), concurrency
+(per-ref git locks, FETCH_HEAD-in-retain-repo caveat), the
+unbounded-growth gap, anchor non-interaction, and the
+bare-repo-vs-template / ref-vs-tag / per-namespace-vs-TTL tradeoffs.
+The retained-ref leakage into recycled slots is referenced as
+C6 rather than re-described.
+
+**Design gap flagged.** No `RepoPool::gc_retained()` exists; retain GC
+is a manual operator task with no advisory locking against in-flight
+retains. Worth a separate follow-up.
 
 ---
 
