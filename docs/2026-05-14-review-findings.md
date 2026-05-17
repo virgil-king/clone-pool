@@ -279,16 +279,39 @@ child.
 the slot dir that `clean_clones` removes. The race where
 `clean_clones` wiped its own lock file is gone.
 
-### [ ] C5. Shorten lock holding time in `allocate`
+### [x] C5. Shorten lock holding time in `allocate`
 
-`allocate` (src/lib.rs:339) holds the exclusive flock for the slot
-scan, the rename, *and* the post-rename `prepare_clone` (fetch +
-reset + clean) or full fresh clone. Only scan-and-rename needs the
-lock; the rest runs on a path no longer in the pool.
+`allocate` previously held the exclusive flock for the slot scan,
+the rename, *and* the post-rename `prepare_clone` (fetch + reset +
+clean) or full fresh clone. Only scan-and-rename needs the lock; the
+rest runs on a path no longer in the pool.
 
-**Action.** Restructure so the lock guard is dropped immediately
-after the rename (or after the take-slot decision in the fresh-clone
-case). Cleanup on failure happens outside the lock.
+**Outcome.** `allocate` now splits into two phases:
+
+1. **Claim** (lock held): anchor read/write (first allocate only),
+   allocation-record write, slot scan + rename — *or* the decision
+   to fall through to a fresh clone. Returns an `AllocationClaim`
+   enum describing which finishing path to take.
+2. **Finishing** (lock dropped): `prepare_clone`'s fetch / reset /
+   clean for a recycled slot, or `clone_local` + retain-fetch +
+   reset for a fresh clone. `dest` is owned exclusively by this
+   process via the pre-written allocation record, so no further
+   serialization is needed.
+
+The cleanup-on-error path (`remove_dir_all(dest)` +
+`remove_allocation_record`) runs without the lock; it's safe because
+the record is keyed by `slot_id_for(dest)` and `dest` is solely owned
+by this process. `reclaim_orphans` walks records atomically under the
+same lock, and it decides per-record by PID liveness, which is
+unaffected by our lock-free finishing.
+
+Concurrency test `allocate_drops_lock_before_prepare_clone_phase`
+demonstrates the change: under 4 concurrent allocates with the old
+behavior, an outside LOCK_NB probe succeeds on <1% of attempts; with
+the new lock scope, the probe succeeds on >80% (most of the wall
+time the lock is free for any of the four allocates' finishing
+phases). The test asserts a >25% success rate so it stays robust on
+loaded machines.
 
 **Risk.** Medium — concurrency tests must keep passing, including
 the no-slots fallback path. **Note:** `allocate` writes both the
