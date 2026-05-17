@@ -115,7 +115,7 @@ migration. **Subsumes original C3 (clean --all template-wipe) and
 C4 (lock relocation).** Peer projects (skookum, council-skookum)
 still consume the old API and need follow-up commits.
 
-### [ ] Follow-up: Restore slot on `prepare_clone` failure
+### [x] Follow-up: Restore slot on `prepare_clone` failure
 
 In `allocate`'s slot path, if `prepare_clone` fails after the slot has
 been renamed into `dest`, the wrapper does `remove_dir_all(dest)` —
@@ -126,6 +126,25 @@ when `prepare_clone` errors, so transient fetch failures don't shrink
 the pool by one slot.
 
 **Risk.** Low. Adds a single rename on the error path.
+
+**Outcome.** `materialize_allocation` now distinguishes the slot path
+from the fresh-clone / retain-repo paths internally. On slot-path
+`prepare_clone` failure, the half-prepared `dest` is renamed back into
+`clones/` at `next_slot_index` (under the still-held pool lock) before
+the error propagates; the wrapper's `remove_dir_all(dest)` then runs
+on a path that's already been moved away, so it's a no-op. If the
+restore rename itself fails (rare — same-filesystem rename on a path
+that just successfully rename'd the other direction), the original
+error is annotated with the rename failure and `remove_dir_all` falls
+through to avoid leaking a half-prepared dest. Fresh-clone and
+retain-repo failures still warrant `remove_dir_all` since their
+partial state is unrecoverable.
+
+New regression test `allocate_preserves_slot_when_prepare_clone_fails`
+pins the invariant: pre-populate a slot, allocate against a bogus SHA
+(forces `reset_to` failure inside `prepare_clone`), verify the slot
+count is preserved and the restored slot is reusable for a subsequent
+successful allocate.
 
 ### [x] API-opaque. Hide implementation details behind opaque handles
 
