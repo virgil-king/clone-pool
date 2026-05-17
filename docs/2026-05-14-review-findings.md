@@ -250,25 +250,39 @@ serializes against it.
 
 ## Phase 3 — Retain-repo correctness
 
-### [ ] C6. Stop leaking retained refs into recycled slots
+### [x] C6. Stop leaking retained refs into recycled slots
 
-`allocate`'s retain-repo path (src/lib.rs:370) fetches
-`+refs/retained/*:refs/retained/*` into `dest`. After the user
-releases that clone, those refs end up in the recycled slot and
-survive into future allocations of unrelated jobs. The wildcard also
-pulls every namespace, not just the one the caller needs.
+`allocate`'s retain-repo path in `materialize_allocation` previously
+fetched `+refs/retained/*:refs/retained/*` into `dest`. After the user
+released that clone, those refs ended up in the recycled slot and
+survived into future allocations of unrelated jobs. The wildcard also
+pulled every namespace, not just the one the caller needed.
 
-**Action.** Two-part:
+**Action taken.** Two-part:
 
-1. Fetch only the specific SHA (`git fetch <retain> <sha>`) rather
-   than every retained ref, into a one-shot ref like
-   `refs/retained-fetched/HEAD` or directly resolve via FETCH_HEAD.
-2. In `release`, strip `refs/retained/**` before recycling, so even
-   if a future code path adds retained refs they don't leak.
+1. Replaced the wildcard refspec with a SHA-direct fetch
+   (`git fetch --no-tags <retain> <base_commit>`). Objects land
+   under FETCH_HEAD; `reset_to` pins them as HEAD-reachable. No
+   `refs/retained/**` ref is created in the clone. Local bare repos
+   permit SHA-direct fetches without `uploadpack.allowAnySHA1InWant`.
+2. Added `strip_retained_refs` helper. `release` calls it after the
+   anchor/dirty checks and the `reset --hard HEAD` + `clean -fdx`
+   sanitize pass, before the slot rename — all under the existing
+   pool lock — so any `refs/retained/**` refs a clone accumulated
+   (legacy state, or any future code that writes such refs) are
+   dropped before the slot is recycled.
 
-**Risk.** Medium — the `allocate_uses_retained_git_for_wip_sha` test
-must keep passing. Add a new test that releasing a retain-fetched
-clone produces a slot without `refs/retained/**`.
+**Tests.** `allocate_uses_retained_git_for_wip_sha` still passes.
+Two new regressions added:
+
+- `allocate_via_retain_does_not_pull_refs_retained_into_clone` —
+  retains two SHAs under separate namespaces, allocates only one,
+  asserts the destination clone has zero `refs/retained/**` refs
+  (and specifically that the unrequested namespace's ref didn't
+  leak).
+- `release_strips_retained_refs_before_recycling_slot` — plants a
+  stale `refs/retained/leftover/abc` ref in a clone, releases it,
+  asserts the recycled slot has zero `refs/retained/**` refs.
 
 ### [~~x~~] ~~C7. Restore (or quarantine) failed-allocate slots~~
 
