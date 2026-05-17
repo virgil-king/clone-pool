@@ -150,6 +150,39 @@ sanitize the clone and recycle it. Auto-release on Drop is intentionally
 not used because release can fail (anchor mismatch, dirty tracked
 files) and callers should not ignore those errors.
 
+## Caveats
+
+**Recycled slots aren't auto-evicted.** Slot names (`clones/0`,
+`clones/1`, ...) grow monotonically as identifiers, but the *count* of
+slots present is bounded by the high-water-mark of concurrent
+allocations: a slot only exists in `clones/` while no caller holds it,
+and the next allocate consumes it. In steady-state with constant load,
+the slot count converges to your concurrent-user count.
+
+What this *does* mean: if your load drops permanently (a build cluster
+scaled down, a project paused), the old slots stay until something
+removes them. `RepoPool::clean()` is the only built-in eviction. Call
+it after load drops, on a schedule, or at operator request.
+
+**`RepoPool::resolve(refspec)` returns the pool's local view, which
+may be stale.** Resolution tries `git rev-parse` against the template's
+local refs first; it only falls back to a fetch when the ref name isn't
+known locally. A branch the pool has seen before is reported at the SHA
+it had at last fetch, not upstream's current tip. Call
+`RepoPool::ensure_branch(branch)` first if you need a fresh tip
+(`ensure_branch` is "fetch-on-miss" — it still doesn't force-refresh a
+known branch; for that, allocate a clone and use `git fetch origin`
+inside it). For commit SHAs the staleness question doesn't apply —
+SHAs resolve immediately if present in any pool repo.
+
+**Retained refs accumulate.** `RepoPool::retain_commits` writes refs
+under `refs/retained/<namespace>/` in the bare retain repo; the
+objects stay until git GC. Use `RepoPool::drop_retained(namespace)`
+at job teardown and run `git -C <repo_dir>/retained.git gc --prune=now`
+periodically if the retain repo grows large. See
+[`docs/2026-05-17-retained-objects.md`](docs/2026-05-17-retained-objects.md)
+for the full lifecycle.
+
 See `src/lib.rs` for the full API and tests.
 
 ## License

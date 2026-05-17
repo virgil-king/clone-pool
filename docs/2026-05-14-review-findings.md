@@ -369,9 +369,9 @@ A separate quarantine pass would be redundant.
 
 ## Phase 4 — Documentation
 
-### [ ] C8. README updates
+### [x] C8. README updates
 
-The README is silent on three things callers should know about:
+The README was silent on three things callers should know about:
 
 1. `retain_commits` / `drop_retained_refs` — substantive library
    surface, no mention.
@@ -381,7 +381,13 @@ The README is silent on three things callers should know about:
    `ensure_pool_branch` which can return stale, and a reader would
    reasonably expect the upstream tip.
 
-**Action.** Three short README sections.
+**Outcome.** Item 1 was already covered by the opaque-API README
+rewrite (`Other surface highlights` section documents both
+`retain_commits` and `drop_retained`, plus the `push_retained_to_upstream`
+primitives added in C-merge). Items 2 and 3 added as a new "Caveats"
+section: unbounded slot growth + `clean`-as-cap; `resolve`'s local-view
+staleness contract + when to use `ensure_branch`. Caveats also points
+operators at the retained-objects design doc for the GC story.
 
 ### [x] C9. Design-doc follow-up
 
