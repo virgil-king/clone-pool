@@ -454,6 +454,35 @@ CLI surface and add deeper integrity probes on top.
 
 ---
 
+## Phase 3 — v0.2 hardening
+
+Following the standalone API adoption-readiness review (post-C-merge),
+a slate of items was queued for v0.2.
+
+### [x] v0.2 polish. clap feature gate + top-level rustdoc example
+
+`clap` was a runtime library dependency even though only `src/main.rs`
+(the CLI) used it. Library consumers had to compile it unconditionally.
+Also `cargo doc` readers landing on the crate didn't see any example —
+the README had one but rustdoc didn't.
+
+**Outcome.** `clap` is now gated behind a `cli` feature
+(`default = ["cli"]` so `cargo install --path .` still works
+out-of-the-box; library-only consumers use
+`--no-default-features` or `default-features = false`). The
+`[[bin]]` declaration sets `required-features = ["cli"]`.
+
+A focused `# Example` block was added to the module-level rustdoc in
+`src/lib.rs`, marked `no_run` (the example references network paths)
+but compile-checked as a doctest so it can't silently drift from the
+API.
+
+Verified: `cargo build --no-default-features` builds the library
+without clap; `cargo build` builds binary + library; doctest passes;
+all 70 lib + 3 integration tests pass; clippy clean.
+
+---
+
 ## Execution protocol
 
 1. One commit per checkbox above. No bundling.

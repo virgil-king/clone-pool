@@ -18,6 +18,28 @@
 //! Internal directory layout, lock semantics, and crash-recovery records
 //! are implementation details — callers go through the handle types and
 //! never touch paths directly.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use clone_pool::Pool;
+//! use std::path::Path;
+//!
+//! # fn main() -> std::io::Result<()> {
+//! let pool = Pool::open("/tmp/mypool");
+//! let repo = pool.repo("myrepo");
+//!
+//! // Idempotent template init.
+//! let sha = repo.init("https://github.com/foo/bar.git", Some("main"))?;
+//!
+//! // Allocate a clone, do work, release.
+//! let clone = repo.allocate(Path::new("/tmp/work"), &sha)?;
+//! assert!(clone.is_clean()?);
+//! // ... edit / commit via clone.path() ...
+//! clone.release()?;
+//! # Ok(())
+//! # }
+//! ```
 
 use std::collections::hash_map::DefaultHasher;
 use std::fs::File;

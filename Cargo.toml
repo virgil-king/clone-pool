@@ -5,11 +5,20 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Pool of reusable git clones with commit-addressed allocation and release"
 
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+
 [dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+
+[[bin]]
+name = "clone-pool"
+path = "src/main.rs"
+required-features = ["cli"]
