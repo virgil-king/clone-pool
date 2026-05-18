@@ -142,7 +142,22 @@ Other surface highlights:
   boundary (e.g. you persisted the path to a database).
 - `AllocatedClone` methods: `path`, `head`, `resolve`, `is_clean`,
   `has_uncommitted_changes`, `has_commit`, `reset_to`,
-  `discard_changes`, `fetch_from_template`, `release`.
+  `discard_changes`, `fetch_from_template`, `fetch(remote, refspec)`,
+  `status`, `release`.
+- `AllocatedClone::fetch(remote, refspec)` — run `git -C <clone>
+  fetch <remote> <refspec>` against an arbitrary remote (URL, local
+  path, or named remote already configured in the clone). Pairs with
+  `fetch_from_template` when callers need to pull from somewhere
+  other than the template — e.g. a build sandbox fetching a PR head
+  ref from a fork. The method does not add/remove remotes; named-
+  remote management is the caller's responsibility.
+- `AllocatedClone::status() -> Status` — structured snapshot of `git
+  status --porcelain` with `modified`, `untracked`, `staged`, and
+  `deleted` buckets. Use when `is_clean` / `has_uncommitted_changes`
+  isn't enough and the caller wants to log or branch on *which*
+  files changed. A file can appear in more than one bucket when
+  both columns of porcelain carry status (e.g. `MM` lands in both
+  `staged` and `modified`).
 
 Dropping an `AllocatedClone` without calling `release` leaves the
 allocation record on disk; a later `RepoPool::reclaim_orphans()` will

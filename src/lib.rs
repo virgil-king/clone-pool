@@ -8,7 +8,9 @@
 //!   retain repo, anchor, allocation records). Init, allocate, retain,
 //!   reclaim, clean.
 //! - [`AllocatedClone`] — a live allocation. Path access, head/resolve,
-//!   cleanliness probes, reset, discard, fetch from template, release.
+//!   cleanliness probes (`is_clean`, `has_uncommitted_changes`, and a
+//!   structured `status` snapshot), reset, discard, fetch (from the
+//!   template or any remote/URL), release.
 //!
 //! Construction is cheap (no I/O). On-disk state appears lazily as you
 //! call methods. The pool is commit-addressed: allocation takes a base
@@ -813,6 +815,119 @@ fn discard_changes(dir: &Path) -> io::Result<()> {
     run_git(dir, &["reset", "--hard", "HEAD"])?;
     run_git(dir, &["clean", "-fdx"])?;
     Ok(())
+}
+
+/// Structured view of `git status --porcelain` for a working tree.
+///
+/// Returned by [`AllocatedClone::status`]. Each bucket holds paths
+/// reported by porcelain in that category; a file can appear in more
+/// than one bucket when both its index column (`X`) and worktree
+/// column (`Y`) carry distinct status — e.g. `MM` (staged
+/// modification with further unstaged edits) lands in both `staged`
+/// and `modified`, and `AD` (added to index, then deleted in the
+/// worktree) lands in both `staged` and `deleted`.
+///
+/// Bucket semantics:
+///
+/// - `modified` — worktree differs from the index (porcelain `Y == 'M'`).
+/// - `untracked` — file is not in the index at all (`??`).
+/// - `staged` — index differs from `HEAD` (`X` is one of `M A D R C`).
+/// - `deleted` — file deleted in the index (`X == 'D'`) or in the
+///   worktree (`Y == 'D'`).
+///
+/// Renames (`R  old -> new`) record the new path. Ignored entries
+/// (`!!`) are not requested (the porcelain call doesn't pass
+/// `--ignored`) and so never appear.
+///
+/// This type is intentionally not `Serialize` — callers needing a
+/// stable wire format should map it themselves so changes to the
+/// internal bucketing don't propagate as silent format breakage.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// Tracked files whose worktree contents differ from the index.
+    pub modified: Vec<PathBuf>,
+    /// Files present in the worktree but not in the index.
+    pub untracked: Vec<PathBuf>,
+    /// Files whose index entry differs from `HEAD` (staged adds,
+    /// modifications, renames, or copies — and staged deletions,
+    /// which also appear in `deleted`).
+    pub staged: Vec<PathBuf>,
+    /// Files deleted in the index or the worktree.
+    pub deleted: Vec<PathBuf>,
+}
+
+/// Run `git status --porcelain` in `dir` and parse the output into a
+/// [`Status`] snapshot. Used by [`AllocatedClone::status`]; pulled out
+/// so the parser stays a pure function of the porcelain bytes (handy
+/// for unit-testing with synthetic input).
+fn status(dir: &Path) -> io::Result<Status> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "git status in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(parse_status_porcelain(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Parse `git status --porcelain` (v1) stdout into a [`Status`].
+///
+/// Each non-empty line has the form `XY<space>path` where `X` is the
+/// index status and `Y` is the worktree status. Untracked files are
+/// `??`; renames are `R  old -> new` (we record the new path).
+///
+/// Bucketing follows the rules documented on [`Status`]: a file can
+/// land in multiple buckets when both columns carry status.
+fn parse_status_porcelain(stdout: &str) -> Status {
+    let mut out = Status::default();
+    for line in stdout.lines() {
+        // Porcelain v1 line: two status chars, a space, then the path.
+        // Anything shorter is malformed; skip defensively.
+        if line.len() < 4 {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        if bytes[2] != b' ' {
+            continue;
+        }
+        let path_part = &line[3..];
+        // Rename / copy: "<old> -> <new>". Record the destination.
+        let path = match path_part.split_once(" -> ") {
+            Some((_old, new)) => PathBuf::from(new),
+            None => PathBuf::from(path_part),
+        };
+        // Untracked is exclusively `??` and never co-occurs with other
+        // statuses — short-circuit so we don't double-bucket it as
+        // staged-`?` or worktree-`?`.
+        if x == '?' && y == '?' {
+            out.untracked.push(path);
+            continue;
+        }
+        // Index column: anything other than space (or `?`, handled
+        // above) means the index differs from HEAD.
+        if x != ' ' && x != '?' {
+            out.staged.push(path.clone());
+        }
+        // Worktree column: 'M' is modification, 'D' is deletion. Other
+        // worktree codes (e.g. 'U' unmerged) don't fit the documented
+        // buckets and are left to a future expansion.
+        if y == 'M' {
+            out.modified.push(path.clone());
+        }
+        if y == 'D' || x == 'D' {
+            out.deleted.push(path);
+        }
+    }
+    out
 }
 
 /// Check if a git working tree has uncommitted changes to tracked files.
@@ -1855,6 +1970,42 @@ impl AllocatedClone {
         run_git(&self.path, &["fetch", template_str])
     }
 
+    /// Fetch from an arbitrary remote into the clone. Runs
+    /// `git -C <clone> fetch <remote> <refspec>`.
+    ///
+    /// `remote` is whatever the caller wants to hand to `git fetch` — a
+    /// URL, a local path, or a named remote already configured in the
+    /// clone. This method does not add, remove, or otherwise mutate the
+    /// clone's remote configuration; managing named remotes is the
+    /// caller's responsibility (e.g. via `git -C <clone.path()> remote
+    /// add ...` before calling, or by passing a URL directly).
+    ///
+    /// Use this when [`Self::fetch_from_template`] isn't enough — e.g. a
+    /// build sandbox that needs to fetch a PR's head ref from a fork's
+    /// URL, or a workflow that has pre-configured a named remote and
+    /// wants to update a specific refspec from it.
+    pub fn fetch(&self, remote: &str, refspec: &str) -> io::Result<()> {
+        run_git(&self.path, &["fetch", remote, refspec])
+    }
+
+    /// Snapshot of the working tree and index, parsed from
+    /// `git status --porcelain`.
+    ///
+    /// Stricter callers can keep using [`Self::is_clean`] /
+    /// [`Self::has_uncommitted_changes`] as cheap predicates; `status`
+    /// is for callers that want to log or branch on *which* files
+    /// changed (e.g. an agent runner reporting why a release failed).
+    ///
+    /// Bucketing matches what porcelain reports per file. A file can
+    /// appear in more than one bucket when both its index column (`X`)
+    /// and its worktree column (`Y`) carry status — e.g. `MM` (staged
+    /// modification with further unstaged edits) lands in both
+    /// `staged` and `modified`. See [`Status`] for the per-bucket
+    /// definitions.
+    pub fn status(&self) -> io::Result<Status> {
+        status(&self.path)
+    }
+
     /// Return the clone to the pool's recycled slots. Consumes the
     /// handle. Fails if the clone has tracked-file changes or if the
     /// anchor check rejects it (misrouted clone).
@@ -2156,6 +2307,318 @@ mod tests {
             clone.has_commit(&new_head).unwrap(),
             "fetch must pull in new objects"
         );
+    }
+
+    /// `AllocatedClone::fetch` happy path: a URL-style remote (a local
+    /// path here — same code path as a URL) and an explicit refspec
+    /// pull a new commit into the clone without modifying the template.
+    #[test]
+    fn allocated_clone_fetch_from_arbitrary_remote_succeeds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let branch = source_default_branch(&source);
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+
+        // Build an external repo that diverges from the template, then
+        // fetch its branch into the clone via the clone-pool API.
+        let external = tmp.path().join("external");
+        Command::new("git")
+            .args(["clone"])
+            .arg(&source)
+            .arg(&external)
+            .output()
+            .unwrap();
+        run_git(&external, &["config", "user.email", "test@test.com"]).unwrap();
+        run_git(&external, &["config", "user.name", "Test"]).unwrap();
+        fs::write(external.join("external.txt"), "ext").unwrap();
+        run_git(&external, &["add", "."]).unwrap();
+        run_git(&external, &["commit", "--no-verify", "-m", "ext"]).unwrap();
+        let ext_head = git_output(&external, &["rev-parse", "--verify", "HEAD"]).unwrap();
+        assert_ne!(ext_head, base, "fixture must produce a divergent commit");
+
+        assert!(
+            !clone.has_commit(&ext_head).unwrap(),
+            "external commit must be absent before fetch",
+        );
+        clone.fetch(external.to_str().unwrap(), &branch).unwrap();
+        assert!(
+            clone.has_commit(&ext_head).unwrap(),
+            "fetch must pull the refspec from the URL into the clone",
+        );
+
+        // The template is untouched — fetch operates on the clone only,
+        // not on shared pool state.
+        assert!(
+            !has_commit(&template_dir(&rd), &ext_head).unwrap(),
+            "template must not learn about the external commit",
+        );
+    }
+
+    /// `AllocatedClone::fetch` surfaces git's failure when the refspec
+    /// does not exist on the remote.
+    #[test]
+    fn allocated_clone_fetch_errors_on_missing_refspec() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+
+        let err = clone
+            .fetch(
+                template_dir(&rd).to_str().unwrap(),
+                "refs/heads/does-not-exist",
+            )
+            .expect_err("missing refspec must error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("fetch"),
+            "error must mention the failed git operation; got: {msg}",
+        );
+    }
+
+    /// Helper: turn an `AllocatedClone` into a configured worktree so
+    /// status-test cases can commit / stage / delete files without
+    /// repeating the user.email/user.name boilerplate.
+    fn configure_clone_for_commits(clone: &AllocatedClone) {
+        run_git(clone.path(), &["config", "user.email", "test@test.com"]).unwrap();
+        run_git(clone.path(), &["config", "user.name", "Test"]).unwrap();
+    }
+
+    /// `AllocatedClone::status` on a fresh clone reports no changes in
+    /// any bucket — equivalent to `is_clean() == true`.
+    #[test]
+    fn allocated_clone_status_clean() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+
+        let status = clone.status().unwrap();
+        assert_eq!(status, Status::default(), "pristine clone must be empty");
+    }
+
+    /// `AllocatedClone::status` reports an unstaged worktree edit
+    /// against a tracked file in `modified`, and nowhere else.
+    #[test]
+    fn allocated_clone_status_modified_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+        fs::write(clone.path().join("README.md"), "edited").unwrap();
+
+        let status = clone.status().unwrap();
+        assert_eq!(status.modified, vec![PathBuf::from("README.md")]);
+        assert!(status.staged.is_empty());
+        assert!(status.untracked.is_empty());
+        assert!(status.deleted.is_empty());
+    }
+
+    /// `AllocatedClone::status` reports an untracked file in
+    /// `untracked` and nowhere else.
+    #[test]
+    fn allocated_clone_status_untracked_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+        fs::write(clone.path().join("scratch.txt"), "scratch").unwrap();
+
+        let status = clone.status().unwrap();
+        assert_eq!(status.untracked, vec![PathBuf::from("scratch.txt")]);
+        assert!(status.modified.is_empty());
+        assert!(status.staged.is_empty());
+        assert!(status.deleted.is_empty());
+    }
+
+    /// `AllocatedClone::status` reports a staged add (`A `) in
+    /// `staged`, with nothing in `modified` or `untracked`.
+    #[test]
+    fn allocated_clone_status_staged_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+        configure_clone_for_commits(&clone);
+        fs::write(clone.path().join("added.txt"), "added").unwrap();
+        run_git(clone.path(), &["add", "added.txt"]).unwrap();
+
+        let status = clone.status().unwrap();
+        assert_eq!(status.staged, vec![PathBuf::from("added.txt")]);
+        assert!(status.modified.is_empty());
+        assert!(status.untracked.is_empty());
+        assert!(status.deleted.is_empty());
+    }
+
+    /// `AllocatedClone::status` reports an unstaged worktree deletion
+    /// (` D`) in `deleted`. The file is not staged so `staged` stays
+    /// empty.
+    #[test]
+    fn allocated_clone_status_deleted_worktree_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+        fs::remove_file(clone.path().join("README.md")).unwrap();
+
+        let status = clone.status().unwrap();
+        assert_eq!(status.deleted, vec![PathBuf::from("README.md")]);
+        assert!(status.staged.is_empty());
+        assert!(status.modified.is_empty());
+        assert!(status.untracked.is_empty());
+    }
+
+    /// `AllocatedClone::status` reports a mixed working tree exactly
+    /// once per (file, bucket) pair — including the dual-bucket `MM`
+    /// case (staged change with further unstaged edits lands in both
+    /// `staged` and `modified`).
+    #[test]
+    fn allocated_clone_status_mixed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+        configure_clone_for_commits(&clone);
+
+        // Seed a second tracked file so we can stage + further-edit it
+        // (the `MM` case) without conflicting with the other slots.
+        fs::write(clone.path().join("dual.txt"), "v1").unwrap();
+        run_git(clone.path(), &["add", "dual.txt"]).unwrap();
+        run_git(clone.path(), &["commit", "--no-verify", "-m", "seed dual"]).unwrap();
+
+        // Seed to_delete first so it's a real tracked file we can
+        // delete from the worktree later.
+        fs::write(clone.path().join("to_delete.txt"), "doomed").unwrap();
+        run_git(clone.path(), &["add", "to_delete.txt"]).unwrap();
+        run_git(
+            clone.path(),
+            &["commit", "--no-verify", "-m", "seed to_delete"],
+        )
+        .unwrap();
+
+        // Now build the dirty state (no more commits after this point —
+        // any `git add`/`git commit` here would sweep the staged `added.txt`
+        // into a commit and stop it from showing up in `status.staged`).
+        //
+        // Worktree-only edit of a tracked file -> modified.
+        fs::write(clone.path().join("README.md"), "worktree edit").unwrap();
+        // Untracked file.
+        fs::write(clone.path().join("scratch.txt"), "scratch").unwrap();
+        // Staged add of a new file (no follow-up commit).
+        fs::write(clone.path().join("added.txt"), "added").unwrap();
+        run_git(clone.path(), &["add", "added.txt"]).unwrap();
+        // Unstaged deletion of a tracked file: remove from worktree
+        // without `git rm` (leaves `_D` in porcelain).
+        fs::remove_file(clone.path().join("to_delete.txt")).unwrap();
+        // `MM`: stage a change to `dual.txt`, then edit again so its
+        // worktree differs from the index.
+        fs::write(clone.path().join("dual.txt"), "staged").unwrap();
+        run_git(clone.path(), &["add", "dual.txt"]).unwrap();
+        fs::write(clone.path().join("dual.txt"), "staged + more").unwrap();
+
+        let status = clone.status().unwrap();
+        assert!(
+            status.modified.contains(&PathBuf::from("README.md")),
+            "{status:?}",
+        );
+        assert!(
+            status.modified.contains(&PathBuf::from("dual.txt")),
+            "MM file must show in modified: {status:?}",
+        );
+        assert!(
+            status.staged.contains(&PathBuf::from("added.txt")),
+            "{status:?}",
+        );
+        assert!(
+            status.staged.contains(&PathBuf::from("dual.txt")),
+            "MM file must show in staged: {status:?}",
+        );
+        assert!(
+            status.untracked.contains(&PathBuf::from("scratch.txt")),
+            "{status:?}",
+        );
+        assert!(
+            status.deleted.contains(&PathBuf::from("to_delete.txt")),
+            "{status:?}",
+        );
+    }
+
+    /// `parse_status_porcelain` handles the dual-column cases without
+    /// requiring a real git invocation: a staged deletion (`D `) lands
+    /// in both `staged` and `deleted`; a staged-add-then-worktree-delete
+    /// (`AD`) lands in both `staged` and `deleted`; renames record the
+    /// destination path.
+    #[test]
+    fn parse_status_porcelain_dual_column_cases() {
+        // Staged deletion: D in index, space in worktree.
+        let s = parse_status_porcelain("D  gone.txt\n");
+        assert_eq!(s.staged, vec![PathBuf::from("gone.txt")]);
+        assert_eq!(s.deleted, vec![PathBuf::from("gone.txt")]);
+        assert!(s.modified.is_empty());
+        assert!(s.untracked.is_empty());
+
+        // Added to index then deleted in worktree.
+        let s = parse_status_porcelain("AD added_then_gone.txt\n");
+        assert_eq!(s.staged, vec![PathBuf::from("added_then_gone.txt")]);
+        assert_eq!(s.deleted, vec![PathBuf::from("added_then_gone.txt")]);
+
+        // Rename: record the new path only.
+        let s = parse_status_porcelain("R  old.txt -> new.txt\n");
+        assert_eq!(s.staged, vec![PathBuf::from("new.txt")]);
+
+        // Untracked never co-occurs with other buckets.
+        let s = parse_status_porcelain("?? scratch.txt\n");
+        assert_eq!(s.untracked, vec![PathBuf::from("scratch.txt")]);
+        assert!(s.staged.is_empty());
     }
 
     // --- Push-retained primitives: preflight + push_retained_to_upstream ---

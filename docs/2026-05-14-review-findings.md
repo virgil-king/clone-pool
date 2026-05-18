@@ -411,6 +411,50 @@ retains. Worth a separate follow-up.
 
 ---
 
+## Phase 6 — v0.2 hardening
+
+Surface gaps that real callers (build sandboxes, agent runners) have
+hit since v0.1. Each item is additive on the `AllocatedClone` handle
+and preserves back-compat. (Numbered Phase 6 because Phases 3–5 are
+already taken; "v0.2 hardening" is the load-bearing label.)
+
+### [x] V0.2-1. `AllocatedClone::fetch(remote, refspec)`
+
+`fetch_from_template` is the only built-in fetch path and pulls only
+from the originating pool's template. Real consumers (e.g. a build
+sandbox manager fetching a PR head ref from a fork) need to fetch
+from arbitrary remotes; the workaround was shelling out to `git`
+via `clone.path()`, which defeats the opaque-handle abstraction.
+
+**Outcome.** Added `AllocatedClone::fetch(remote: &str, refspec:
+&str) -> io::Result<()>` that runs `git -C <clone> fetch <remote>
+<refspec>`. `remote` is whatever the caller wants to pass to `git
+fetch` (URL, local path, or named remote already configured in the
+clone); the method does not add or remove remotes. Tests cover the
+happy path (fetching a divergent commit from an external URL,
+verifying the template is untouched) and the missing-refspec error.
+
+### [x] V0.2-2. `AllocatedClone::status() -> io::Result<Status>`
+
+`is_clean` and `has_uncommitted_changes` are fine as predicates but
+discard the per-file detail consumers need when logging *what*
+changed. The previous workaround was a manual `git status
+--porcelain` shell-out from `clone.path()`.
+
+**Outcome.** Added a `Status` struct with `modified`, `untracked`,
+`staged`, and `deleted` `Vec<PathBuf>` buckets, derived from `git
+status --porcelain` v1. A file lands in more than one bucket when
+both columns of porcelain carry status — e.g. `MM` shows in both
+`staged` and `modified`, and `D ` / `AD` show in both `staged` and
+`deleted`. Renames record only the destination path. The struct is
+`Debug + Clone + PartialEq + Eq` and intentionally *not*
+`Serialize`, so the bucketing can evolve without becoming a wire
+format. Tests cover clean / modified / untracked / staged / deleted
+/ mixed paths plus a synthetic-input test for the dual-column
+parser edges.
+
+---
+
 ## Phase 5 — Decision-required (deferred)
 
 These items need a design call from the user before implementation.
