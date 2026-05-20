@@ -176,12 +176,28 @@ Mutations come from three places:
   origin (read, plus possibly an additional `fetch` if preflight
   hasn't already populated the tip).
 
-Per-ref integrity is git's responsibility: `git push` and
-`update-ref` both take per-ref locks under `.git/refs/`, and
-loose-object writes are atomic via tempfile + rename. No pool-level
-flock is taken for retain operations — the pool lock at
-`<repo_dir>/lock` serializes slot allocation and release, not retain
-traffic.
+A dedicated **retain lock** (`flock` on `<repo_dir>/retained.lock`,
+distinct from the pool lock at `<repo_dir>/lock`) serializes the
+*local structural* mutations — `retain_commits` (which both creates
+the bare repo on first use and pushes refs into it) and `drop_retained`
+(ref deletes). This is what closes the double-`git init --bare` race:
+without it, two callers can each observe a missing repo and interleave
+init, leaving a malformed bare layout. The lock is held only across
+local git invocations, **never across network I/O**.
+
+The retain lock is deliberately separate from the pool lock so retain
+traffic can overlap `allocate`'s lock-free finishing phase, and so the
+two locks never nest (no deadlock surface).
+
+The read/network paths do **not** take the retain lock:
+`push_retained_to_upstream` reads the retain repo as a push source, and
+`preflight_push_retained` fetches the upstream tip into it for an
+ancestry check. Holding a lock across those network operations would be
+wrong. They are safe to run concurrently with a retain write because
+git's object database tolerates concurrent readers and writers
+(loose-object writes are atomic via tempfile + rename; per-ref pushes
+and `update-ref` take per-ref locks under `.git/refs/`), and the
+ancestry check uses explicit SHAs rather than `FETCH_HEAD`.
 
 **`FETCH_HEAD` in `retained.git` is unreliable.** Every call to
 `preflight_push_retained` overwrites it with whatever upstream branch

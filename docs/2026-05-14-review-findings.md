@@ -610,6 +610,33 @@ New tests: `sha_serde_round_trip`,
 `adopt_rejects_nonexistent_path`,
 `adopt_rejects_non_git_directory`.
 
+### [x] V0.2-4. Retain-repo locking
+
+`retain_commits`, `drop_retained`, and the push primitives all mutate
+or read the shared bare retain repo (`retained.git`) with no
+clone-pool-level coordination — they relied entirely on git's per-ref
+and object-db locking. The real gap: two concurrent `retain_commits`
+calls on a pool whose retain repo doesn't exist yet can interleave
+`git init --bare` and leave a malformed bare layout.
+
+**Outcome.** Added a dedicated **retain lock** (`flock` on
+`<repo_dir>/retained.lock`), separate from the pool lock so retain
+traffic still overlaps `allocate`'s lock-free phase and the two locks
+never nest. It is held only across the *local structural* mutations —
+retain-repo creation + ref pushes in `retain_commits`, ref deletes in
+`drop_retained` — and **never across network I/O**. The read/network
+paths (`push_retained_to_upstream`, `preflight_push_retained`'s
+upstream fetch) deliberately do not take it; they're safe against
+concurrent retain writes via git's object database, and ancestry uses
+explicit SHAs not `FETCH_HEAD`. Generalized `PoolLock` with an
+`acquire_retain` constructor; documented the contract on `allocate`,
+both push methods, and the retained-objects design doc's Concurrency
+section.
+
+Verified: 88 lib + 3 integration + 1 doctest pass; clippy clean. New
+test `retain_commits_is_safe_under_concurrency` races 8 threads and
+`git fsck`s the result.
+
 ---
 
 ## Execution protocol

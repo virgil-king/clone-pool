@@ -86,28 +86,55 @@ fn lock_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("lock")
 }
 
-/// RAII exclusive lock on a repo's umbrella directory.
+/// Retain-repo lock file: `<repo_dir>/retained.lock`. flock target that
+/// serializes structural mutations of the bare retain repo
+/// (`retained.git`). Deliberately distinct from [`lock_path`]: retain
+/// operations run *without* the pool lock so they can overlap
+/// [`allocate`]'s lock-free finishing phase, and a separate lock keeps
+/// retain-vs-retain coordination from ever nesting with the pool lock.
+fn retain_lock_path(repo_dir: &Path) -> PathBuf {
+    repo_dir.join("retained.lock")
+}
+
+/// RAII exclusive `flock(2)` lock on a single lock file.
 ///
-/// Acquired by [`allocate`], [`release`], and [`clean_clones`] to serialize
-/// their scan-and-rename work against concurrent callers in other processes.
-/// Uses `flock(2)` advisory locking — same-host only, not NFS-safe. The lock
-/// is released automatically on drop (including on process death, since it's
-/// tied to the underlying file descriptor).
+/// The pool variant ([`PoolLock::acquire`]) is taken by [`allocate`],
+/// [`release`], and [`clean_clones`] to serialize their scan-and-rename
+/// work; the retain variant ([`PoolLock::acquire_retain`]) serializes
+/// structural mutation of the bare retain repo. They lock different
+/// files and never nest. Advisory locking — same-host only, not
+/// NFS-safe. Released automatically on drop (including process death,
+/// since it's tied to the underlying file descriptor).
 struct PoolLock {
     _file: File,
 }
 
 impl PoolLock {
-    /// Acquire an exclusive lock on `repo_dir`. Blocks until the lock is
-    /// available. Creates the directory and `lock` file if needed.
+    /// Acquire the pool lock for `repo_dir`. Blocks until available.
+    /// Creates the directory and `lock` file if needed.
     fn acquire(repo_dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(repo_dir)?;
+        Self::acquire_file(&lock_path(repo_dir))
+    }
+
+    /// Acquire the retain-repo lock for `repo_dir`. Blocks until
+    /// available. Creates the directory and `retained.lock` file if
+    /// needed. Held only across local structural mutations of the
+    /// retain repo — never across network I/O.
+    fn acquire_retain(repo_dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(repo_dir)?;
+        Self::acquire_file(&retain_lock_path(repo_dir))
+    }
+
+    /// Open (creating if needed) `lock_file` and take an exclusive
+    /// advisory `flock`, blocking until granted.
+    fn acquire_file(lock_file: &Path) -> io::Result<Self> {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(lock_path(repo_dir))?;
+            .open(lock_file)?;
         // SAFETY: `file` owns the fd for the call's duration.
         let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if ret != 0 {
@@ -611,9 +638,13 @@ enum AllocationClaim {
 /// - For the fresh-clone fallback, `dest` is a caller-supplied path
 ///   outside the pool's slot namespace and is reserved by the
 ///   allocation record; no other process touches it.
-/// - The retain repo is bare and its writers ([`retain_commits`]) do
-///   not take the pool lock anyway, so reading it with or without the
-///   pool lock has the same semantics.
+/// - The retain repo is bare and its writers ([`retain_commits`]) take
+///   a *separate* retain lock, not the pool lock, so reading it with or
+///   without the pool lock has the same semantics. The read here
+///   (`has_commit` + a local fetch from the retain repo) is safe to run
+///   concurrently with a retain write: git's object database tolerates
+///   concurrent readers and writers, and a missed in-flight object only
+///   sends this allocate down the slower fresh-template-clone path.
 /// - `reclaim_orphans` (which holds the same lock) walks records
 ///   atomically with respect to the claim phase; it sees a
 ///   self-consistent record set and decides per record by PID
@@ -1086,6 +1117,14 @@ fn retain_commits(
         return Ok(());
     }
 
+    // Serialize structural mutation of the retain repo against
+    // concurrent retain_commits / drop_retained_refs. Critically this
+    // closes the double-`git init --bare` race: without it two callers
+    // can both observe a missing repo and interleave init, corrupting
+    // the bare layout. The pushes below target the *local* retain repo,
+    // so the lock is never held across network I/O.
+    let _lock = PoolLock::acquire_retain(repo_dir)?;
+
     let retain_repo = retain_repo_path(repo_dir);
     if !retain_repo.exists() {
         std::fs::create_dir_all(repo_dir)?;
@@ -1167,6 +1206,12 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
     if !retain_repo.exists() {
         return Ok(());
     }
+
+    // Serialize against concurrent retain_commits / drop_retained_refs
+    // so the enumerate-then-delete pass can't race a concurrent ref
+    // add (which would otherwise leave a just-pushed ref undeleted or
+    // delete one mid-add).
+    let _lock = PoolLock::acquire_retain(repo_dir)?;
 
     // List all refs under refs/retained/<namespace>/ using for-each-ref.
     let prefix = format!("refs/retained/{namespace}/");
@@ -1923,6 +1968,15 @@ impl RepoPool {
     /// compare-and-swap (`--force-with-lease`) so concurrent merges are
     /// rejected rather than overwritten; pass `target_at` from this
     /// result as the push's `expected_target_at` argument.
+    ///
+    /// **Concurrency.** This temporarily fetches the upstream tip's
+    /// objects into the retain repo to run an ancestry check. It does
+    /// *not* take the retain lock — that lock guards structural ref
+    /// mutation ([`Self::retain_commits`] / [`Self::drop_retained`]) and
+    /// must never be held across the network fetch this performs. The
+    /// object writes are concurrency-safe via git's object database, and
+    /// ancestry is computed against explicit SHAs (not `FETCH_HEAD`), so
+    /// a concurrent retain write cannot perturb the result.
     pub fn preflight_push_retained(
         &self,
         sha: &Sha,
@@ -1973,7 +2027,10 @@ impl RepoPool {
     ///
     /// Pushes directly from the retain repo to the template's `origin`
     /// remote — no working clone is allocated and the template itself is
-    /// not mutated.
+    /// not mutated. It reads (does not structurally mutate) the retain
+    /// repo and so does not take the retain lock; reading concurrently
+    /// with a retain write is safe via git's object database, and the
+    /// network push must never run under a held lock.
     ///
     /// **Retry policy.** No internal retry. Callers that loop on
     /// `LeaseStale` should bound their attempt count and apply backoff;
@@ -3424,6 +3481,77 @@ mod tests {
 
         let retain_repo = rd.join("retained.git");
         assert!(has_commit(&retain_repo, &sha).unwrap());
+    }
+
+    /// Concurrent `retain_commits` against one pool must not corrupt the
+    /// bare retain repo. This is the case the retain lock exists for:
+    /// without it, racing callers can interleave `git init --bare` (the
+    /// repo doesn't exist yet for any of them) and leave a malformed
+    /// layout. With the lock, the repo is created once and every SHA is
+    /// retained. `git fsck` proves the object db / refs are intact.
+    #[test]
+    fn retain_commits_is_safe_under_concurrency() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
+
+        // Pre-build N clones, each with a distinct extra commit, so the
+        // threads push different objects and different refs.
+        let n = 8;
+        let mut work = Vec::new();
+        for i in 0..n {
+            let clone = tmp.path().join(format!("clone-{i}"));
+            clone_local(&source, &clone).unwrap();
+            run_git(&clone, &["config", "user.email", "t@t.com"]).unwrap();
+            run_git(&clone, &["config", "user.name", "T"]).unwrap();
+            fs::write(clone.join(format!("f{i}")), format!("c{i}")).unwrap();
+            run_git(&clone, &["add", "."]).unwrap();
+            run_git(&clone, &["commit", "-m", &format!("c{i}")]).unwrap();
+            let sha = head_commit(&clone);
+            work.push((clone, sha));
+        }
+
+        // Race retain_commits from N threads against the same pool.
+        let rd = Arc::new(rd);
+        let handles: Vec<_> = work
+            .clone()
+            .into_iter()
+            .map(|(clone, sha)| {
+                let rd = Arc::clone(&rd);
+                thread::spawn(move || {
+                    retain_commits(&clone, &rd, "ns", std::slice::from_ref(&sha)).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let retain_repo = rd.join("retained.git");
+        assert!(
+            retain_repo.exists(),
+            "retain repo must be created exactly once"
+        );
+        let fsck = Command::new("git")
+            .args(["fsck", "--full"])
+            .current_dir(&retain_repo)
+            .output()
+            .unwrap();
+        assert!(
+            fsck.status.success(),
+            "retain repo corrupted under concurrency: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+        for (_clone, sha) in &work {
+            assert!(
+                has_commit(&retain_repo, sha).unwrap(),
+                "every concurrently-retained SHA must be present: {sha}"
+            );
+        }
     }
 
     #[test]
