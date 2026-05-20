@@ -220,23 +220,21 @@ fn cmd_validate(
             return Err(CliError::Operation("1 problem(s) found".into()));
         }
     };
+    // adopt already verified the path exists, is a directory, and is a
+    // git repo, so only the clean/commit checks remain.
     let mut problems: Vec<String> = Vec::new();
-    if !clone.path().exists() {
-        problems.push(format!("clone {} does not exist", clone.path().display()));
-    } else {
-        if !clone.is_clean()? {
-            problems.push(format!(
-                "clone {} is not clean (tracked or untracked changes present)",
-                clone.path().display()
-            ));
-        }
-        if !clone.has_commit(commit)? {
-            problems.push(format!(
-                "clone {} does not contain commit {}",
-                clone.path().display(),
-                commit
-            ));
-        }
+    if !clone.is_clean()? {
+        problems.push(format!(
+            "clone {} is not clean (tracked or untracked changes present)",
+            clone.path().display()
+        ));
+    }
+    if !clone.has_commit(commit)? {
+        problems.push(format!(
+            "clone {} does not contain commit {}",
+            clone.path().display(),
+            commit
+        ));
     }
     for p in &problems {
         println!("{}", p);

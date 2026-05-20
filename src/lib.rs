@@ -1378,6 +1378,11 @@ fn remove_allocation_record(repo_dir: &Path, dest: &Path) {
 /// preferred to a false negative (reclaiming a clone whose owner is
 /// still running).
 fn is_process_alive(pid: u32) -> bool {
+    // The `u32 -> pid_t` (i32) cast wraps for pids >= 2^31, but every
+    // OS we target caps pid_max well below i32::MAX, and the pid always
+    // comes from a record we wrote for a real process — so the cast is
+    // lossless in practice.
+    //
     // SAFETY: `kill(pid, 0)` performs no signal delivery; it's a
     // dedicated existence probe defined by POSIX. No invariants in our
     // address space are touched.
