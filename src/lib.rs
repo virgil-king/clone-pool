@@ -1077,6 +1077,74 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Re-base a live clone onto `new_commit` in place, without releasing
+/// it back to the pool and re-allocating.
+///
+/// This is the fast path for the "release then immediately re-acquire
+/// at a different commit" pattern (high-churn callers like build
+/// sandboxes): it holds the pool lock once and never renames the
+/// directory through a recycled slot, where release + allocate would
+/// take the lock twice and round-trip the clone in and out of
+/// `clones/`. The clone keeps its path and its allocation record stays
+/// valid throughout — the caller's handle remains usable, now pointing
+/// at `new_commit`.
+///
+/// **Destructive.** Like [`reset_to`], this discards all uncommitted
+/// work and any commits not reachable from `new_commit`. Callers that
+/// need to preserve WIP must [`retain_commits`] first (exactly as they
+/// would before [`release`]).
+///
+/// Ordering (all under one pool-lock acquisition):
+/// 1. anchor check — reject a clone misrouted from another pool.
+/// 2. fetch `new_commit` if absent — from the template, then the retain
+///    repo (which may hold a WIP commit after a yield), mirroring
+///    [`materialize_allocation`].
+/// 3. `reset_to(new_commit)` — detach, hard reset, clean.
+/// 4. strip `refs/retained/**` so the reused clone starts as clean a
+///    slate as a fresh allocation.
+fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<()> {
+    let _lock = PoolLock::acquire(repo_dir)?;
+    if let Some(anchor) = read_pool_anchor(repo_dir)? {
+        if !has_commit(clone_dir, &anchor)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "clone at {} does not contain pool anchor commit {} \
+                     (likely a clone from the wrong pool — anchor commit \
+                     absent from clone's object database)",
+                    clone_dir.display(),
+                    anchor
+                ),
+            ));
+        }
+    }
+    if !has_commit(clone_dir, new_commit)? {
+        let template = template_dir(repo_dir);
+        let template_str = template
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
+        run_git(clone_dir, &["fetch", template_str])?;
+        // Still missing? The commit may be a retained WIP commit that
+        // only lives in the bare retain repo. Fetch it by SHA (lands
+        // under FETCH_HEAD without creating any refs/retained ref in the
+        // clone; reset_to pins it as reachable from HEAD).
+        if !has_commit(clone_dir, new_commit)? {
+            let retain_repo = retain_repo_path(repo_dir);
+            if retain_repo.exists() && has_commit(&retain_repo, new_commit)? {
+                let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
+                })?;
+                run_git(
+                    clone_dir,
+                    &["fetch", "--no-tags", retain_repo_str, new_commit],
+                )?;
+            }
+        }
+    }
+    reset_to(clone_dir, new_commit)?;
+    strip_retained_refs(clone_dir)
+}
+
 /// Remove all recycled slots for a named repo in the pool.
 ///
 /// Takes the pool lock for the repo, then removes the entire
@@ -2242,8 +2310,34 @@ impl AllocatedClone {
 
     /// Detach HEAD to `commit`, reset, and clean. Useful for moving a
     /// clone to a different SHA after allocate.
+    ///
+    /// Lightweight and lock-free: it assumes `commit` is already present
+    /// in the clone's object database and does no fetching. To move to a
+    /// commit the clone may not have yet — recycling the clone for a new
+    /// job — use [`Self::reuse_at`].
     pub fn reset_to(&self, commit: impl AsRef<str>) -> Result<(), CloneError> {
         reset_to(&self.path, commit.as_ref()).map_err(CloneError::from)
+    }
+
+    /// Re-base this clone onto `commit` in place, fetching it if absent,
+    /// so the same handle can be reused for a new job without a
+    /// release + re-allocate round-trip.
+    ///
+    /// Unlike [`Self::reset_to`], this takes the pool lock, fetches
+    /// `commit` from the template (then the retain repo) if the clone
+    /// doesn't already have it, verifies the pool anchor, and strips any
+    /// `refs/retained/**` so the clone starts as clean as a fresh
+    /// allocation. It is the in-place equivalent of
+    /// `clone.release()?; repo.allocate(path, commit)?` but acquires the
+    /// lock once and never renames the directory through a recycled
+    /// slot.
+    ///
+    /// **Destructive.** Discards all uncommitted work and any commits
+    /// unreachable from `commit`. Callers needing to preserve WIP must
+    /// [`RepoPool::retain_commits`] first, just as they would before
+    /// [`Self::release`].
+    pub fn reuse_at(&self, commit: impl AsRef<str>) -> Result<(), CloneError> {
+        reuse_at(&self.path, &self.repo_root, commit.as_ref()).map_err(CloneError::from)
     }
 
     /// Current HEAD as a full 40-char SHA.
@@ -2657,6 +2751,131 @@ mod tests {
             clone.has_commit(&new_head).unwrap(),
             "fetch must pull in new objects"
         );
+    }
+
+    /// `reuse_at` moves a live clone to a commit it doesn't yet have by
+    /// fetching from the template, in place — the handle stays valid and
+    /// the directory is not renamed.
+    #[test]
+    fn reuse_at_fetches_and_resets_to_new_template_commit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+
+        // Advance the template past the allocated base.
+        let tpl = template_dir(&rd);
+        run_git(&tpl, &["config", "user.email", "test@test.com"]).unwrap();
+        run_git(&tpl, &["config", "user.name", "Test"]).unwrap();
+        fs::write(tpl.join("new.txt"), "new").unwrap();
+        run_git(&tpl, &["add", "."]).unwrap();
+        run_git(&tpl, &["commit", "--no-verify", "-m", "advanced"]).unwrap();
+        let new_head =
+            Sha::new(git_output(&tpl, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap());
+        assert_ne!(new_head, base);
+        assert!(
+            !clone.has_commit(&new_head).unwrap(),
+            "precondition: absent"
+        );
+
+        clone.reuse_at(&new_head).unwrap();
+
+        assert_eq!(clone.head().unwrap(), new_head, "reuse_at must move HEAD");
+        assert_eq!(clone.path(), dest, "reuse_at must not rename the clone");
+        assert!(clone.is_clean().unwrap(), "reuse_at leaves a clean tree");
+    }
+
+    /// `reuse_at` recovers a WIP commit that lives only in the retain
+    /// repo (the post-yield path), mirroring `allocate`'s retain fast
+    /// path.
+    #[test]
+    fn reuse_at_recovers_retained_wip_commit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+
+        // Stash a WIP commit into the retain repo, then release it.
+        let wip = build_and_retain_artifact(tmp.path(), &pool, &base, "wip");
+
+        // Wipe recycled slots so the next allocate produces a *fresh*
+        // clone from the template — otherwise it would reuse the released
+        // build clone, whose object db still carries the WIP object, and
+        // the test couldn't prove reuse_at fetched it from the retain
+        // repo. A fresh clone has `base` but not its WIP child.
+        pool.clean().unwrap();
+        let dest = tmp.path().join("reuse");
+        let clone = pool.allocate(&dest, &base).unwrap();
+        assert!(!clone.has_commit(&wip).unwrap(), "precondition: WIP absent");
+
+        clone.reuse_at(&wip).unwrap();
+        assert_eq!(
+            clone.head().unwrap(),
+            wip,
+            "reuse_at recovers WIP from retain repo"
+        );
+    }
+
+    /// `reuse_at` is destructive: it discards uncommitted work, even when
+    /// re-basing onto the same commit the clone already has.
+    #[test]
+    fn reuse_at_discards_uncommitted_changes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+
+        fs::write(dest.join("dirty.txt"), "scratch").unwrap();
+        fs::write(dest.join("README.md"), "clobbered").unwrap();
+        assert!(!clone.is_clean().unwrap(), "precondition: dirty");
+
+        clone.reuse_at(&base).unwrap();
+        assert!(clone.is_clean().unwrap(), "reuse_at must discard changes");
+        assert_eq!(clone.head().unwrap(), base);
+    }
+
+    /// `reuse_at` keeps the clone continuously allocated — the allocation
+    /// record is untouched, so the same handle releases cleanly
+    /// afterward (no slot round-trip happened).
+    #[test]
+    fn reuse_at_preserves_allocation_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let pool = Pool::open(tmp.path()).repo("repo");
+        let clone = pool.allocate(&dest, &base).unwrap();
+
+        let alloc_dir = allocated_dir(&rd);
+        assert_eq!(count_json_records(&alloc_dir), 1, "allocated");
+
+        clone.reuse_at(&base).unwrap();
+        assert_eq!(
+            count_json_records(&alloc_dir),
+            1,
+            "reuse_at must not drop or duplicate the allocation record"
+        );
+        // The same path is still allocated — no slot was created.
+        assert!(!clones_dir(&rd).join("0").exists(), "no slot round-trip");
+
+        // The handle is still valid and releases normally.
+        clone.release().unwrap();
+        assert_eq!(count_json_records(&alloc_dir), 0, "release clears record");
     }
 
     /// `AllocatedClone::fetch` happy path: a URL-style remote (a local

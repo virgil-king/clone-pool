@@ -182,18 +182,34 @@ pass (4 new). Pre-existing `reclaim_orphans` lock-ordering bug
 (skookum, council-skookum) still consume the old free-function API
 and need follow-up commits.
 
-### [ ] Follow-up: `AllocatedClone::reuse_at(commit)`
+### [x] Follow-up: `AllocatedClone::reuse_at(commit)`
 
 `release()` consumes `self`, so the "release + immediately re-allocate
 at a new commit" pattern requires `clone.release()?; repo.allocate(path, sha)?`,
 which takes the pool lock twice and round-trips through slot rename.
-For high-churn callers (build sandboxes) this is wasteful. A
-`reuse_at(commit)` method could hold one lock through anchor-check →
-sanitize → in-place fetch + reset, without renaming the directory.
+For high-churn callers (build sandboxes, the PR-job loop re-acquiring
+at an advanced base after a Rebase decision) this is wasteful.
 
-**Risk.** Medium. Needs careful design — the in-place path skips the
-recycled-slot dance, so it must not break the slot-lifecycle invariants
-the allocation-record/reclaim logic relies on.
+**Outcome.** Added `AllocatedClone::reuse_at(commit)`: one pool-lock
+acquisition through anchor-check → fetch-if-absent (template, then
+retain repo for post-yield WIP commits, mirroring
+`materialize_allocation`) → `reset_to` → strip `refs/retained/**`. No
+directory rename, and — critically for the slot-lifecycle invariants —
+the allocation record is left untouched, so the clone stays
+continuously owned and `reclaim_orphans` never sees an inconsistent
+state. Destructive by design (discards uncommitted work + unreachable
+commits); callers preserve WIP via `retain_commits` first, exactly as
+before `release`.
+
+`reset_to` stays the lightweight, lock-free, no-fetch primitive (it
+assumes the commit is already present); `reuse_at` is the heavier
+"recycle this clone for a new job" operation.
+
+Verified: 92 lib + 3 integration + 1 doctest pass; clippy clean. New
+tests: `reuse_at_fetches_and_resets_to_new_template_commit`,
+`reuse_at_recovers_retained_wip_commit`,
+`reuse_at_discards_uncommitted_changes`,
+`reuse_at_preserves_allocation_record`.
 
 ### [x] Follow-up: Use git porcelain mode throughout clone-pool
 
