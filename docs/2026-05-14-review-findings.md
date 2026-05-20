@@ -482,11 +482,46 @@ files. Options: rename for clarity (`is_pristine` vs
 `next_slot_index` grows monotonically. Options: max-slots config,
 LRU eviction on release, none (keep current behavior + document).
 
-### [?] D4. Typed errors
+### [x] D4. Typed errors — scoped
 
-Replace `io::Error::other(format!(...))` with a `CloneError` enum so
-callers can match on `NoSuchTemplate`, `NetworkFailed`,
-`DirtyWorkTree`, etc.
+The original sketch proposed a rich enum (`NoSuchTemplate`,
+`NetworkFailed`, `DirtyWorkTree`, ...). Auditing the only real
+consumer (council-skookum) showed it converts every clone-pool error
+straight to `anyhow` and never matches on kind — *except* on one axis
+it reasons about by hand: **terminal vs. retryable**. Two sites do
+this today via workarounds:
+
+- The acquire/park loop pre-probes with a separate `resolve` call to
+  decide "bad ref (fail fast)" vs. "out of disk (park and retry)".
+- The PR-job outcome collapses every `acquire_clone` failure into one
+  "permanent infrastructure failure" message, even when the cause is
+  transient.
+
+A sprawling enum would have been mostly dead variants. So D4 shipped
+**scoped** to the distinction that earns its keep:
+
+```
+pub enum CloneError {        // #[non_exhaustive]
+    UnresolvableRef { refspec, details },  // the one terminal case
+    Other(io::Error),                      // catch-all
+}
+impl CloneError { pub fn is_retryable(&self) -> bool { ... } }
+```
+
+`UnresolvableRef` is the only condition clone-pool can prove is
+terminal (a ref that doesn't resolve never will until corrected);
+everything else is `Other` and reported as "retry not ruled out".
+`#[non_exhaustive]` leaves room to split out more terminal variants
+(e.g. a reliably-detected `NetworkFailed`) when a consumer needs them.
+
+**Interop / migration cost.** `CloneError: std::error::Error`, with
+`From<io::Error>` (internal `?` unchanged) and `From<CloneError> for
+io::Error` (callers on `io::Result`, and the CLI, keep working). The
+peer's `map_err(anyhow::Error::from)` and `anyhow!("{e}")` sites need
+no changes. All public fallible methods now return
+`Result<T, CloneError>`. New tests:
+`unresolvable_ref_is_typed_and_terminal`, `other_errors_are_retryable`,
+`clone_error_io_error_interop`.
 
 ### [?] D5. `fsck` / integrity command
 

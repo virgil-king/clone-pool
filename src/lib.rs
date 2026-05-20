@@ -400,7 +400,7 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
 /// - Ref doesn't exist locally *and* doesn't exist on origin → clear error
 ///   mentioning both attempts.
 /// - Network / origin error → clear error with context.
-fn resolve_commit(dir: &Path, refspec: &str) -> io::Result<String> {
+fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
     // Step 1: try local resolution first.  Works for full SHAs, local branches,
     // tags, HEAD, and any ref already cached locally.  Does not require a
     // network round-trip or an origin remote.
@@ -439,17 +439,20 @@ fn resolve_commit(dir: &Path, refspec: &str) -> io::Result<String> {
 
     // Both attempts failed.  Emit a diagnostic that names the ref, the repo,
     // and which steps were tried so the caller can diagnose the root cause.
-    Err(io::Error::other(format!(
-        "cannot resolve ref '{refspec}' in {} (tried local rev-parse; \
-         fetch from origin {}). Make sure the ref exists locally or on the \
-         configured origin remote.",
-        dir.display(),
-        if fetch_attempted {
-            "succeeded but ref still not found"
-        } else {
-            "failed (no origin remote, or origin is unreachable)"
-        },
-    )))
+    Err(CloneError::UnresolvableRef {
+        refspec: refspec.to_string(),
+        details: format!(
+            "cannot resolve ref '{refspec}' in {} (tried local rev-parse; \
+             fetch from origin {}). Make sure the ref exists locally or on the \
+             configured origin remote.",
+            dir.display(),
+            if fetch_attempted {
+                "succeeded but ref still not found"
+            } else {
+                "failed (no origin remote, or origin is unreachable)"
+            },
+        ),
+    })
 }
 
 /// Reset a clone to a clean state at a specific commit, then clean untracked files.
@@ -508,7 +511,7 @@ fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Result<
 /// calling (e.g. via `ensure_pool_branch`, which also returns the local
 /// resolution but is documented to update an existing template's branch
 /// pointer, or by issuing a `git fetch` themselves).
-fn ensure_branch(repo_dir: &Path, branch: &str) -> io::Result<String> {
+fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
     let template = template_dir(repo_dir);
     let check = Command::new("git")
         .args(["rev-parse", "--verify", branch])
@@ -531,7 +534,7 @@ fn ensure_pool_branch(
     repo_dir: &Path,
     source_url: &str,
     branch: Option<&str>,
-) -> io::Result<String> {
+) -> Result<String, CloneError> {
     let template = template_dir(repo_dir);
     if !template.exists() {
         std::fs::create_dir_all(repo_dir)?;
@@ -635,7 +638,7 @@ enum AllocationClaim {
 /// owned by this process (via the record reservation) and the record
 /// file is keyed by `slot_id_for(dest)`, so its removal cannot affect
 /// any concurrent allocator's record.
-fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> io::Result<()> {
+fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Result<(), CloneError> {
     let base_commit = base_commit.as_ref();
     let template = template_dir(repo_dir);
 
@@ -648,7 +651,7 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> io::R
     // we'll fresh-clone. The lock is dropped when this block returns —
     // before any slow git work runs.
     // ----------------------------------------------------------------
-    let claim_result: io::Result<AllocationClaim> = (|| {
+    let claim_result: Result<AllocationClaim, CloneError> = (|| {
         let _lock = PoolLock::acquire(repo_dir)?;
         if read_pool_anchor(repo_dir)?.is_none() {
             let head = resolve_commit(&template, "HEAD")?;
@@ -703,7 +706,7 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> io::R
     if let Err(e) = materialize_result {
         let _ = std::fs::remove_dir_all(dest);
         remove_allocation_record(repo_dir, dest);
-        return Err(e);
+        return Err(e.into());
     }
     Ok(())
 }
@@ -1482,6 +1485,85 @@ fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
 // Public opaque API
 // ---------------------------------------------------------------
 
+/// Error returned by fallible clone-pool operations.
+///
+/// The distinction callers act on is whether a failure is *terminal* —
+/// guaranteed not to succeed if retried with the same inputs. The only
+/// condition clone-pool states with certainty is
+/// [`CloneError::UnresolvableRef`]: a commit-ish that does not resolve
+/// will never resolve until the refspec itself is corrected. Every
+/// other failure is reported as [`CloneError::Other`], for which a
+/// retry *may* help (a transient fetch failure) or may not (a missing
+/// template) — clone-pool does not claim to tell those apart. Use
+/// [`CloneError::is_retryable`] to branch on this.
+///
+/// Marked `#[non_exhaustive]`: future versions may distinguish more
+/// terminal conditions, so `match` arms must include a wildcard.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CloneError {
+    /// A commit-ish (branch, tag, `HEAD`, full or abbreviated SHA) could
+    /// not be resolved to a commit, either locally or via a fetch from
+    /// origin. Terminal: retrying with the same refspec cannot succeed.
+    UnresolvableRef {
+        /// The refspec that failed to resolve.
+        refspec: String,
+        /// Human-readable detail naming the repo and which resolution
+        /// steps were attempted.
+        details: String,
+    },
+    /// Any other failure (filesystem, git transport, lock, parse, ...),
+    /// wrapping the underlying error. Not known to be terminal; see
+    /// [`CloneError::is_retryable`].
+    Other(io::Error),
+}
+
+impl CloneError {
+    /// Whether retrying the operation is *not ruled out*.
+    ///
+    /// Returns `false` only for definitively terminal failures
+    /// (currently just [`CloneError::UnresolvableRef`]). A `true` result
+    /// means the failure is not one clone-pool can prove is permanent —
+    /// it does **not** guarantee a retry will succeed (the underlying
+    /// cause may still be permanent, e.g. a missing template).
+    pub fn is_retryable(&self) -> bool {
+        !matches!(self, CloneError::UnresolvableRef { .. })
+    }
+}
+
+impl std::fmt::Display for CloneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloneError::UnresolvableRef { details, .. } => f.write_str(details),
+            CloneError::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for CloneError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CloneError::Other(e) => Some(e),
+            CloneError::UnresolvableRef { .. } => None,
+        }
+    }
+}
+
+impl From<io::Error> for CloneError {
+    fn from(e: io::Error) -> Self {
+        CloneError::Other(e)
+    }
+}
+
+impl From<CloneError> for io::Error {
+    fn from(e: CloneError) -> Self {
+        match e {
+            CloneError::Other(io) => io,
+            other => io::Error::other(other.to_string()),
+        }
+    }
+}
+
 /// A git commit SHA — typically the full 40-char hex output of
 /// `git rev-parse <ref>^{commit}`.
 ///
@@ -1581,7 +1663,7 @@ impl Pool {
     /// Enumerate the initialized repos in this pool. A directory is
     /// considered a repo iff it has a `template/` subdirectory.
     /// Returns repos sorted by name.
-    pub fn repos(&self) -> io::Result<Vec<RepoPool>> {
+    pub fn repos(&self) -> Result<Vec<RepoPool>, CloneError> {
         if !self.root.exists() {
             return Ok(Vec::new());
         }
@@ -1600,7 +1682,7 @@ impl Pool {
     /// Remove recycled slots in every initialized repo in the pool. Other
     /// per-repo state (template, anchor, retain repo, allocation records)
     /// is preserved.
-    pub fn clean_all(&self) -> io::Result<()> {
+    pub fn clean_all(&self) -> Result<(), CloneError> {
         for repo in self.repos()? {
             repo.clean()?;
         }
@@ -1709,13 +1791,13 @@ impl RepoPool {
     /// used. Idempotent — re-initialization is a no-op for an
     /// already-present template (existing branch is refreshed if given).
     /// Returns the resolved SHA of the requested ref.
-    pub fn init(&self, source_url: &str, branch: Option<&str>) -> io::Result<Sha> {
+    pub fn init(&self, source_url: &str, branch: Option<&str>) -> Result<Sha, CloneError> {
         ensure_pool_branch(&self.root, source_url, branch).map(Sha::new)
     }
 
     /// Ensure the template has `branch` (fetches it if missing). Returns
     /// the resolved SHA. Template must already exist.
-    pub fn ensure_branch(&self, branch: &str) -> io::Result<Sha> {
+    pub fn ensure_branch(&self, branch: &str) -> Result<Sha, CloneError> {
         ensure_branch(&self.root, branch).map(Sha::new)
     }
 
@@ -1727,7 +1809,7 @@ impl RepoPool {
     /// already exists locally, even if origin has advanced past it. Use
     /// [`Self::ensure_branch`] to explicitly refresh a branch before
     /// resolving if you need the current upstream tip.
-    pub fn resolve(&self, refspec: impl AsRef<str>) -> io::Result<Sha> {
+    pub fn resolve(&self, refspec: impl AsRef<str>) -> Result<Sha, CloneError> {
         resolve_commit(&template_dir(&self.root), refspec.as_ref()).map(Sha::new)
     }
 
@@ -1739,7 +1821,7 @@ impl RepoPool {
         &self,
         dest: &Path,
         base_commit: impl AsRef<str>,
-    ) -> io::Result<AllocatedClone> {
+    ) -> Result<AllocatedClone, CloneError> {
         allocate(&self.root, dest, base_commit.as_ref())?;
         Ok(AllocatedClone {
             path: dest.to_path_buf(),
@@ -1769,33 +1851,33 @@ impl RepoPool {
     /// variants all map to the same slot id (see [`normalize_path`]).
     /// Symlinks are *not* resolved — distinct paths that point through
     /// symlinks to the same directory still mismatch.
-    pub fn adopt(&self, clone_dir: impl AsRef<Path>) -> io::Result<AllocatedClone> {
+    pub fn adopt(&self, clone_dir: impl AsRef<Path>) -> Result<AllocatedClone, CloneError> {
         let path = clone_dir.as_ref().to_path_buf();
         if !path.exists() {
-            return Err(io::Error::new(
+            return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("adopt: path {} does not exist", path.display()),
-            ));
+            )));
         }
         if !path.is_dir() {
-            return Err(io::Error::new(
+            return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("adopt: path {} is not a directory", path.display()),
-            ));
+            )));
         }
         if !path.join(".git").exists() {
-            return Err(io::Error::new(
+            return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
                     "adopt: {} does not contain a .git entry (not a git repo)",
                     path.display()
                 ),
-            ));
+            )));
         }
         let alloc_dir = allocated_dir(&self.root);
         let record_path = alloc_dir.join(format!("{}.json", slot_id_for(&path)));
         if !record_path.exists() {
-            return Err(io::Error::new(
+            return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
                     "adopt: no allocation record for {} in pool {} \
@@ -1805,7 +1887,7 @@ impl RepoPool {
                     path.display(),
                     self.root.display()
                 ),
-            ));
+            )));
         }
         Ok(AllocatedClone {
             path,
@@ -1821,14 +1903,14 @@ impl RepoPool {
         clone: &AllocatedClone,
         namespace: &str,
         commits: &[Sha],
-    ) -> io::Result<()> {
-        retain_commits(&clone.path, &self.root, namespace, commits)
+    ) -> Result<(), CloneError> {
+        retain_commits(&clone.path, &self.root, namespace, commits).map_err(CloneError::from)
     }
 
     /// Drop every retained ref under `refs/retained/<namespace>/`.
     /// Idempotent. Use at job teardown to reclaim retained objects.
-    pub fn drop_retained(&self, namespace: &str) -> io::Result<()> {
-        drop_retained_refs(&self.root, namespace)
+    pub fn drop_retained(&self, namespace: &str) -> Result<(), CloneError> {
+        drop_retained_refs(&self.root, namespace).map_err(CloneError::from)
     }
 
     /// GitHub-style pre-merge check: snapshot upstream's current SHA for
@@ -1845,17 +1927,17 @@ impl RepoPool {
         &self,
         sha: &Sha,
         target_branch: &str,
-    ) -> io::Result<PreflightResult> {
+    ) -> Result<PreflightResult, CloneError> {
         let upstream_url = template_origin_url(&self.root)?;
         let retain_repo = retain_repo_path(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
-            return Err(io::Error::new(
+            return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
                     "sha {sha} not present in retain repo for pool {}",
                     self.root.display()
                 ),
-            ));
+            )));
         }
         let target_at = ls_remote_branch(&upstream_url, target_branch)?.map(Sha::new);
         let (fast_forward_ok, already_at_tip) = match &target_at {
@@ -1905,17 +1987,17 @@ impl RepoPool {
         sha: &Sha,
         target_branch: &str,
         expected_target_at: &Sha,
-    ) -> io::Result<PushOutcome> {
+    ) -> Result<PushOutcome, CloneError> {
         let upstream_url = template_origin_url(&self.root)?;
         let retain_repo = retain_repo_path(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
-            return Err(io::Error::new(
+            return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
                     "sha {sha} not present in retain repo for pool {}",
                     self.root.display()
                 ),
-            ));
+            )));
         }
         // Short-circuit AlreadyAtTip without touching the network beyond
         // the lease check: read upstream's current view first.
@@ -2021,19 +2103,19 @@ impl RepoPool {
 
     /// Walk allocation records, recycle clones whose owner PID is dead.
     /// Returns the number of dead-PID records processed.
-    pub fn reclaim_orphans(&self) -> io::Result<usize> {
-        reclaim_orphans(&self.root)
+    pub fn reclaim_orphans(&self) -> Result<usize, CloneError> {
+        reclaim_orphans(&self.root).map_err(CloneError::from)
     }
 
     /// Remove this repo's recycled slots. Template, anchor, retain repo,
     /// and allocation records are preserved.
-    pub fn clean(&self) -> io::Result<()> {
-        clean_clones(&self.root)
+    pub fn clean(&self) -> Result<(), CloneError> {
+        clean_clones(&self.root).map_err(CloneError::from)
     }
 
     /// Count of currently-recycled slots (free clones waiting to be
     /// allocated). Cheap directory scan; useful for status display.
-    pub fn recycled_slot_count(&self) -> io::Result<usize> {
+    pub fn recycled_slot_count(&self) -> Result<usize, CloneError> {
         let cd = clones_dir(&self.root);
         if !cd.exists() {
             return Ok(0);
@@ -2077,45 +2159,47 @@ impl AllocatedClone {
     /// True iff the clone has tracked-file changes (ignores untracked).
     /// For the stricter "any changes including untracked" check, see
     /// [`Self::is_clean`].
-    pub fn has_uncommitted_changes(&self) -> io::Result<bool> {
-        has_uncommitted_changes(&self.path)
+    pub fn has_uncommitted_changes(&self) -> Result<bool, CloneError> {
+        has_uncommitted_changes(&self.path).map_err(CloneError::from)
     }
 
     /// True iff the working tree has no changes at all — neither tracked
     /// modifications nor untracked files. Stricter than
     /// [`Self::has_uncommitted_changes`]; useful for validate-style checks
     /// where any deviation from a pristine state is suspicious.
-    pub fn is_clean(&self) -> io::Result<bool> {
-        is_clean(&self.path)
+    pub fn is_clean(&self) -> Result<bool, CloneError> {
+        is_clean(&self.path).map_err(CloneError::from)
     }
 
     /// Discard all uncommitted changes (tracked + untracked) in place.
     /// Clone stays at its current HEAD.
-    pub fn discard_changes(&self) -> io::Result<()> {
-        discard_changes(&self.path)
+    pub fn discard_changes(&self) -> Result<(), CloneError> {
+        discard_changes(&self.path).map_err(CloneError::from)
     }
 
     /// True iff `commit` is present in the clone's object database.
     /// (Object presence, not graph reachability.)
-    pub fn has_commit(&self, commit: impl AsRef<str>) -> io::Result<bool> {
-        has_commit(&self.path, commit.as_ref())
+    pub fn has_commit(&self, commit: impl AsRef<str>) -> Result<bool, CloneError> {
+        has_commit(&self.path, commit.as_ref()).map_err(CloneError::from)
     }
 
     /// Detach HEAD to `commit`, reset, and clean. Useful for moving a
     /// clone to a different SHA after allocate.
-    pub fn reset_to(&self, commit: impl AsRef<str>) -> io::Result<()> {
-        reset_to(&self.path, commit.as_ref())
+    pub fn reset_to(&self, commit: impl AsRef<str>) -> Result<(), CloneError> {
+        reset_to(&self.path, commit.as_ref()).map_err(CloneError::from)
     }
 
     /// Current HEAD as a full 40-char SHA.
-    pub fn head(&self) -> io::Result<Sha> {
-        git_output(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"]).map(Sha::new)
+    pub fn head(&self) -> Result<Sha, CloneError> {
+        git_output(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .map(Sha::new)
+            .map_err(CloneError::from)
     }
 
     /// Resolve any refspec (branch, tag, SHA, `HEAD`, ...) in the clone.
     /// Mirrors [`RepoPool::resolve`] but operates on the clone, useful
     /// after callers create or advance refs within it.
-    pub fn resolve(&self, refspec: impl AsRef<str>) -> io::Result<Sha> {
+    pub fn resolve(&self, refspec: impl AsRef<str>) -> Result<Sha, CloneError> {
         resolve_commit(&self.path, refspec.as_ref()).map(Sha::new)
     }
 
@@ -2123,12 +2207,12 @@ impl AllocatedClone {
     /// clone, without releasing or re-allocating. Use when the source
     /// repo has advanced since allocation and the caller needs to pick
     /// up new commits in-flight.
-    pub fn fetch_from_template(&self) -> io::Result<()> {
+    pub fn fetch_from_template(&self) -> Result<(), CloneError> {
         let template = template_dir(&self.repo_root);
         let template_str = template
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
-        run_git(&self.path, &["fetch", template_str])
+        run_git(&self.path, &["fetch", template_str]).map_err(CloneError::from)
     }
 
     /// Fetch from an arbitrary remote into the clone. Runs
@@ -2145,8 +2229,8 @@ impl AllocatedClone {
     /// build sandbox that needs to fetch a PR's head ref from a fork's
     /// URL, or a workflow that has pre-configured a named remote and
     /// wants to update a specific refspec from it.
-    pub fn fetch(&self, remote: &str, refspec: &str) -> io::Result<()> {
-        run_git(&self.path, &["fetch", remote, refspec])
+    pub fn fetch(&self, remote: &str, refspec: &str) -> Result<(), CloneError> {
+        run_git(&self.path, &["fetch", remote, refspec]).map_err(CloneError::from)
     }
 
     /// Snapshot of the working tree and index, parsed from
@@ -2163,8 +2247,8 @@ impl AllocatedClone {
     /// modification with further unstaged edits) lands in both
     /// `staged` and `modified`. See [`Status`] for the per-bucket
     /// definitions.
-    pub fn status(&self) -> io::Result<Status> {
-        status(&self.path)
+    pub fn status(&self) -> Result<Status, CloneError> {
+        status(&self.path).map_err(CloneError::from)
     }
 
     /// Return the clone to the pool's recycled slots. Consumes the
@@ -2176,8 +2260,8 @@ impl AllocatedClone {
     /// cost scales with the *untracked* footprint of the clone (build
     /// artifacts, generated files), not tracked changes; for pools
     /// backed by repos with large build trees this can be seconds.
-    pub fn release(self) -> io::Result<()> {
-        release(&self.path, &self.repo_root)
+    pub fn release(self) -> Result<(), CloneError> {
+        release(&self.path, &self.repo_root).map_err(CloneError::from)
     }
 }
 
@@ -2198,7 +2282,7 @@ impl AllocatedClone {
 ///   record so the path is reusable.
 /// - **Valid clone.** Sanitize (`reset --hard HEAD` + `clean -fdx`)
 ///   and rename into the next free slot.
-fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> io::Result<()> {
+fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneError> {
     let dest = &record.dest_path;
     if !dest.exists() {
         return Ok(());
@@ -3235,7 +3319,10 @@ mod tests {
             .repo("repo")
             .adopt(&stray)
             .expect_err("adopt must reject paths with no allocation record");
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            matches!(&err, CloneError::Other(e) if e.kind() == io::ErrorKind::NotFound),
+            "expected NotFound, got: {err:?}"
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("no allocation record"),
@@ -3254,7 +3341,10 @@ mod tests {
             .repo("repo")
             .adopt(tmp.path().join("nope"))
             .expect_err("adopt must reject nonexistent paths");
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            matches!(&err, CloneError::Other(e) if e.kind() == io::ErrorKind::NotFound),
+            "expected NotFound, got: {err:?}"
+        );
         assert!(err.to_string().contains("does not exist"));
     }
 
@@ -3274,7 +3364,10 @@ mod tests {
             .repo("repo")
             .adopt(&bare_dir)
             .expect_err("adopt must reject non-git directories");
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            matches!(&err, CloneError::Other(e) if e.kind() == io::ErrorKind::NotFound),
+            "expected NotFound, got: {err:?}"
+        );
         assert!(err.to_string().contains(".git"));
     }
 
@@ -4222,6 +4315,73 @@ mod tests {
             msg.contains("cannot resolve ref"),
             "error should use the standard 'cannot resolve ref' prefix; got: {msg}"
         );
+    }
+
+    /// A failed ref resolution surfaces as the typed
+    /// [`CloneError::UnresolvableRef`] — carrying the offending refspec —
+    /// and reports as terminal (`!is_retryable`). This is the one
+    /// failure mode callers branch on (fail-fast vs park-and-retry).
+    #[test]
+    fn unresolvable_ref_is_typed_and_terminal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+
+        let err = Pool::open(tmp.path())
+            .repo("repo")
+            .resolve("no-such-ref-xyz")
+            .expect_err("resolving a bogus ref must fail");
+
+        match &err {
+            CloneError::UnresolvableRef { refspec, .. } => {
+                assert_eq!(refspec, "no-such-ref-xyz", "variant must carry the refspec");
+            }
+            other => panic!("expected UnresolvableRef, got {other:?}"),
+        }
+        assert!(!err.is_retryable(), "an unresolvable ref is terminal");
+    }
+
+    /// Failures clone-pool can't prove are permanent land in
+    /// [`CloneError::Other`] and report as retryable. (`adopt` of a
+    /// nonexistent path is a convenient Other-class failure.)
+    #[test]
+    fn other_errors_are_retryable() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+
+        let err = Pool::open(tmp.path())
+            .repo("repo")
+            .adopt(tmp.path().join("nope"))
+            .expect_err("adopt of a missing path must fail");
+
+        assert!(matches!(err, CloneError::Other(_)), "got {err:?}");
+        assert!(
+            err.is_retryable(),
+            "Other-class errors are not provably terminal"
+        );
+    }
+
+    /// `CloneError` interoperates with `io::Error` in both directions
+    /// (so consumers using `io::Result` or `anyhow` keep working) and
+    /// preserves its message through the round-trip.
+    #[test]
+    fn clone_error_io_error_interop() {
+        // Other wraps an io::Error and unwraps back to the same kind.
+        let orig = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let ce: CloneError = orig.into();
+        assert!(ce.is_retryable());
+        let back: io::Error = ce.into();
+        assert_eq!(back.kind(), io::ErrorKind::PermissionDenied);
+
+        // UnresolvableRef collapses to an io::Error carrying its detail
+        // string (kind is the generic "other").
+        let ce = CloneError::UnresolvableRef {
+            refspec: "abc".into(),
+            details: "cannot resolve ref 'abc'".into(),
+        };
+        let as_io: io::Error = ce.into();
+        assert!(as_io.to_string().contains("cannot resolve ref 'abc'"));
     }
 
     // --- Pool anchor / misrouted-release defense ---

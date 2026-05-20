@@ -107,6 +107,12 @@ impl From<io::Error> for CliError {
     }
 }
 
+impl From<clone_pool::CloneError> for CliError {
+    fn from(e: clone_pool::CloneError) -> Self {
+        CliError::Operation(e.to_string())
+    }
+}
+
 fn run(cmd: Command) -> Result<(), CliError> {
     match cmd {
         Command::Add {
