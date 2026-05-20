@@ -2001,8 +2001,8 @@ impl RepoPool {
                 // Ancestry check needs both `t` and `sha` in a single
                 // git repo. The retain repo already has `sha`; we fetch
                 // `t` into it temporarily. This writes FETCH_HEAD and
-                // transient objects to the retain repo without holding
-                // the pool lock — git's per-repo file locking keeps
+                // transient objects to the retain repo without taking
+                // the retain lock — git's per-repo file locking keeps
                 // this safe against concurrent retain_commits, but the
                 // side-effect on FETCH_HEAD is part of the contract
                 // (consumers reading FETCH_HEAD on the retain repo
