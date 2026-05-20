@@ -348,7 +348,8 @@ fn is_ancestor_in(dir: &Path, ancestor: &str, descendant: &str) -> io::Result<bo
 /// Callers that intentionally want best-effort "treat any failure as absent"
 /// semantics may apply `.unwrap_or(false)`; callers that need the retention
 /// contract to fail loudly on a transient probe failure should use `?`.
-fn has_commit(dir: &Path, commit: &str) -> io::Result<bool> {
+fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
+    let commit = commit.as_ref();
     let output = Command::new("git")
         .args(["cat-file", "-e", commit])
         .current_dir(dir)
@@ -452,7 +453,8 @@ fn resolve_commit(dir: &Path, refspec: &str) -> io::Result<String> {
 }
 
 /// Reset a clone to a clean state at a specific commit, then clean untracked files.
-fn reset_to(dir: &Path, commit: &str) -> io::Result<()> {
+fn reset_to(dir: &Path, commit: impl AsRef<str>) -> io::Result<()> {
+    let commit = commit.as_ref();
     run_git(dir, &["checkout", "--detach", commit])?;
     run_git(dir, &["reset", "--hard", commit])?;
     run_git(dir, &["clean", "-fdx"])?;
@@ -633,7 +635,8 @@ enum AllocationClaim {
 /// owned by this process (via the record reservation) and the record
 /// file is keyed by `slot_id_for(dest)`, so its removal cannot affect
 /// any concurrent allocator's record.
-fn allocate(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<()> {
+fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> io::Result<()> {
+    let base_commit = base_commit.as_ref();
     let template = template_dir(repo_dir);
 
     // ----------------------------------------------------------------
@@ -1074,7 +1077,7 @@ fn retain_commits(
     clone_dir: &Path,
     repo_dir: &Path,
     namespace: &str,
-    retain_shas: &[String],
+    retain_shas: &[Sha],
 ) -> io::Result<()> {
     if retain_shas.is_empty() {
         return Ok(());
@@ -1101,8 +1104,9 @@ fn retain_commits(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path"))?;
 
     for sha in retain_shas {
+        let sha_str = sha.as_str();
         // Skip if already present in the retain repo.
-        if has_commit(&retain_repo, sha).unwrap_or(false) {
+        if has_commit(&retain_repo, sha_str).unwrap_or(false) {
             continue;
         }
         // Skip if the SHA doesn't exist in the source clone — don't fail the
@@ -1113,7 +1117,7 @@ fn retain_commits(
         // silently skip retaining a SHA that may then be GC'd before the
         // next call. Genuine absence (exit 1) still returns `Ok(false)`
         // and is handled by the `continue` below.
-        if !has_commit(clone_dir, sha)? {
+        if !has_commit(clone_dir, sha_str)? {
             continue;
         }
         // Push the commit object from `clone_dir` into the bare retain repo,
@@ -1127,7 +1131,7 @@ fn retain_commits(
                 "push",
                 "--no-verify",
                 retain_repo_str,
-                &format!("{sha}:refs/retained/{namespace}/{sha}"),
+                &format!("{sha_str}:refs/retained/{namespace}/{sha_str}"),
             ])
             .current_dir(clone_dir)
             .output()?;
@@ -1136,7 +1140,7 @@ fn retain_commits(
             // The SHAs are best-effort; if the push fails the iteration
             // simply cannot recover that particular commit.
             eprintln!(
-                "retain_commits: push of {sha} into {:?} failed (non-fatal): {}",
+                "retain_commits: push of {sha_str} into {:?} failed (non-fatal): {}",
                 retain_repo,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
@@ -1262,18 +1266,54 @@ struct AllocationEnvelope {
 }
 
 /// Derive the per-allocation slot id from the destination path. Hash
-/// is stable for a given absolute path, so re-allocating to the same
-/// destination (which shouldn't happen under normal use, but might
-/// under a crash + retry) overwrites the prior record.
-/// Hash the destination path as the record's slot id. Uses the raw path
-/// — not `canonicalize` — because the record is written *before* `dest`
-/// exists (and `canonicalize` would silently fall back to the raw path
-/// at write-time and produce a *different* result at release-time once
-/// the path resolves through any symlinks). Stable input → stable id.
+/// Hash the destination path as the record's slot id.
+///
+/// Input is lexically normalized first via [`normalize_path`] so
+/// callers can pass relative (`./foo`), absolute (`/abs/foo`),
+/// dot-prefixed (`foo/./bar`), or trailing-slash (`foo/`) variants
+/// and have them all hash to the same id. Symlinks are not resolved
+/// (no filesystem I/O), so distinct paths that point through symlinks
+/// to the same directory still hash differently.
+///
+/// `canonicalize` is deliberately not used — it requires the path to
+/// exist, but [`allocate`] writes the record *before* materializing
+/// `dest`. Lexical normalization stays consistent across allocate /
+/// release / adopt regardless of whether `dest` exists yet.
 fn slot_id_for(dest: &Path) -> String {
     let mut hasher = DefaultHasher::new();
-    dest.hash(&mut hasher);
+    normalize_path(dest).hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// Lexically normalize `p`: make absolute (resolving relatives through
+/// the current working directory), collapse `./`, resolve `..`, strip
+/// trailing slashes. No filesystem I/O — symlinks are *not* resolved.
+///
+/// Used by [`slot_id_for`] so input variations map to a single slot
+/// id. Relative-path normalization depends on the calling process's
+/// cwd; callers that may operate from a different cwd between
+/// allocate and release should pass absolute paths.
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = if p.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+    };
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                out.push(comp.as_os_str());
+            }
+            std::path::Component::Normal(name) => {
+                out.push(name);
+            }
+        }
+    }
+    out
 }
 
 fn now_unix_secs() -> u64 {
@@ -1327,20 +1367,28 @@ fn remove_allocation_record(repo_dir: &Path, dest: &Path) {
     let _ = std::fs::remove_file(alloc_dir.join(format!("{}.json", slot)));
 }
 
-/// Check whether `pid` is a live process on the current host. On
-/// Linux the presence of `/proc/<pid>` is the check; on platforms
-/// without `/proc` (and in tests that need a deterministic answer)
-/// this is the only primitive consumers need.
+/// Check whether `pid` is a live process on the current host.
 ///
-/// Treats any filesystem error other than NotFound as "alive" so a
-/// false positive (not reclaiming a genuinely live clone) is
+/// Uses `kill(pid, 0)` — the portable POSIX existence probe (sends no
+/// signal). Returns `true` on success (process exists, we can signal
+/// it) or `EPERM` (process exists, signalling denied — still alive
+/// from clone-pool's standpoint). Returns `false` only on `ESRCH`
+/// (no such process). Unknown errnos are conservatively treated as
+/// "alive" so a false positive (not reclaiming a live clone) is
 /// preferred to a false negative (reclaiming a clone whose owner is
 /// still running).
 fn is_process_alive(pid: u32) -> bool {
-    match std::fs::metadata(format!("/proc/{pid}")) {
-        Ok(_) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => true,
+    // SAFETY: `kill(pid, 0)` performs no signal delivery; it's a
+    // dedicated existence probe defined by POSIX. No invariants in our
+    // address space are touched.
+    let ret = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if ret == 0 {
+        return true;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => false,
+        Some(libc::EPERM) => true,
+        _ => true,
     }
 }
 
@@ -1428,6 +1476,67 @@ fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
 // ---------------------------------------------------------------
 // Public opaque API
 // ---------------------------------------------------------------
+
+/// A git commit SHA — typically the full 40-char hex output of
+/// `git rev-parse <ref>^{commit}`.
+///
+/// Newtype over `String` with `#[serde(transparent)]`, so journaled
+/// records see the bare SHA string. Distinct from branch / tag /
+/// refspec strings: positions that accept any commitish (e.g.
+/// [`AllocatedClone::reset_to`], [`AllocatedClone::has_commit`])
+/// keep `&str` parameters. `Sha` only appears where the value is
+/// genuinely a SHA — returns of resolve/head, retained-commit
+/// identity, push CAS arguments, [`PushOutcome`] /
+/// [`PreflightResult`] fields.
+///
+/// `Sha: AsRef<str>` so it round-trips into the commitish positions
+/// without an explicit `.as_str()` call.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Sha(String);
+
+impl Sha {
+    /// Construct from any string-like value. No validation performed —
+    /// the caller is responsible for ensuring the string is a real SHA
+    /// (clone-pool methods that return `Sha` always do).
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    /// Borrow the inner string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume the `Sha` and return the inner `String`.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for Sha {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Sha {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for Sha {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for Sha {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
 
 /// A clone pool — a collection of per-repo clone pools rooted at a directory.
 ///
@@ -1521,7 +1630,7 @@ pub struct RepoPool {
 pub struct PreflightResult {
     /// Upstream's current SHA for `target_branch`. `None` if the branch
     /// does not exist upstream.
-    pub target_at: Option<String>,
+    pub target_at: Option<Sha>,
     /// `Some(true)` if the proposed SHA is a fast-forward over
     /// `target_at` (i.e. `target_at` is an ancestor of the proposed SHA).
     /// `Some(false)` if not (would require a rebase or non-FF push).
@@ -1542,23 +1651,17 @@ pub enum PushOutcome {
     /// `expected_target_at` — its correctness is established by
     /// `--force-with-lease`'s atomic server-side check (which succeeded,
     /// otherwise we would not be in this variant).
-    Pushed {
-        merged_sha: String,
-        previous_tip: String,
-    },
+    Pushed { merged_sha: Sha, previous_tip: Sha },
     /// The proposed SHA already was the target tip — no push attempted.
-    AlreadyAtTip { tip: String },
+    AlreadyAtTip { tip: Sha },
     /// `--force-with-lease` rejected: upstream's `target_branch` is no
     /// longer at `expected_target_at`. `current_tip` is where it is now.
     /// Caller should re-preflight and retry with the new `target_at`.
-    LeaseStale {
-        current_tip: String,
-        expected: String,
-    },
+    LeaseStale { current_tip: Sha, expected: Sha },
     /// The push was rejected as not a fast-forward — `sha` is not a
     /// descendant of `current_tip`. Caller must rebase or pick a
     /// different push strategy; retrying as-is won't help.
-    NotFastForward { current_tip: String },
+    NotFastForward { current_tip: Sha },
     /// `target_branch` does not exist upstream. Caller should create it
     /// out-of-band before attempting the push.
     TargetBranchMissing,
@@ -1601,14 +1704,14 @@ impl RepoPool {
     /// used. Idempotent — re-initialization is a no-op for an
     /// already-present template (existing branch is refreshed if given).
     /// Returns the resolved SHA of the requested ref.
-    pub fn init(&self, source_url: &str, branch: Option<&str>) -> io::Result<String> {
-        ensure_pool_branch(&self.root, source_url, branch)
+    pub fn init(&self, source_url: &str, branch: Option<&str>) -> io::Result<Sha> {
+        ensure_pool_branch(&self.root, source_url, branch).map(Sha::new)
     }
 
     /// Ensure the template has `branch` (fetches it if missing). Returns
     /// the resolved SHA. Template must already exist.
-    pub fn ensure_branch(&self, branch: &str) -> io::Result<String> {
-        ensure_branch(&self.root, branch)
+    pub fn ensure_branch(&self, branch: &str) -> io::Result<Sha> {
+        ensure_branch(&self.root, branch).map(Sha::new)
     }
 
     /// Resolve a refspec against the template repo. Tries local
@@ -1619,16 +1722,20 @@ impl RepoPool {
     /// already exists locally, even if origin has advanced past it. Use
     /// [`Self::ensure_branch`] to explicitly refresh a branch before
     /// resolving if you need the current upstream tip.
-    pub fn resolve(&self, refspec: &str) -> io::Result<String> {
-        resolve_commit(&template_dir(&self.root), refspec)
+    pub fn resolve(&self, refspec: impl AsRef<str>) -> io::Result<Sha> {
+        resolve_commit(&template_dir(&self.root), refspec.as_ref()).map(Sha::new)
     }
 
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
     /// recycled slots, then the retain repo, then a fresh template clone.
     /// Returns an owned handle; dropping it without releasing leaves an
     /// allocation record that [`Self::reclaim_orphans`] will recover.
-    pub fn allocate(&self, dest: &Path, base_commit: &str) -> io::Result<AllocatedClone> {
-        allocate(&self.root, dest, base_commit)?;
+    pub fn allocate(
+        &self,
+        dest: &Path,
+        base_commit: impl AsRef<str>,
+    ) -> io::Result<AllocatedClone> {
+        allocate(&self.root, dest, base_commit.as_ref())?;
         Ok(AllocatedClone {
             path: dest.to_path_buf(),
             repo_root: self.root.clone(),
@@ -1636,32 +1743,69 @@ impl RepoPool {
     }
 
     /// Reconstruct an [`AllocatedClone`] handle for a clone that was
-    /// previously allocated from this repo pool. No I/O, no validation —
-    /// just wraps the path with the repo's root so `release` /
-    /// `discard_changes` / etc work.
+    /// previously allocated from this repo pool.
     ///
-    /// Use this when the original handle was lost (e.g. you persisted the
-    /// clone path to a database and want to operate on it later, or your
-    /// CLI receives the path as an argument).
+    /// Use this when the original handle was lost (e.g. you persisted
+    /// the clone path to a database and want to operate on it later,
+    /// or your CLI receives the path as an argument).
     ///
-    /// **No safety check is performed.** Methods on the returned handle
-    /// will operate on whatever `clone_dir` points at — including
-    /// destructive ones like [`AllocatedClone::discard_changes`] and
-    /// [`AllocatedClone::reset_to`]. Only [`AllocatedClone::release`] has
-    /// a built-in anchor-check defense; the others trust the caller.
+    /// Validates that `clone_dir` corresponds to an allocation record
+    /// in this pool: the path must exist, be a directory, contain a
+    /// `.git` entry (any kind: subdir for normal repos, gitfile for
+    /// worktrees), and have a matching allocation record under
+    /// `<repo_dir>/allocated/`. Returns `NotFound` if any of those
+    /// conditions fails — adopting a path the pool never allocated is
+    /// almost certainly a bug, and the handle's destructive methods
+    /// (`discard_changes`, `reset_to`) would otherwise blast an
+    /// unrelated directory.
     ///
-    /// **Path identity matters.** The allocation record (used by
-    /// [`Self::reclaim_orphans`]) is keyed by the *exact* path passed to
-    /// [`Self::allocate`]. If you adopt with a path that differs in any
-    /// way (relative vs absolute, symlink resolution, trailing slash),
-    /// `release` will leave the original record behind as a phantom that
-    /// `reclaim_orphans` later sees and discards. Pass the same path
-    /// string you used at allocate time.
-    pub fn adopt(&self, clone_dir: impl AsRef<Path>) -> AllocatedClone {
-        AllocatedClone {
-            path: clone_dir.as_ref().to_path_buf(),
-            repo_root: self.root.clone(),
+    /// Paths are lexically normalized before hashing the record key,
+    /// so relative vs absolute, dot-prefix, trailing slash, and `..`
+    /// variants all map to the same slot id (see [`normalize_path`]).
+    /// Symlinks are *not* resolved — distinct paths that point through
+    /// symlinks to the same directory still mismatch.
+    pub fn adopt(&self, clone_dir: impl AsRef<Path>) -> io::Result<AllocatedClone> {
+        let path = clone_dir.as_ref().to_path_buf();
+        if !path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("adopt: path {} does not exist", path.display()),
+            ));
         }
+        if !path.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("adopt: path {} is not a directory", path.display()),
+            ));
+        }
+        if !path.join(".git").exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "adopt: {} does not contain a .git entry (not a git repo)",
+                    path.display()
+                ),
+            ));
+        }
+        let alloc_dir = allocated_dir(&self.root);
+        let record_path = alloc_dir.join(format!("{}.json", slot_id_for(&path)));
+        if !record_path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "adopt: no allocation record for {} in pool {} \
+                     (was it allocated from this pool? path identity \
+                     matters — relative vs absolute, symlink resolution, \
+                     and trailing slashes all produce distinct records)",
+                    path.display(),
+                    self.root.display()
+                ),
+            ));
+        }
+        Ok(AllocatedClone {
+            path,
+            repo_root: self.root.clone(),
+        })
     }
 
     /// Retain `commits` in the bare retain repo under `namespace`, so
@@ -1671,7 +1815,7 @@ impl RepoPool {
         &self,
         clone: &AllocatedClone,
         namespace: &str,
-        commits: &[String],
+        commits: &[Sha],
     ) -> io::Result<()> {
         retain_commits(&clone.path, &self.root, namespace, commits)
     }
@@ -1694,12 +1838,12 @@ impl RepoPool {
     /// result as the push's `expected_target_at` argument.
     pub fn preflight_push_retained(
         &self,
-        sha: &str,
+        sha: &Sha,
         target_branch: &str,
     ) -> io::Result<PreflightResult> {
         let upstream_url = template_origin_url(&self.root)?;
         let retain_repo = retain_repo_path(&self.root);
-        if !retain_repo.exists() || !has_commit(&retain_repo, sha)? {
+        if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -1708,7 +1852,7 @@ impl RepoPool {
                 ),
             ));
         }
-        let target_at = ls_remote_branch(&upstream_url, target_branch)?;
+        let target_at = ls_remote_branch(&upstream_url, target_branch)?.map(Sha::new);
         let (fast_forward_ok, already_at_tip) = match &target_at {
             None => (None, false),
             Some(t) if t == sha => (Some(true), true),
@@ -1722,8 +1866,8 @@ impl RepoPool {
                 // side-effect on FETCH_HEAD is part of the contract
                 // (consumers reading FETCH_HEAD on the retain repo
                 // should not assume it reflects anything meaningful).
-                fetch_sha_into(&retain_repo, &upstream_url, t)?;
-                let is_anc = is_ancestor_in(&retain_repo, t, sha)?;
+                fetch_sha_into(&retain_repo, &upstream_url, t.as_str())?;
+                let is_anc = is_ancestor_in(&retain_repo, t.as_str(), sha.as_str())?;
                 (Some(is_anc), false)
             }
         };
@@ -1753,13 +1897,13 @@ impl RepoPool {
     /// makes FF impossible).
     pub fn push_retained_to_upstream(
         &self,
-        sha: &str,
+        sha: &Sha,
         target_branch: &str,
-        expected_target_at: &str,
+        expected_target_at: &Sha,
     ) -> io::Result<PushOutcome> {
         let upstream_url = template_origin_url(&self.root)?;
         let retain_repo = retain_repo_path(&self.root);
-        if !retain_repo.exists() || !has_commit(&retain_repo, sha)? {
+        if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -1771,22 +1915,24 @@ impl RepoPool {
         // Short-circuit AlreadyAtTip without touching the network beyond
         // the lease check: read upstream's current view first.
         let current_tip = ls_remote_branch(&upstream_url, target_branch)?;
-        match &current_tip {
+        match current_tip.as_deref() {
             None => return Ok(PushOutcome::TargetBranchMissing),
-            Some(t) if t == sha => {
-                return Ok(PushOutcome::AlreadyAtTip { tip: t.clone() });
+            Some(t) if t == sha.as_str() => {
+                return Ok(PushOutcome::AlreadyAtTip {
+                    tip: Sha::new(t.to_string()),
+                });
             }
-            Some(t) if t != expected_target_at => {
+            Some(t) if t != expected_target_at.as_str() => {
                 return Ok(PushOutcome::LeaseStale {
-                    current_tip: t.clone(),
-                    expected: expected_target_at.to_string(),
+                    current_tip: Sha::new(t.to_string()),
+                    expected: expected_target_at.clone(),
                 });
             }
             _ => {}
         }
         // Lease matches; attempt the push.
-        let refspec = format!("{sha}:refs/heads/{target_branch}");
-        let lease = format!("refs/heads/{target_branch}:{expected_target_at}");
+        let refspec = format!("{}:refs/heads/{target_branch}", sha.as_str());
+        let lease = format!("refs/heads/{target_branch}:{}", expected_target_at.as_str());
         let out = Command::new("git")
             .args([
                 "push",
@@ -1800,8 +1946,8 @@ impl RepoPool {
             .output()?;
         if out.status.success() {
             return Ok(PushOutcome::Pushed {
-                merged_sha: sha.to_string(),
-                previous_tip: expected_target_at.to_string(),
+                merged_sha: sha.clone(),
+                previous_tip: expected_target_at.clone(),
             });
         }
         // Failure classification uses `--porcelain`'s structured per-ref
@@ -1824,15 +1970,17 @@ impl RepoPool {
                 // check saw something else — re-read and surface
                 // upstream's current tip.
                 let now_at = ls_remote_branch(&upstream_url, target_branch)?
-                    .unwrap_or_else(|| expected_target_at.to_string());
+                    .map(Sha::new)
+                    .unwrap_or_else(|| expected_target_at.clone());
                 Ok(PushOutcome::LeaseStale {
                     current_tip: now_at,
-                    expected: expected_target_at.to_string(),
+                    expected: expected_target_at.clone(),
                 })
             }
             PushFailureClass::NotFastForward => {
                 let now_at = ls_remote_branch(&upstream_url, target_branch)?
-                    .unwrap_or_else(|| expected_target_at.to_string());
+                    .map(Sha::new)
+                    .unwrap_or_else(|| expected_target_at.clone());
                 Ok(PushOutcome::NotFastForward {
                     current_tip: now_at,
                 })
@@ -1845,10 +1993,10 @@ impl RepoPool {
                 // see `LeaseStale` and the caller would think they
                 // need to re-merge. Catch that here.
                 if let Some(now_at) = ls_remote_branch(&upstream_url, target_branch)? {
-                    if now_at == sha {
+                    if now_at == sha.as_str() {
                         return Ok(PushOutcome::Pushed {
-                            merged_sha: sha.to_string(),
-                            previous_tip: expected_target_at.to_string(),
+                            merged_sha: sha.clone(),
+                            previous_tip: expected_target_at.clone(),
                         });
                     }
                 }
@@ -1901,7 +2049,15 @@ impl RepoPool {
 /// [`RepoPool::reclaim_orphans`] will recover from a future pass.
 /// `release` is intentionally not run on drop because it can fail in
 /// ways callers should not ignore (lock contention, anchor mismatch).
-#[derive(Debug)]
+///
+/// Implements `Serialize` + `Deserialize` so consumers can pass the
+/// typed handle through durable boundaries (workflow journals, IPC,
+/// on-disk state) instead of degrading it to a raw path and
+/// reconstructing via [`RepoPool::adopt`] on the other side. The wire
+/// format encodes both the clone path and the originating pool's
+/// umbrella, so a Deserialize'd handle remains bound to its
+/// originating pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocatedClone {
     path: PathBuf,
     repo_root: PathBuf,
@@ -1936,26 +2092,26 @@ impl AllocatedClone {
 
     /// True iff `commit` is present in the clone's object database.
     /// (Object presence, not graph reachability.)
-    pub fn has_commit(&self, commit: &str) -> io::Result<bool> {
-        has_commit(&self.path, commit)
+    pub fn has_commit(&self, commit: impl AsRef<str>) -> io::Result<bool> {
+        has_commit(&self.path, commit.as_ref())
     }
 
     /// Detach HEAD to `commit`, reset, and clean. Useful for moving a
     /// clone to a different SHA after allocate.
-    pub fn reset_to(&self, commit: &str) -> io::Result<()> {
-        reset_to(&self.path, commit)
+    pub fn reset_to(&self, commit: impl AsRef<str>) -> io::Result<()> {
+        reset_to(&self.path, commit.as_ref())
     }
 
     /// Current HEAD as a full 40-char SHA.
-    pub fn head(&self) -> io::Result<String> {
-        git_output(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"])
+    pub fn head(&self) -> io::Result<Sha> {
+        git_output(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"]).map(Sha::new)
     }
 
     /// Resolve any refspec (branch, tag, SHA, `HEAD`, ...) in the clone.
     /// Mirrors [`RepoPool::resolve`] but operates on the clone, useful
     /// after callers create or advance refs within it.
-    pub fn resolve(&self, refspec: &str) -> io::Result<String> {
-        resolve_commit(&self.path, refspec)
+    pub fn resolve(&self, refspec: impl AsRef<str>) -> io::Result<Sha> {
+        resolve_commit(&self.path, refspec.as_ref()).map(Sha::new)
     }
 
     /// Fetch any missing objects from the originating template into the
@@ -2125,8 +2281,8 @@ mod tests {
     /// Local HEAD lookup that bypasses the `resolve_commit` fetch,
     /// for tests that want the in-memory HEAD of a repo whose origin
     /// may have diverged from it.
-    fn head_commit(dir: &Path) -> String {
-        git_output(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap()
+    fn head_commit(dir: &Path) -> Sha {
+        Sha::new(git_output(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap())
     }
 
     #[test]
@@ -2231,6 +2387,54 @@ mod tests {
         assert_eq!(repo, back);
     }
 
+    /// `Sha` serializes transparently as the raw string, so consumers
+    /// can journal it without writing a custom (de)serializer. Round-
+    /// trip preserves equality.
+    #[test]
+    fn sha_serde_round_trip() {
+        let sha = Sha::new("0123456789abcdef0123456789abcdef01234567");
+        let json = serde_json::to_string(&sha).unwrap();
+        assert_eq!(
+            json, r#""0123456789abcdef0123456789abcdef01234567""#,
+            "Sha must serialize as a bare string (transparent)"
+        );
+        let back: Sha = serde_json::from_str(&json).unwrap();
+        assert_eq!(sha, back);
+    }
+
+    /// `AllocatedClone` serializes round-trip so consumers can persist
+    /// the typed handle across durable boundaries (workflow journals,
+    /// IPC) instead of degrading to a path + `RepoPool::adopt`. The
+    /// Deserialize'd handle is bound to the originating pool and can
+    /// `release` cleanly.
+    #[test]
+    fn allocated_clone_serde_round_trip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+
+        let json = serde_json::to_string(&clone).unwrap();
+        let back: AllocatedClone = serde_json::from_str(&json).unwrap();
+        assert_eq!(clone, back, "AllocatedClone must round-trip via serde");
+        assert_eq!(back.path(), dest);
+
+        // The Deserialize'd handle remains bound to its pool and can
+        // release — proving repo_root was preserved.
+        back.release().unwrap();
+        assert!(!dest.exists(), "released clone must vacate dest");
+        assert!(
+            clones_dir(&rd).join("0").exists(),
+            "release via deserialized handle must populate recycled slot"
+        );
+    }
+
     /// `AllocatedClone::head` returns the current HEAD SHA, tracks
     /// `reset_to` movements, and matches what `RepoPool::allocate`
     /// asked for at allocation time.
@@ -2297,7 +2501,7 @@ mod tests {
         fs::write(tpl.join("new.txt"), "new").unwrap();
         run_git(&tpl, &["add", "."]).unwrap();
         run_git(&tpl, &["commit", "--no-verify", "-m", "advanced"]).unwrap();
-        let new_head = git_output(&tpl, &["rev-parse", "--verify", "HEAD"]).unwrap();
+        let new_head = Sha::new(git_output(&tpl, &["rev-parse", "--verify", "HEAD"]).unwrap());
         assert_ne!(new_head, base, "fixture must advance the template HEAD");
 
         // Before fetch, the clone does not have the new commit.
@@ -2340,7 +2544,7 @@ mod tests {
         fs::write(external.join("external.txt"), "ext").unwrap();
         run_git(&external, &["add", "."]).unwrap();
         run_git(&external, &["commit", "--no-verify", "-m", "ext"]).unwrap();
-        let ext_head = git_output(&external, &["rev-parse", "--verify", "HEAD"]).unwrap();
+        let ext_head = Sha::new(git_output(&external, &["rev-parse", "--verify", "HEAD"]).unwrap());
         assert_ne!(ext_head, base, "fixture must produce a divergent commit");
 
         assert!(
@@ -2626,12 +2830,7 @@ mod tests {
     /// Helper for push-retained tests: allocate a clone, commit an
     /// artifact on top of `base`, retain it, release. Returns the
     /// artifact's SHA. Mirrors what the implementer-flow would produce.
-    fn build_and_retain_artifact(
-        tmp: &Path,
-        pool: &RepoPool,
-        base: &str,
-        contents: &str,
-    ) -> String {
+    fn build_and_retain_artifact(tmp: &Path, pool: &RepoPool, base: &Sha, contents: &str) -> Sha {
         let dest = tmp.join(format!("alloc-{contents}"));
         let clone = pool.allocate(&dest, base).unwrap();
         run_git(clone.path(), &["config", "user.email", "test@test.com"]).unwrap();
@@ -2639,7 +2838,9 @@ mod tests {
         fs::write(clone.path().join("artifact.txt"), contents).unwrap();
         run_git(clone.path(), &["add", "."]).unwrap();
         run_git(clone.path(), &["commit", "--no-verify", "-m", "artifact"]).unwrap();
-        let sha = git_output(clone.path(), &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap();
+        let sha = Sha::new(
+            git_output(clone.path(), &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap(),
+        );
         pool.retain_commits(&clone, "test-ns", std::slice::from_ref(&sha))
             .unwrap();
         clone.reset_to(base).unwrap();
@@ -2665,7 +2866,7 @@ mod tests {
         let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
 
         let pf = pool.preflight_push_retained(&artifact, &branch).unwrap();
-        assert_eq!(pf.target_at.as_deref(), Some(base.as_str()));
+        assert_eq!(pf.target_at.as_ref(), Some(&base));
         assert_eq!(pf.fast_forward_ok, Some(true));
         assert!(!pf.already_at_tip);
     }
@@ -2687,7 +2888,7 @@ mod tests {
         clone.release().unwrap();
 
         let pf = pool.preflight_push_retained(&base, &branch).unwrap();
-        assert_eq!(pf.target_at.as_deref(), Some(base.as_str()));
+        assert_eq!(pf.target_at.as_ref(), Some(&base));
         assert!(pf.already_at_tip);
     }
 
@@ -2771,11 +2972,12 @@ mod tests {
         let work = tmp.path().join("source-work");
         // Bring artifact1 into source-work so we can branch from it.
         run_git(&work, &["fetch", "origin"]).unwrap();
-        run_git(&work, &["reset", "--hard", &artifact1]).unwrap();
+        run_git(&work, &["reset", "--hard", artifact1.as_str()]).unwrap();
         fs::write(work.join("v2.txt"), "v2").unwrap();
         run_git(&work, &["add", "."]).unwrap();
         run_git(&work, &["commit", "--no-verify", "-m", "v2 from source"]).unwrap();
-        let artifact2 = git_output(&work, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap();
+        let artifact2 =
+            Sha::new(git_output(&work, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap());
         // Push artifact2 into the retain repo so the pool has it.
         let retain_repo = retain_repo_path(&rd);
         let retain_str = retain_repo.to_str().unwrap();
@@ -2785,7 +2987,11 @@ mod tests {
                 "push",
                 "--no-verify",
                 retain_str,
-                &format!("{artifact2}:refs/retained/test-ns/{artifact2}"),
+                &format!(
+                    "{}:refs/retained/test-ns/{}",
+                    artifact2.as_str(),
+                    artifact2.as_str()
+                ),
             ],
         )
         .unwrap();
@@ -2995,7 +3201,7 @@ mod tests {
         );
 
         // Reconstruct via adopt and release — must succeed and clear the record.
-        pool.repo("repo").adopt(&dest).release().unwrap();
+        pool.repo("repo").adopt(&dest).unwrap().release().unwrap();
         assert_eq!(
             count_json_records(&alloc_dir),
             0,
@@ -3004,6 +3210,67 @@ mod tests {
         // The clone must have been moved into a recycled slot.
         assert!(!dest.exists(), "released clone must be renamed out of dest");
         assert!(clones_dir(&rd).join("0").exists(), "slot 0 should exist");
+    }
+
+    /// `adopt` rejects a path that was never allocated from this pool.
+    /// Without this check, a typo'd or stale path would silently
+    /// produce a handle whose `release` would no-op (no record to
+    /// clear) and could move arbitrary directories into recycled slots.
+    #[test]
+    fn adopt_rejects_paths_with_no_allocation_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+
+        // A real git repo, but never allocated from this pool.
+        let stray = tmp.path().join("stray");
+        clone_local(&source, &stray).unwrap();
+
+        let err = Pool::open(tmp.path())
+            .repo("repo")
+            .adopt(&stray)
+            .expect_err("adopt must reject paths with no allocation record");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no allocation record"),
+            "error must explain missing record; got: {msg}"
+        );
+    }
+
+    /// `adopt` rejects a path that does not exist on disk.
+    #[test]
+    fn adopt_rejects_nonexistent_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+
+        let err = Pool::open(tmp.path())
+            .repo("repo")
+            .adopt(tmp.path().join("nope"))
+            .expect_err("adopt must reject nonexistent paths");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("does not exist"));
+    }
+
+    /// `adopt` rejects a directory that is not a git repo (no `.git`
+    /// entry). Guards against silent corruption when a recycled slot
+    /// was wiped or the path was reused for unrelated content.
+    #[test]
+    fn adopt_rejects_non_git_directory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+
+        let bare_dir = tmp.path().join("not-a-repo");
+        std::fs::create_dir(&bare_dir).unwrap();
+
+        let err = Pool::open(tmp.path())
+            .repo("repo")
+            .adopt(&bare_dir)
+            .expect_err("adopt must reject non-git directories");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains(".git"));
     }
 
     /// Helper for adopt_round_trip_releases_and_clears_record.
@@ -3073,7 +3340,7 @@ mod tests {
         let real_sha = head_commit(&clone);
         let rd = tmp.path().join("pool");
         fs::create_dir_all(&rd).unwrap();
-        let stale = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        let stale = Sha::new("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
 
         retain_commits(&clone, &rd, "test-ns", &[real_sha.clone(), stale.clone()]).unwrap();
 
@@ -3131,7 +3398,7 @@ mod tests {
             probe
         );
 
-        let sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        let sha = Sha::new("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
         let result = retain_commits(&not_a_repo, &rd, "test-ns", std::slice::from_ref(&sha));
 
         assert!(
@@ -3154,7 +3421,7 @@ mod tests {
         clone_local(&source, &clone).unwrap();
         let rd = tmp.path().join("pool");
         fs::create_dir_all(&rd).unwrap();
-        let stale = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        let stale = Sha::new("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
 
         retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&stale))
             .expect("genuine SHA absence must remain a silent skip, not an Err");
@@ -3207,8 +3474,8 @@ mod tests {
         retain_commits(&wip_clone, &rd, "pr-1", std::slice::from_ref(&wip_sha)).unwrap();
 
         // Reset the WIP clone to base (no longer has WIP SHA reachable from HEAD).
-        run_git(&wip_clone, &["checkout", "--detach", &base_commit]).unwrap();
-        run_git(&wip_clone, &["reset", "--hard", &base_commit]).unwrap();
+        run_git(&wip_clone, &["checkout", "--detach", base_commit.as_str()]).unwrap();
+        run_git(&wip_clone, &["reset", "--hard", base_commit.as_str()]).unwrap();
         // Release the clone back to the pool (no pool slots for the base commit).
         release(&wip_clone, &rd).unwrap();
 
@@ -3268,7 +3535,7 @@ mod tests {
         let wip_a = head_commit(&wip_clone);
         retain_commits(&wip_clone, &rd, "pr-a", std::slice::from_ref(&wip_a)).unwrap();
 
-        run_git(&wip_clone, &["reset", "--hard", &base_commit]).unwrap();
+        run_git(&wip_clone, &["reset", "--hard", base_commit.as_str()]).unwrap();
         fs::write(wip_clone.join("b.txt"), "b").unwrap();
         run_git(&wip_clone, &["add", "."]).unwrap();
         run_git(&wip_clone, &["commit", "--no-verify", "-m", "wip b"]).unwrap();
@@ -3339,7 +3606,7 @@ mod tests {
         // a wildcard-fetch (pre-C6) or any future code path that writes
         // retained refs into a clone would have left.
         let stale_ref = "refs/retained/leftover/abc";
-        run_git(&dest, &["update-ref", stale_ref, &base_commit]).unwrap();
+        run_git(&dest, &["update-ref", stale_ref, base_commit.as_str()]).unwrap();
         let before = git_output(
             &dest,
             &["for-each-ref", "--format=%(refname)", "refs/retained"],
@@ -3707,7 +3974,7 @@ mod tests {
         let sha = ensure_pool_branch(&rd, &source_url(&source), None).unwrap();
 
         assert!(template_dir(&rd).exists());
-        assert_eq!(sha, head_commit(&template_dir(&rd)));
+        assert_eq!(Sha::new(sha), head_commit(&template_dir(&rd)));
     }
 
     #[test]
@@ -3719,7 +3986,7 @@ mod tests {
 
         let sha = ensure_pool_branch(&rd, &source_url(&source), None).unwrap();
 
-        assert_eq!(sha, expected);
+        assert_eq!(Sha::new(sha), expected);
     }
 
     #[test]
@@ -3829,7 +4096,7 @@ mod tests {
             let dest_root = Arc::clone(&dest_root);
             handles.push(thread::spawn(move || {
                 let dest = dest_root.join(format!("d{i}"));
-                allocate(&rd, &dest, &commit).map(|_| dest)
+                allocate(&rd, &dest, commit.as_str()).map(|_| dest)
             }));
         }
 
@@ -3983,7 +4250,7 @@ mod tests {
         let dest = tmp.path().join("first");
         allocate(&rd, &dest, &commit).unwrap();
 
-        assert_eq!(read_pool_anchor(&rd).unwrap(), Some(commit));
+        assert_eq!(read_pool_anchor(&rd).unwrap().map(Sha::new), Some(commit));
     }
 
     #[test]
@@ -4158,7 +4425,7 @@ mod tests {
         let path = entries.pop().unwrap().path();
         let record = read_allocation_record(&path).unwrap();
         assert_eq!(record.pid, std::process::id());
-        assert_eq!(record.base_commit, commit);
+        assert_eq!(Sha::new(record.base_commit.clone()), commit);
         assert_eq!(
             std::fs::canonicalize(&record.dest_path).unwrap(),
             std::fs::canonicalize(&dest).unwrap(),
@@ -4212,7 +4479,8 @@ mod tests {
     /// Helper: write an allocation record by hand with an arbitrary
     /// PID. Used by the orphan-reclaim tests — we can't easily
     /// arrange for `allocate` itself to run under a dead PID.
-    fn write_record_with_pid(repo_dir: &Path, dest: &Path, commit: &str, pid: u32) {
+    fn write_record_with_pid(repo_dir: &Path, dest: &Path, commit: impl AsRef<str>, pid: u32) {
+        let commit = commit.as_ref();
         let alloc_dir = allocated_dir(repo_dir);
         std::fs::create_dir_all(&alloc_dir).unwrap();
         let slot = slot_id_for(dest);
@@ -4458,7 +4726,7 @@ mod tests {
         for i in 0..n {
             let d = tmp.path().join(format!("orph-{i}"));
             clone_local(&template_dir(&rd), &d).unwrap();
-            write_record_with_pid(&rd, &d, &commit, dead_pid());
+            write_record_with_pid(&rd, &d, commit.as_str(), dead_pid());
         }
 
         let rd_reclaim = Arc::clone(&rd);
@@ -4467,7 +4735,7 @@ mod tests {
         let rd_live = Arc::clone(&rd);
         let sha = Arc::clone(&commit);
         let dest = tmp.path().join("live-allocated");
-        let live_handle = thread::spawn(move || allocate(&rd_live, &dest, &sha));
+        let live_handle = thread::spawn(move || allocate(&rd_live, &dest, sha.as_str()));
 
         let reclaimed = reclaim_handle.join().unwrap().unwrap();
         live_handle.join().unwrap().unwrap();
@@ -4575,7 +4843,7 @@ mod tests {
             let b = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
                 b.wait();
-                allocate(&rd_i, &dest_i, &sha_i)
+                allocate(&rd_i, &dest_i, sha_i.as_str())
             }));
         }
 

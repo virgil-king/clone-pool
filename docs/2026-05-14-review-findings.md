@@ -525,6 +525,56 @@ Verified: `cargo build --no-default-features` builds the library
 without clap; `cargo build` builds binary + library; doctest passes;
 all 70 lib + 3 integration tests pass; clippy clean.
 
+### [x] V0.2-3. Adoption-readiness blockers + typed handles
+
+Bundle of small but related changes surfaced by the v0.2 adoption-
+readiness review:
+
+- **`is_process_alive` portability.** The old `/proc/<pid>` check
+  is Linux-only and silently treats *any* read failure as "dead" —
+  on macOS that means `reclaim_orphans` would mass-reclaim live
+  allocations. Replaced with `libc::kill(pid, 0)`, the standard
+  POSIX existence probe: `ESRCH` ⇒ dead, `EPERM` ⇒ alive (foreign
+  uid), any other error ⇒ conservatively alive.
+
+- **`adopt` validation.** Previously `adopt` produced a handle for
+  any `path` without verifying it existed, was a directory, was a
+  git repo, or had a matching allocation record in this pool.
+  A typo could move arbitrary directories into recycled slots on
+  release. `adopt` now returns `io::Result<AllocatedClone>` and
+  rejects `NotFound` for each of those four conditions. Three new
+  tests cover the rejection paths.
+
+- **`Sha` newtype.** `String` was used for both genuine SHAs
+  (return values from `resolve` / `head`, retained-commit identity,
+  push CAS arguments) and arbitrary commitish input (the
+  `commit: &str` passed to `reset_to` / `has_commit`). Introduced
+  `pub struct Sha(String)` with `#[serde(transparent)]`, `AsRef<str>`,
+  `Display`, and `From<{String, &str}>`. SHA-output positions now
+  return `Sha`; commitish-input positions stay `impl AsRef<str>`
+  to match git's flexibility (branches, tags, partial SHAs, etc).
+
+- **`AllocatedClone: Serialize + Deserialize`.** Previously, any
+  consumer that needed to round-trip a handle through a durable
+  boundary (workflow journal, IPC, on-disk state) had to degrade to
+  a raw path and reconstruct via `adopt`. With the handle itself
+  serde-able, callers retain the typed wrapper across the boundary;
+  `adopt` is now reserved for genuinely path-only entry points (the
+  CLI `release` / `discard` / `validate` commands).
+
+- **Lexical path normalization in `slot_id_for`.** Allocation
+  record lookup is path-identity-keyed, so `/foo/bar/` and
+  `/foo//bar` previously produced different slot IDs. Added a
+  lexical (no-I/O, no symlink-resolving) normalizer that collapses
+  `.`, repeated separators, and trailing slashes before hashing.
+
+Verified: 84 lib + 3 integration + 1 doctest pass; clippy clean.
+New tests: `sha_serde_round_trip`,
+`allocated_clone_serde_round_trip`,
+`adopt_rejects_paths_with_no_allocation_record`,
+`adopt_rejects_nonexistent_path`,
+`adopt_rejects_non_git_directory`.
+
 ---
 
 ## Execution protocol

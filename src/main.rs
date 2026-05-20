@@ -189,14 +189,17 @@ fn cmd_acquire(pool_dir: &Path, name: &str, dest: &Path, commit: &str) -> Result
 }
 
 fn cmd_release(clone_dir: &Path, pool_dir: &Path, name: &str) -> Result<(), CliError> {
-    Pool::open(pool_dir).repo(name).adopt(clone_dir).release()?;
+    Pool::open(pool_dir)
+        .repo(name)
+        .adopt(clone_dir)?
+        .release()?;
     Ok(())
 }
 
 fn cmd_discard(clone_dir: &Path, pool_dir: &Path, name: &str) -> Result<(), CliError> {
     Pool::open(pool_dir)
         .repo(name)
-        .adopt(clone_dir)
+        .adopt(clone_dir)?
         .discard_changes()?;
     Ok(())
 }
@@ -207,7 +210,16 @@ fn cmd_validate(
     name: &str,
     commit: &str,
 ) -> Result<(), CliError> {
-    let clone = Pool::open(pool_dir).repo(name).adopt(clone_dir);
+    // adopt validates path existence + git-repo-ness + matching allocation
+    // record; report any of those as the surfaced problem rather than a
+    // raw error.
+    let clone = match Pool::open(pool_dir).repo(name).adopt(clone_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("clone {} is not adoptable: {e}", clone_dir.display());
+            return Err(CliError::Operation("1 problem(s) found".into()));
+        }
+    };
     let mut problems: Vec<String> = Vec::new();
     if !clone.path().exists() {
         problems.push(format!("clone {} does not exist", clone.path().display()));
@@ -255,7 +267,10 @@ fn cmd_status(pool_dir: &Path) -> Result<(), CliError> {
     for repo in repos {
         let head = repo
             .resolve("HEAD")
-            .map(|s| s[..s.len().min(12)].to_string())
+            .map(|sha| {
+                let s = sha.as_str();
+                s[..s.len().min(12)].to_string()
+            })
             .unwrap_or_else(|_| "(unreadable)".to_string());
         let slots = repo.recycled_slot_count()?;
         println!("{}  HEAD={}  recycled_slots={}", repo.name(), head, slots);

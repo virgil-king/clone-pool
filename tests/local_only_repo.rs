@@ -61,7 +61,11 @@ fn resolve_works_with_no_origin_remote() {
     let sha = repo
         .resolve("HEAD")
         .expect("HEAD must resolve in local-only repo");
-    assert_eq!(sha.len(), 40, "expected full 40-char SHA, got: {sha}");
+    assert_eq!(
+        sha.as_str().len(),
+        40,
+        "expected full 40-char SHA, got: {sha}"
+    );
 
     // Should also resolve the default branch by name.
     let branch_sha = repo
