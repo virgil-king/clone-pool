@@ -122,7 +122,13 @@ Other surface highlights:
   directory — equivalent to `Pool::open(parent).repo(name)` but
   shorter when the caller already has the umbrella path.
 - `RepoPool::resolve(refspec)`, `RepoPool::ensure_branch(branch)`,
-  `RepoPool::reclaim_orphans()`, `RepoPool::clean()`.
+  `RepoPool::reclaim_orphans_in(scope)`, `RepoPool::clean()`.
+- `RepoPool::reclaim_orphans_in(scope)` recycles clones whose owning
+  PID is dead **and** whose destination is under `scope`. There is no
+  unscoped "reclaim everything" — PID liveness is unsafe as a global
+  signal for workflow runtimes where the OS process can die while the
+  logical run lives on, so every caller must name the dead subtree.
+  `scope` is matched lexically (`dest_path.starts_with(scope)`).
 - `RepoPool::retain_commits(clone, namespace, &shas)` /
   `RepoPool::drop_retained(namespace)` — preserve in-progress commits
   across `release`. `retain_commits` requires an `AllocatedClone`
@@ -142,8 +148,14 @@ Other surface highlights:
   boundary (e.g. you persisted the path to a database).
 - `AllocatedClone` methods: `path`, `head`, `resolve`, `is_clean`,
   `has_uncommitted_changes`, `has_commit`, `reset_to`,
-  `discard_changes`, `fetch_from_template`, `fetch(remote, refspec)`,
-  `status`, `release`.
+  `reuse_at(commit)`, `discard_changes`, `fetch_from_template`,
+  `fetch(remote, refspec)`, `status`, `release`.
+- `AllocatedClone::reuse_at(commit)` — re-base a live clone onto
+  `commit` in place (fetching it if absent) so the same handle can be
+  recycled for a new job without a `release` + `allocate` round-trip.
+  Destructive like `reset_to`; takes the pool lock once and never
+  renames the directory. `reset_to` stays the lightweight, lock-free,
+  no-fetch primitive that assumes the commit is already present.
 - `AllocatedClone::fetch(remote, refspec)` — run `git -C <clone>
   fetch <remote> <refspec>` against an arbitrary remote (URL, local
   path, or named remote already configured in the clone). Pairs with
@@ -160,10 +172,11 @@ Other surface highlights:
   `staged` and `modified`).
 
 Dropping an `AllocatedClone` without calling `release` leaves the
-allocation record on disk; a later `RepoPool::reclaim_orphans()` will
-sanitize the clone and recycle it. Auto-release on Drop is intentionally
-not used because release can fail (anchor mismatch, dirty tracked
-files) and callers should not ignore those errors.
+allocation record on disk; a later `RepoPool::reclaim_orphans_in(scope)`
+covering its destination will sanitize the clone and recycle it.
+Auto-release on Drop is intentionally not used because release can fail
+(anchor mismatch, dirty tracked files) and callers should not ignore
+those errors.
 
 ## Caveats
 

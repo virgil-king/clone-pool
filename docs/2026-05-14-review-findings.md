@@ -655,6 +655,37 @@ test `retain_commits_is_safe_under_concurrency` races 8 threads and
 
 ---
 
+## Phase 7 — v0.3
+
+### [x] V0.3-1. Scoped `reclaim_orphans_in(scope)`
+
+`reclaim_orphans()` walked *every* allocation record and force-recycled
+any whose owning PID was dead. PID liveness is the wrong signal for
+workflow runtimes (skookum-style) where the OS process can die while
+the logical workflow lives on across restarts — a periodic unscoped
+sweep would clobber an in-flight workflow's clone. Nothing wired up
+such a sweep yet, but the API was unsafe-by-default for that use case.
+
+**Outcome (breaking).** Replaced `RepoPool::reclaim_orphans()` with
+`RepoPool::reclaim_orphans_in(scope: &Path)`, which only processes
+records whose `dest_path` is under `scope`. There is deliberately no
+unscoped variant: every caller must name the dead subtree, so a sweep
+can't reach clones it doesn't own. Matching is lexical — both `scope`
+and each `dest_path` go through `normalize_path` (the same helper
+`slot_id_for` uses), then `dest_path.starts_with(scope)`; no filesystem
+I/O, consistent with v0.2's path handling. Admin "sweep a managed
+subtree" passes that subtree's root; passing `/` matches everything
+(the behavior this API exists to discourage).
+
+This is a public-API break — it should land in the same release that
+introduces the consumer's adoption of the scoped call.
+
+Verified: 93 lib + 3 integration + 1 doctest pass; clippy clean. New
+test `reclaim_orphans_in_skips_out_of_scope_orphans` proves a dead-PID
+orphan outside the scope is left fully intact (directory + record).
+
+---
+
 ## Execution protocol
 
 1. One commit per checkbox above. No bundling.

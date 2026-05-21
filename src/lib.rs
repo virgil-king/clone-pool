@@ -622,7 +622,7 @@ enum AllocationClaim {
 ///
 /// 1. Anchor read; on first allocate ever, anchor write.
 /// 2. Allocation-record write (reserves `dest` against crash-recovery
-///    and the parallel [`reclaim_orphans`] walker).
+///    and the parallel [`reclaim_orphans_in`] walker).
 /// 3. Slot scan + rename, *or* the decision that no slot exists.
 ///
 /// Everything after that — the [`prepare_clone`] fetch/reset on a
@@ -654,7 +654,7 @@ enum AllocationClaim {
 ///
 /// The allocation record is written *before* materialization, naming
 /// `dest` as the destination this process owns. If the process dies
-/// anywhere during materialization, a later [`reclaim_orphans`] pass
+/// anywhere during materialization, a later [`reclaim_orphans_in`] pass
 /// finds the record and:
 ///
 /// - If `dest` doesn't exist (record written but clone never started), it
@@ -1532,8 +1532,9 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
     Ok(env.record)
 }
 
-/// Walk every known allocation record and process those whose owning
-/// PID is no longer alive. For each:
+/// Walk allocation records whose `dest_path` lies within `scope` and
+/// process those whose owning PID is no longer alive. For each matching
+/// dead-PID record:
 ///
 /// - If `dest_path` is a valid clone, it is force-cleaned
 ///   (`git reset --hard HEAD` + `git clean -fdx`) and renamed into a
@@ -1544,16 +1545,24 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 ///   disk changes.
 ///
 /// In every case the allocation record itself is removed. Live
-/// allocations are left untouched.
+/// allocations, and records whose `dest_path` is outside `scope`, are
+/// left untouched.
 ///
-/// Returns the number of dead-PID records *processed*, regardless of
-/// whether they corresponded to a reclaimable slot, a half-formed
-/// directory, or a phantom. Errors are propagated — a partial pass is
-/// possible (earlier records processed before a later failure).
+/// `scope` is matched lexically: both it and each record's `dest_path`
+/// are run through [`normalize_path`] (no filesystem I/O, no symlink
+/// resolution), then `dest_path.starts_with(scope)`. Pass an absolute
+/// `scope`; a relative one is resolved against the current directory.
+///
+/// Returns the number of in-scope dead-PID records *processed*,
+/// regardless of whether they corresponded to a reclaimable slot, a
+/// half-formed directory, or a phantom. Errors are propagated — a
+/// partial pass is possible (earlier records processed before a later
+/// failure).
 ///
 /// Safe to call multiple times; holds the same exclusive `flock` as
 /// [`allocate`] and [`release`] so it never races them.
-fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
+fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> io::Result<usize> {
+    let scope = normalize_path(scope);
     // Serialize with concurrent allocate/release on the same pool.
     // Acquire BEFORE checking alloc_dir existence — otherwise a racing
     // allocator can create the directory + drop a record between our
@@ -1584,6 +1593,13 @@ fn reclaim_orphans(repo_dir: &Path) -> io::Result<usize> {
                 return Err(e);
             }
         };
+        // Only touch records whose destination is under `scope`. This
+        // keeps a reclaim sweep from clobbering clones owned by an
+        // unrelated subtree whose logical workflow may outlive the OS
+        // process that allocated it.
+        if !normalize_path(&record.dest_path).starts_with(&scope) {
+            continue;
+        }
         if is_process_alive(record.pid) {
             continue;
         }
@@ -1929,7 +1945,7 @@ impl RepoPool {
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
     /// recycled slots, then the retain repo, then a fresh template clone.
     /// Returns an owned handle; dropping it without releasing leaves an
-    /// allocation record that [`Self::reclaim_orphans`] will recover.
+    /// allocation record that [`RepoPool::reclaim_orphans_in`] will recover.
     pub fn allocate(
         &self,
         dest: &Path,
@@ -2226,10 +2242,28 @@ impl RepoPool {
         }
     }
 
-    /// Walk allocation records, recycle clones whose owner PID is dead.
-    /// Returns the number of dead-PID records processed.
-    pub fn reclaim_orphans(&self) -> Result<usize, CloneError> {
-        reclaim_orphans(&self.root).map_err(CloneError::from)
+    /// Recycle clones whose owner PID is dead **and** whose destination
+    /// lies within `scope`. Returns the number of in-scope dead-PID
+    /// records processed.
+    ///
+    /// There is intentionally no "reclaim everything" variant. PID
+    /// liveness is the wrong signal for workflow runtimes where the OS
+    /// process can die while the logical workflow lives on across
+    /// restarts; an unscoped sweep would force-recycle such a workflow's
+    /// clone out from under it. Requiring a `scope` makes every caller
+    /// name the subtree it knows is dead. Structure your layout so each
+    /// workflow/session owns a dedicated directory, then reclaim against
+    /// that directory.
+    ///
+    /// `scope` is matched lexically (see the module's path-normalization
+    /// note): a record is in scope when its normalized `dest_path`
+    /// starts with the normalized `scope`. Pass an absolute path. To
+    /// sweep a whole managed subtree, pass its root; passing the
+    /// filesystem root matches every absolute destination (rarely what
+    /// you want — that is the unscoped behavior this API exists to
+    /// avoid).
+    pub fn reclaim_orphans_in(&self, scope: &Path) -> Result<usize, CloneError> {
+        reclaim_orphans_in(&self.root, scope).map_err(CloneError::from)
     }
 
     /// Remove this repo's recycled slots. Template, anchor, retain repo,
@@ -2258,7 +2292,7 @@ impl RepoPool {
 /// to the originating repo pool.
 ///
 /// Dropping without [`Self::release`] leaves an allocation record that
-/// [`RepoPool::reclaim_orphans`] will recover from a future pass.
+/// [`RepoPool::reclaim_orphans_in`] will recover from a future pass.
 /// `release` is intentionally not run on drop because it can fail in
 /// ways callers should not ignore (lock contention, anchor mismatch).
 ///
@@ -4981,7 +5015,7 @@ mod tests {
         let dest = tmp.path().join("live");
         allocate(&rd, &dest, &commit).unwrap();
 
-        let count = reclaim_orphans(&rd).unwrap();
+        let count = reclaim_orphans_in(&rd, tmp.path()).unwrap();
         assert_eq!(count, 0);
         // Allocation and record both still present.
         assert!(dest.exists());
@@ -5050,7 +5084,7 @@ mod tests {
         let dead = dead_pid();
         write_record_with_pid(&rd, &dest, &commit, dead);
 
-        let count = reclaim_orphans(&rd).unwrap();
+        let count = reclaim_orphans_in(&rd, tmp.path()).unwrap();
         assert_eq!(count, 1);
         assert!(!dest.exists(), "clone must be renamed back into the pool");
         assert_eq!(count_records(&allocated_dir(&rd)), 0);
@@ -5081,7 +5115,7 @@ mod tests {
 
         write_record_with_pid(&rd, &dest, &commit, dead_pid());
 
-        let count = reclaim_orphans(&rd).unwrap();
+        let count = reclaim_orphans_in(&rd, tmp.path()).unwrap();
         assert_eq!(count, 1);
 
         // The reclaimed slot must be clean, containing only the
@@ -5121,7 +5155,7 @@ mod tests {
             write_record_with_pid(&rd, &dest, &commit, dead_pid());
         }
 
-        let count = reclaim_orphans(&rd).unwrap();
+        let count = reclaim_orphans_in(&rd, tmp.path()).unwrap();
         assert_eq!(count, 3);
         // Live allocation untouched.
         assert!(live.exists());
@@ -5129,12 +5163,51 @@ mod tests {
         assert_eq!(count_slots(&rd), 3);
     }
 
+    /// The scope filter is the whole point of the API: a dead-PID orphan
+    /// whose destination lies *outside* the scope must be left untouched
+    /// — record intact, directory intact — so a reclaim sweep of one
+    /// subtree can't clobber another subtree's clones (e.g. an in-flight
+    /// workflow whose OS process died but whose logical run lives on).
+    #[test]
+    fn reclaim_orphans_in_skips_out_of_scope_orphans() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "myrepo", &source);
+        let commit = head_commit(&template_dir(&rd));
+
+        // Two dead orphans in sibling subtrees.
+        let in_scope = tmp.path().join("scope-a/clone");
+        let out_scope = tmp.path().join("scope-b/clone");
+        for dest in [&in_scope, &out_scope] {
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            clone_local(&template_dir(&rd), dest).unwrap();
+            write_record_with_pid(&rd, dest, &commit, dead_pid());
+        }
+        assert_eq!(count_records(&allocated_dir(&rd)), 2);
+
+        // Reclaim only scope-a.
+        let count = reclaim_orphans_in(&rd, &tmp.path().join("scope-a")).unwrap();
+        assert_eq!(count, 1, "only the in-scope orphan is processed");
+
+        // In-scope orphan reclaimed: directory gone, record dropped.
+        assert!(!in_scope.exists());
+        // Out-of-scope orphan fully preserved: directory and record both
+        // intact even though its PID is dead.
+        assert!(out_scope.exists(), "out-of-scope clone must survive");
+        assert_eq!(
+            count_records(&allocated_dir(&rd)),
+            1,
+            "out-of-scope record must survive"
+        );
+        assert_eq!(count_slots(&rd), 1, "only the in-scope clone recycled");
+    }
+
     #[test]
     fn reclaim_orphans_with_no_records_dir_is_ok() {
         let tmp = tempfile::TempDir::new().unwrap();
         let rd = tmp.path().join("myrepo");
         std::fs::create_dir_all(&rd).unwrap();
-        let count = reclaim_orphans(&rd).unwrap();
+        let count = reclaim_orphans_in(&rd, tmp.path()).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -5152,7 +5225,7 @@ mod tests {
         let phantom = tmp.path().join("ghost");
         write_record_with_pid(&rd, &phantom, &commit, dead_pid());
 
-        let count = reclaim_orphans(&rd).unwrap();
+        let count = reclaim_orphans_in(&rd, tmp.path()).unwrap();
         assert_eq!(count, 1);
         assert_eq!(count_records(&allocated_dir(&rd)), 0);
     }
@@ -5172,7 +5245,7 @@ mod tests {
         });
         std::fs::write(alloc.join("bogus.json"), record.to_string()).unwrap();
 
-        let err = reclaim_orphans(&rd).unwrap_err();
+        let err = reclaim_orphans_in(&rd, tmp.path()).unwrap_err();
         assert!(
             err.to_string().contains("schema_version"),
             "expected schema_version error, got: {err}",
@@ -5198,7 +5271,7 @@ mod tests {
         write_record_with_pid(&rd, &half, "abc123", dead_pid());
         assert!(half.exists());
 
-        let count = reclaim_orphans(&rd).unwrap();
+        let count = reclaim_orphans_in(&rd, tmp.path()).unwrap();
         assert_eq!(count, 1);
         assert!(!half.exists(), "half-materialized dest must be removed");
         assert_eq!(count_records(&allocated_dir(&rd)), 0);
@@ -5242,7 +5315,8 @@ mod tests {
         }
 
         let rd_reclaim = Arc::clone(&rd);
-        let reclaim_handle = thread::spawn(move || reclaim_orphans(&rd_reclaim));
+        let scope = tmp.path().to_path_buf();
+        let reclaim_handle = thread::spawn(move || reclaim_orphans_in(&rd_reclaim, &scope));
 
         let rd_live = Arc::clone(&rd);
         let sha = Arc::clone(&commit);
