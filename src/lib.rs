@@ -645,7 +645,7 @@ enum AllocationClaim {
 ///   concurrently with a retain write: git's object database tolerates
 ///   concurrent readers and writers, and a missed in-flight object only
 ///   sends this allocate down the slower fresh-template-clone path.
-/// - `reclaim_orphans` (which holds the same lock) walks records
+/// - `reclaim_orphans_in` (which holds the same lock) walks records
 ///   atomically with respect to the claim phase; it sees a
 ///   self-consistent record set and decides per record by PID
 ///   liveness, which is unchanged by our lock-free finishing work.
@@ -689,7 +689,7 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
             write_pool_anchor(repo_dir, &head)?;
         }
         // Reserve the destination first so a crash during materialization
-        // leaves a record that `reclaim_orphans` can resolve. The record's
+        // leaves a record that `reclaim_orphans_in` can resolve. The record's
         // dest_path is canonicalized at this point, but `dest` does not yet
         // exist, so `slot_id_for` falls back to the raw path — that's fine
         // as long as we use the same raw path on every subsequent lookup,
@@ -1072,7 +1072,7 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
     std::fs::rename(clone_dir, &dest)?;
     // Best-effort: drop the allocation record now that the clone is
     // back in the recycled pool. We do this while still holding the
-    // lock so `reclaim_orphans` never sees a phantom entry.
+    // lock so `reclaim_orphans_in` never sees a phantom entry.
     remove_allocation_record(repo_dir, clone_dir);
     Ok(())
 }
@@ -5104,7 +5104,7 @@ mod tests {
 
         // Seed an uncommitted modification + an untracked file. A
         // plain `release` would refuse to reclaim this clone — the
-        // point of this test is that `reclaim_orphans` does.
+        // point of this test is that `reclaim_orphans_in` does.
         std::fs::write(dest.join("README.md"), "modified").unwrap();
         std::fs::write(dest.join("scratch.bin"), "junk").unwrap();
         Command::new("git")
@@ -5254,7 +5254,7 @@ mod tests {
 
     /// A half-materialized `dest` (created but not a valid git tree —
     /// e.g. the owning process crashed mid-`clone_local`) must be
-    /// force-removed by `reclaim_orphans` rather than failing the pass.
+    /// force-removed by `reclaim_orphans_in` rather than failing the pass.
     /// Without this, a crashed allocate that pre-wrote its record would
     /// leak the `dest` directory permanently.
     #[test]
@@ -5294,7 +5294,7 @@ mod tests {
 
     #[test]
     fn allocate_and_reclaim_concurrent_allocations_do_not_corrupt_pool() {
-        // Regression guard: `reclaim_orphans` takes the same pool
+        // Regression guard: `reclaim_orphans_in` takes the same pool
         // lock as `allocate` / `release`. A reclaim pass that
         // interleaves with a real allocation must still leave the
         // pool in a consistent state.
