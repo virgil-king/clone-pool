@@ -1886,6 +1886,83 @@ pub enum PushOutcome {
     OtherGitError { reason: String },
 }
 
+/// Outcome of [`RepoPool::push_retained_branch_to_remote`].
+///
+/// Distinct from [`PushOutcome`] because the semantics differ. The
+/// remote-branch primitive is for *creating* a per-PR-head ref on a
+/// remote (e.g. a fork's GitHub repo) — there is no compare-and-swap
+/// lease, no "fast-forward over an existing branch" workflow, and no
+/// "branch missing" precondition. The interesting distinctions for
+/// callers are "we created it", "it already pointed at our SHA"
+/// (idempotent retry of a prior success), and "it already exists at a
+/// *different* SHA" (a concurrent caller got there first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemotePushOutcome {
+    /// The push succeeded — the remote ref now points at `sha`. This
+    /// covers both "ref was newly created" (the expected PR-head-branch
+    /// case) and "ref existed at an ancestor and was fast-forwarded"
+    /// (rare for per-PR refs but git permits it without `--force`).
+    Pushed { sha: Sha },
+    /// The remote ref already pointed at exactly `sha` — git reported
+    /// "up to date" and no transfer happened. Idempotent retry of a
+    /// previously successful push.
+    AlreadyAtTarget { sha: Sha },
+    /// The remote ref exists at a different SHA. The push was rejected
+    /// as non-fast-forward — a concurrent caller got there first. The
+    /// PR/merge layer should treat this as a lost race; retrying as-is
+    /// will not help.
+    RefAlreadyExists { current_sha: Sha },
+    /// Any other git failure (transport, auth, server-side rejection
+    /// that isn't non-fast-forward, ...). `reason` is captured stderr,
+    /// suitable for surfacing in logs.
+    OtherGitError { reason: String },
+}
+
+/// Finer classification of a *successful* `git push --porcelain` per-
+/// ref line for [`RepoPool::push_retained_branch_to_remote`]. Unlike
+/// the existing [`PushPorcelainStatus::Updated`], this preserves the
+/// distinction between a brand-new ref (`*`) and a fast-forward of an
+/// existing ref (` `) so the outer outcome can report `Pushed` either
+/// way without conflating "we created it" with "we updated it".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PushSuccessClass {
+    /// `*` — a brand-new ref was created on the remote.
+    NewRef,
+    /// `=` — the remote ref was already at the SHA we pushed; no
+    /// transfer happened. Equivalent to [`PushPorcelainStatus::UpToDate`].
+    UpToDate,
+    /// ` ` / `+` / `-` — the remote ref was updated. For a per-PR
+    /// head ref this is unusual (the ref normally either doesn't exist
+    /// or is at our SHA already) but git permits a fast-forward
+    /// without `--force`, so we surface it as a successful push.
+    Updated,
+}
+
+/// Scan `git push --porcelain` stdout from a *successful* push and
+/// return the first per-ref status's class, or `None` if no per-ref
+/// status line was emitted. Callers that get `None` fall back to
+/// `ls-remote` to verify the post-state.
+fn classify_push_porcelain_success(stdout: &str) -> Option<PushSuccessClass> {
+    for line in stdout.lines() {
+        // Same flag-character logic as `parse_push_porcelain_line`,
+        // but we need the raw flag to distinguish `*` from ` ` /
+        // `+` / `-`, which the existing parser collapses.
+        let mut chars = line.chars();
+        let Some(flag) = chars.next() else { continue };
+        let Some(sep) = chars.next() else { continue };
+        if !matches!(sep, '\t' | ' ') {
+            continue;
+        }
+        return match flag {
+            '*' => Some(PushSuccessClass::NewRef),
+            '=' => Some(PushSuccessClass::UpToDate),
+            ' ' | '+' | '-' => Some(PushSuccessClass::Updated),
+            _ => continue,
+        };
+    }
+    None
+}
+
 impl RepoPool {
     /// Construct a handle for the repo at umbrella directory `repo_dir`.
     /// No I/O. Equivalent to `Pool::open(repo_dir.parent()).repo(repo_dir.file_name())`
@@ -2123,6 +2200,11 @@ impl RepoPool {
     /// successful push monotonically advances the branch, and every
     /// failed retry terminates with `NotFastForward` once divergence
     /// makes FF impossible).
+    ///
+    /// **See also.** For *creating* a per-PR-head ref on an arbitrary
+    /// remote (where the target branch is not yet expected to exist
+    /// and a lease check would just fail with `TargetBranchMissing`),
+    /// use [`Self::push_retained_branch_to_remote`] instead.
     pub fn push_retained_to_upstream(
         &self,
         sha: &Sha,
@@ -2238,6 +2320,173 @@ impl RepoPool {
                     _ => stderr.trim().to_string(),
                 };
                 Ok(PushOutcome::OtherGitError { reason })
+            }
+        }
+    }
+
+    /// Push a retained SHA to an arbitrary remote URL as
+    /// `refs/heads/<target_branch>`, *without* requiring the target ref
+    /// to pre-exist. Companion to [`Self::push_retained_to_upstream`]:
+    /// use that one to fast-forward an existing branch under a CAS
+    /// lease, use this one to *create* a per-PR-head branch (or
+    /// idempotently re-publish one) on a remote the pool isn't
+    /// otherwise tracking.
+    ///
+    /// **When to use which.** `push_retained_to_upstream` is the right
+    /// primitive for the FF-onto-existing-default-branch workflow that
+    /// a merge backend uses to land work: it `ls-remote`s the target,
+    /// preflights ancestry, and pushes with `--force-with-lease`.
+    /// `push_retained_branch_to_remote` is the right primitive when
+    /// the target ref is *not yet expected to exist* — e.g. the GitHub
+    /// PR backend wants to publish a per-PR head ref on a fork so the
+    /// PR can be opened against it. Pre-checking `ls-remote` would
+    /// just fail with "branch missing" in that flow.
+    ///
+    /// **No lease, no force.** This uses a plain non-force `git push`.
+    /// If the target ref already exists at a different SHA on the
+    /// remote, the push is rejected as non-fast-forward and the call
+    /// returns [`RemotePushOutcome::RefAlreadyExists`] with the
+    /// remote's current SHA — letting the caller distinguish "we
+    /// created the branch" from "a concurrent caller got there first"
+    /// (replay safety, important for at-least-once retries).
+    ///
+    /// **Idempotent retry.** If the remote ref already points at
+    /// exactly `sha` (because a prior call succeeded but the
+    /// connection dropped before reporting success), git reports "up
+    /// to date" and we return [`RemotePushOutcome::AlreadyAtTarget`].
+    /// Callers can treat that as success.
+    ///
+    /// **Error contract.** Returns `Err(CloneError::Other)` only for
+    /// preconditions (`sha` not present in the retain repo, retain
+    /// repo missing) and unrecoverable I/O. All git-side outcomes —
+    /// success, idempotent re-push, lost race, and transport/auth/
+    /// server-side errors — are returned as `Ok(RemotePushOutcome)`.
+    ///
+    /// **Concurrency.** Reads (does not structurally mutate) the
+    /// retain repo, so does not take the retain lock; the network
+    /// push must never run under a held lock anyway.
+    pub fn push_retained_branch_to_remote(
+        &self,
+        sha: &Sha,
+        remote_url: &str,
+        target_branch: &str,
+    ) -> Result<RemotePushOutcome, CloneError> {
+        let retain_repo = retain_repo_path(&self.root);
+        if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
+            return Err(CloneError::Other(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "sha {sha} not present in retain repo for pool {}",
+                    self.root.display()
+                ),
+            )));
+        }
+        let refspec = format!("{}:refs/heads/{target_branch}", sha.as_str());
+        let out = Command::new("git")
+            .args([
+                "push",
+                "--porcelain",
+                "--no-verify",
+                remote_url,
+                &refspec,
+            ])
+            .current_dir(&retain_repo)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            // Disambiguate via the porcelain flag. `*` = new ref
+            // created (the common PR-head case); `=` = ref was
+            // already at our SHA (idempotent re-push); ` `/`+`/`-` =
+            // ref existed and was advanced (rare for per-PR refs but
+            // surfaced as a plain `Pushed`). If porcelain emitted no
+            // per-ref line (older git, transport quirk), fall back to
+            // a single `ls-remote` to verify the post-state.
+            return Ok(match classify_push_porcelain_success(&stdout) {
+                Some(PushSuccessClass::NewRef | PushSuccessClass::Updated) => {
+                    RemotePushOutcome::Pushed { sha: sha.clone() }
+                }
+                Some(PushSuccessClass::UpToDate) => RemotePushOutcome::AlreadyAtTarget {
+                    sha: sha.clone(),
+                },
+                None => match ls_remote_branch(remote_url, target_branch)? {
+                    Some(remote_sha) if remote_sha == sha.as_str() => {
+                        RemotePushOutcome::Pushed { sha: sha.clone() }
+                    }
+                    _ => RemotePushOutcome::OtherGitError {
+                        reason: format!(
+                            "push exited 0 but porcelain and ls-remote disagree; \
+                             stdout: {} stderr: {}",
+                            stdout.trim(),
+                            stderr.trim()
+                        ),
+                    },
+                },
+            });
+        }
+        // Push failed. Classify the porcelain rejection. A non-FF
+        // rejection is the canonical "ref already exists at a
+        // different SHA" signal — disambiguate via `ls-remote` so the
+        // caller gets the current remote SHA (the concurrent winner).
+        // Anything else (auth, transport, server rejection) is
+        // surfaced as `OtherGitError` — we deliberately do *not*
+        // attempt to parse auth-vs-network out of stderr, matching
+        // the existing primitive's lumping.
+        match classify_push_porcelain(&stdout) {
+            PushFailureClass::NotFastForward => {
+                // If we can read the current SHA, return it;
+                // otherwise the push raced with a deletion and we
+                // surface a plain `OtherGitError`.
+                match ls_remote_branch(remote_url, target_branch)? {
+                    Some(current) if current == sha.as_str() => {
+                        // Lost-response idempotency: push reported
+                        // non-FF but the remote is already at our
+                        // SHA. A prior attempt landed before the
+                        // server's reject reached us.
+                        Ok(RemotePushOutcome::AlreadyAtTarget {
+                            sha: sha.clone(),
+                        })
+                    }
+                    Some(current) => Ok(RemotePushOutcome::RefAlreadyExists {
+                        current_sha: Sha::new(current),
+                    }),
+                    None => Ok(RemotePushOutcome::OtherGitError {
+                        reason: format!(
+                            "push rejected as non-fast-forward but ls-remote \
+                             reports no such branch; stderr: {}",
+                            stderr.trim()
+                        ),
+                    }),
+                }
+            }
+            // `LeaseStale` cannot arise without `--force-with-lease`,
+            // but if a future git emits the reason spuriously we
+            // fall through to `OtherGitError` rather than
+            // misclassify.
+            class @ (PushFailureClass::LeaseStale
+            | PushFailureClass::OtherRejection { .. }
+            | PushFailureClass::NoRejection) => {
+                // Lost-response idempotency for the non-classified
+                // failure paths: if the push actually landed but git
+                // died before reporting success, the remote is at
+                // our SHA. Check before falling through to error.
+                if let Some(current) = ls_remote_branch(remote_url, target_branch)? {
+                    if current == sha.as_str() {
+                        return Ok(RemotePushOutcome::AlreadyAtTarget {
+                            sha: sha.clone(),
+                        });
+                    }
+                }
+                let reason = match class {
+                    PushFailureClass::OtherRejection { reason: Some(code) } => {
+                        format!("rejected ({code}); stderr: {}", stderr.trim())
+                    }
+                    PushFailureClass::OtherRejection { reason: None } => {
+                        format!("rejected; stderr: {}", stderr.trim())
+                    }
+                    _ => stderr.trim().to_string(),
+                };
+                Ok(RemotePushOutcome::OtherGitError { reason })
             }
         }
     }
@@ -3434,6 +3683,248 @@ mod tests {
             PushOutcome::AlreadyAtTip { tip } => assert_eq!(tip, base),
             other => panic!("expected AlreadyAtTip, got {other:?}"),
         }
+    }
+
+    // ---
+    // push_retained_branch_to_remote (PR-head-style ref creation on an
+    // arbitrary remote, no FF lease, target ref may not pre-exist).
+    // ---
+
+    /// Helper for the remote-push tests: create an empty bare repo at
+    /// `path` (no initial commit, no refs) and return the URL string
+    /// suitable to hand to git as a remote.
+    fn make_empty_bare(path: &Path) -> String {
+        Command::new("git")
+            .args(["init", "--bare"])
+            .arg(path)
+            .output()
+            .unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    /// Helper: `git show-ref <ref>` on a bare repo, returns the SHA or
+    /// `None` if the ref doesn't exist.
+    fn show_ref(bare: &Path, refname: &str) -> Option<String> {
+        let out = Command::new("git")
+            .args(["show-ref", "--verify", refname])
+            .current_dir(bare)
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return None;
+        }
+        // Output: "<sha> <refname>"
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .map(|s| s.to_string())
+    }
+
+    #[test]
+    fn push_retained_branch_to_remote_creates_fresh_ref() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&_rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+
+        // Retain an artifact in the pool so the retain repo has the
+        // SHA we'll push.
+        let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
+
+        // Spin up a fresh bare remote with no refs at all — the target
+        // branch most definitely does not exist there, which is the
+        // whole motivating use case (PR head ref creation).
+        let remote = tmp.path().join("pr-head.git");
+        let remote_url = make_empty_bare(&remote);
+
+        let outcome = pool
+            .push_retained_branch_to_remote(&artifact, &remote_url, "pr-42-head")
+            .unwrap();
+        match outcome {
+            RemotePushOutcome::Pushed { sha } => assert_eq!(sha, artifact),
+            other => panic!("expected Pushed, got {other:?}"),
+        }
+
+        // Round-trip: verify the SHA actually landed on the remote.
+        let landed = show_ref(&remote, "refs/heads/pr-42-head");
+        assert_eq!(landed.as_deref(), Some(artifact.as_str()));
+    }
+
+    #[test]
+    fn push_retained_branch_to_remote_idempotent_when_ref_already_at_sha() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&_rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+
+        let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
+        let remote = tmp.path().join("pr-head.git");
+        let remote_url = make_empty_bare(&remote);
+
+        // First push: creates the ref.
+        let first = pool
+            .push_retained_branch_to_remote(&artifact, &remote_url, "pr-42-head")
+            .unwrap();
+        assert!(matches!(first, RemotePushOutcome::Pushed { .. }));
+
+        // Second push of the same SHA: remote already at target →
+        // AlreadyAtTarget, no transfer. Models a retry of a prior
+        // successful push whose connection dropped.
+        let second = pool
+            .push_retained_branch_to_remote(&artifact, &remote_url, "pr-42-head")
+            .unwrap();
+        match second {
+            RemotePushOutcome::AlreadyAtTarget { sha } => assert_eq!(sha, artifact),
+            other => panic!("expected AlreadyAtTarget, got {other:?}"),
+        }
+
+        // Ref is still where we left it.
+        let landed = show_ref(&remote, "refs/heads/pr-42-head");
+        assert_eq!(landed.as_deref(), Some(artifact.as_str()));
+    }
+
+    #[test]
+    fn push_retained_branch_to_remote_rejects_when_ref_exists_at_different_sha() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&_rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+
+        // Two artifacts, both retained — neither is an ancestor of the
+        // other (both descend from `base`, diverging at the first
+        // commit), so pushing one over the other is a non-FF.
+        let artifact1 = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
+        let artifact2 = build_and_retain_artifact(tmp.path(), &pool, &base, "v2");
+        assert_ne!(artifact1, artifact2, "test setup must produce distinct shas");
+
+        let remote = tmp.path().join("pr-head.git");
+        let remote_url = make_empty_bare(&remote);
+
+        // First caller wins the race: lands artifact1 at the target ref.
+        let first = pool
+            .push_retained_branch_to_remote(&artifact1, &remote_url, "pr-42-head")
+            .unwrap();
+        assert!(matches!(first, RemotePushOutcome::Pushed { .. }));
+
+        // Second caller tries to publish a different SHA at the same
+        // ref — server rejects as non-FF, we return RefAlreadyExists
+        // with the current_sha so the caller can recognize the lost
+        // race.
+        let second = pool
+            .push_retained_branch_to_remote(&artifact2, &remote_url, "pr-42-head")
+            .unwrap();
+        match second {
+            RemotePushOutcome::RefAlreadyExists { current_sha } => {
+                assert_eq!(current_sha, artifact1);
+            }
+            other => panic!("expected RefAlreadyExists, got {other:?}"),
+        }
+
+        // Ref unchanged on the remote — the rejected push must not
+        // have any side effect.
+        let landed = show_ref(&remote, "refs/heads/pr-42-head");
+        assert_eq!(landed.as_deref(), Some(artifact1.as_str()));
+    }
+
+    #[test]
+    fn push_retained_branch_to_remote_errors_when_sha_not_retained() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&_rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+
+        // Initialize the retain repo by retaining something we don't
+        // intend to push.
+        let _ = build_and_retain_artifact(tmp.path(), &pool, &base, "real");
+
+        let remote = tmp.path().join("pr-head.git");
+        let remote_url = make_empty_bare(&remote);
+
+        // A SHA that isn't in the retain repo: precondition fails
+        // before any network I/O.
+        let fake = Sha::new("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        let err = pool
+            .push_retained_branch_to_remote(&fake, &remote_url, "pr-42-head")
+            .unwrap_err();
+        match err {
+            CloneError::Other(io_err) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::NotFound);
+            }
+            other => panic!("expected CloneError::Other(NotFound), got {other:?}"),
+        }
+        // Remote untouched.
+        assert!(show_ref(&remote, "refs/heads/pr-42-head").is_none());
+    }
+
+    #[test]
+    fn push_retained_branch_to_remote_rejects_when_retain_repo_missing() {
+        // No retain repo created at all (no init, no allocate, no
+        // retain). The precondition guard must trigger.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pool = Pool::open(tmp.path()).repo("repo");
+
+        let remote = tmp.path().join("pr-head.git");
+        let remote_url = make_empty_bare(&remote);
+
+        let fake = Sha::new("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        let err = pool
+            .push_retained_branch_to_remote(&fake, &remote_url, "pr-42-head")
+            .unwrap_err();
+        match err {
+            CloneError::Other(io_err) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::NotFound);
+            }
+            other => panic!("expected CloneError::Other(NotFound), got {other:?}"),
+        }
+    }
+
+    /// `classify_push_porcelain_success` distinguishes the three
+    /// success flag characters that matter for
+    /// `push_retained_branch_to_remote`:
+    /// `*` (new ref), `=` (up to date), ` `/`+`/`-` (updated).
+    #[test]
+    fn classify_push_porcelain_success_distinguishes_flags() {
+        // New ref → NewRef.
+        let stdout = "To /tmp/remote.git\n\
+                      *\trefs/heads/pr-42:refs/heads/pr-42\t[new branch]\nDone\n";
+        assert_eq!(
+            classify_push_porcelain_success(stdout),
+            Some(PushSuccessClass::NewRef),
+        );
+
+        // Up-to-date → UpToDate.
+        let stdout = "To /tmp/remote.git\n\
+                      =\trefs/heads/pr-42:refs/heads/pr-42\t[up to date]\n";
+        assert_eq!(
+            classify_push_porcelain_success(stdout),
+            Some(PushSuccessClass::UpToDate),
+        );
+
+        // Fast-forward update → Updated.
+        let stdout = " \trefs/heads/pr-42:refs/heads/pr-42\t<sha1>..<sha2>\n";
+        assert_eq!(
+            classify_push_porcelain_success(stdout),
+            Some(PushSuccessClass::Updated),
+        );
+
+        // Forced update → also Updated (we don't distinguish + from
+        // space; both mean the ref moved).
+        let stdout = "+\trefs/heads/pr-42:refs/heads/pr-42\t<sha1>...<sha2>\n";
+        assert_eq!(
+            classify_push_porcelain_success(stdout),
+            Some(PushSuccessClass::Updated),
+        );
+
+        // No per-ref status line → None.
+        assert_eq!(
+            classify_push_porcelain_success("To /tmp/remote.git\nDone\n"),
+            None,
+        );
+        assert_eq!(classify_push_porcelain_success(""), None);
     }
 
     /// `classify_push_porcelain` maps every per-ref rejection reason

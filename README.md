@@ -143,6 +143,18 @@ Other surface highlights:
   mutation. Concurrent mergers see `Pushed` (winner), `AlreadyAtTip`
   (same SHA), `LeaseStale` (retry after re-preflight), or
   `NotFastForward` (terminal — must rebase).
+- `RepoPool::push_retained_branch_to_remote(sha, remote_url, target_branch)`
+  — companion to `push_retained_to_upstream` for *creating* a per-PR-
+  head ref on an arbitrary remote (e.g. a fork, for a PR-publication
+  backend). No lease, no force, no `ls-remote` precondition — the
+  target ref is expected *not* to exist. Returns `Pushed` (created or
+  fast-forwarded), `AlreadyAtTarget` (idempotent retry, remote already
+  at `sha`), `RefAlreadyExists { current_sha }` (concurrent caller got
+  there first; the value lets the caller recognize the lost race), or
+  `OtherGitError` (transport, auth, server-side rejection that isn't
+  non-fast-forward). Use this when the destination ref is per-PR and
+  may not exist yet; use `push_retained_to_upstream` for the FF-onto-
+  existing-default-branch merge workflow.
 - `RepoPool::adopt(path)` reconstructs an `AllocatedClone` handle from
   a path — useful when the original handle was lost across a process
   boundary (e.g. you persisted the path to a database).
