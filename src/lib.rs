@@ -742,6 +742,61 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
     Ok(())
 }
 
+/// Ensure the template has `commit` in its object DB, fetching from
+/// `origin` if needed.
+///
+/// Called from [`allocate`] before [`materialize_allocation`], to close
+/// the stale-template gap: when the bare upstream advances after the
+/// pool was bootstrapped, `commit` may exist on the bare but not in
+/// the template. Without refreshing, clone-from-template plus
+/// `git checkout --detach <commit>` fails with `unable to read tree`.
+///
+/// Decision tree:
+///
+/// - Template already has the commit → no-op. The allocator's clone
+///   or recycled-slot fetch can land it without reaching out.
+/// - Retain repo has the commit → no-op. The fresh-clone path will
+///   take the retain fast path and pull objects directly from the
+///   retain repo; the template doesn't need a refresh.
+/// - Template has no `origin` configured (local-only repos in tests,
+///   exotic setups) → no-op. We can't fetch from somewhere that
+///   doesn't exist; the downstream checkout will fail loudly if the
+///   commit really is unreachable, and that's a clearer error than a
+///   misleading "fetch failed".
+/// - Otherwise → `git fetch origin <commit>`. A failure here is a
+///   real fetch error (network down, ref not found upstream, host
+///   refuses SHA-direct fetch) and surfaces to the caller as
+///   `CloneError::Other`, which is retryable by contract — genuine
+///   transient network blips will recover on a retry.
+fn ensure_template_has_commit(
+    repo_dir: &Path,
+    template: &Path,
+    commit: &str,
+) -> io::Result<()> {
+    if has_commit(template, commit)? {
+        return Ok(());
+    }
+    // Retain repo is checked under the same conditions
+    // `materialize_allocation` checks it: a `FreshClone` path with the
+    // commit in the retain repo bypasses the template entirely, so we
+    // skip the origin refresh in that case.
+    let retain_repo = retain_repo_path(repo_dir);
+    if retain_repo.exists() && has_commit(&retain_repo, commit)? {
+        return Ok(());
+    }
+    // No origin configured → nothing to refresh against. Leave the
+    // template alone and let the materialization step fail with its
+    // native diagnostic if the commit really is unreachable.
+    if git_output(template, &["remote", "get-url", "origin"]).is_err() {
+        return Ok(());
+    }
+    // Genuine fetch. A network blip or upstream that refuses
+    // SHA-direct fetch surfaces as a CloneError::Other (retryable) —
+    // that's intentional: retrying when the bare comes back up is
+    // exactly the right policy.
+    run_git(template, &["fetch", "--no-tags", "origin", commit])
+}
+
 /// Lock-free finishing pass for [`allocate`]. Performs whichever git
 /// work the claim phase ([`AllocationClaim`]) deferred:
 ///
@@ -758,9 +813,11 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
 /// and retain repo are read-only here; concurrent allocators reading
 /// either are safe under git's own per-repo file locking.
 ///
-/// Slot-recovery contract: if `prepare_clone` fails on a `RecycledSlot`
-/// claim, the half-prepared `dest` is renamed back into `clones/` under
-/// a briefly-reacquired pool lock before the error propagates. The
+/// Slot-recovery contract: if the `RecycledSlot` finishing pass fails
+/// — whether in the upstream-refresh step
+/// ([`ensure_template_has_commit`]) or in [`prepare_clone`] itself —
+/// the half-prepared `dest` is renamed back into `clones/` under a
+/// briefly-reacquired pool lock before the error propagates. The
 /// slot is a previously-valid recycled clone whose only fault was a
 /// transient fetch failure, so wiping it would silently shrink the
 /// pool by one slot on every transient hiccup. `FreshClone` failures,
@@ -775,7 +832,13 @@ fn materialize_allocation(
 ) -> io::Result<()> {
     match claim {
         AllocationClaim::RecycledSlot => {
-            if let Err(e) = prepare_clone(dest, template, base_commit) {
+            // Refresh the template from origin first, *inside* the slot's
+            // failure-handling envelope, so a fetch error doesn't permanently
+            // shrink the pool: the half-claimed slot is restored to
+            // `clones/` exactly the same way `prepare_clone` failures are.
+            let refresh = ensure_template_has_commit(repo_dir, template, base_commit);
+            let finish = refresh.and_then(|()| prepare_clone(dest, template, base_commit));
+            if let Err(e) = finish {
                 // Re-acquire the pool lock briefly: the slot index
                 // assignment must be race-free against concurrent
                 // allocators' `take_free_slot` / `next_slot_index`.
@@ -827,7 +890,15 @@ fn materialize_allocation(
                 run_git(dest, &["fetch", "--no-tags", retain_repo_str, base_commit])?;
                 return reset_to(dest, base_commit);
             }
-            // No recycled clones and no retain repo hit — clone fresh from template.
+            // No recycled clones and no retain repo hit — clone fresh
+            // from template. Refresh the template from origin first so
+            // commits the bare upstream learned about *after* the pool
+            // was bootstrapped land in the template's object DB before
+            // we clone-and-checkout. Without this, `git checkout
+            // --detach <sha>` below would fail with
+            // `fatal: unable to read tree` for any SHA the template
+            // never fetched.
+            ensure_template_has_commit(repo_dir, template, base_commit)?;
             clone_local(template, dest)?;
             reset_to(dest, base_commit)
         }
@@ -1655,6 +1726,18 @@ impl CloneError {
     /// means the failure is not one clone-pool can prove is permanent —
     /// it does **not** guarantee a retry will succeed (the underlying
     /// cause may still be permanent, e.g. a missing template).
+    ///
+    /// Known follow-up: a `fatal: unable to read tree` or
+    /// `reference is not a tree` failure currently routes through
+    /// [`CloneError::Other`] and reports as retryable. After the
+    /// `acquire`-time origin refresh in [`allocate`], that error
+    /// indicates a real inconsistency (corrupted bare, partial fetch)
+    /// rather than the stale-template race it used to mask — a future
+    /// classification pass should escalate it (probably via a new
+    /// non-retryable variant) so callers don't spend their full retry
+    /// budget on it. Leaving as-is for now keeps the public API
+    /// stable for v0.2 consumers; the upstream refresh already makes
+    /// the bad case exceedingly rare in practice.
     pub fn is_retryable(&self) -> bool {
         !matches!(self, CloneError::UnresolvableRef { .. })
     }
