@@ -3055,21 +3055,6 @@ impl AllocatedClone {
         &self.path
     }
 
-    /// **Test-only.** Construct an [`AllocatedClone`] from raw fields,
-    /// bypassing the usual pool-side validation done by
-    /// [`RepoPool::allocate`] / [`RepoPool::adopt`].
-    ///
-    /// Production code must use one of those instead — they enforce
-    /// the pool-membership invariant the newtype exists to guarantee.
-    /// This entry point exists solely so downstream crates can build
-    /// fixture values in pure unit tests (e.g. for a prompt formatter
-    /// that reads `path()` without touching the filesystem), where
-    /// spinning up a real pool would be pure scaffolding cost.
-    #[doc(hidden)]
-    pub fn for_tests(path: PathBuf, repo_root: PathBuf) -> Self {
-        Self { path, repo_root }
-    }
-
     /// True iff the clone has tracked-file changes (ignores untracked).
     /// For the stricter "any changes including untracked" check, see
     /// [`Self::is_clean`].
@@ -3260,6 +3245,27 @@ fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneEr
     let slot_path = cd.join(slot.to_string());
     std::fs::rename(dest, &slot_path)?;
     Ok(())
+}
+
+/// Test-only entry points.
+///
+/// Production code must not call into this module. It exists so downstream
+/// crates can build [`AllocatedClone`] fixture values in pure unit tests
+/// (e.g. for a prompt formatter that reads `path()` without touching the
+/// filesystem) without paying the cost of spinning up a real pool. The
+/// pool-membership invariant the [`AllocatedClone`] newtype guarantees is
+/// intentionally bypassed here; do not depend on the resulting handle for
+/// anything that talks to the actual pool layout.
+pub mod testing {
+    use super::{AllocatedClone, PathBuf};
+
+    /// Construct an [`AllocatedClone`] from raw fields, bypassing the
+    /// pool-side validation done by [`super::RepoPool::allocate`] /
+    /// [`super::RepoPool::adopt`]. Test-only — production code must use
+    /// one of those instead.
+    pub fn allocated_clone_for_tests(path: PathBuf, repo_root: PathBuf) -> AllocatedClone {
+        AllocatedClone { path, repo_root }
+    }
 }
 
 #[cfg(test)]
