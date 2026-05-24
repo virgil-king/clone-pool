@@ -1,0 +1,234 @@
+//! Regression test for issue #56: `ensure_template_has_commit`
+//! short-circuits for **symbolic refs** (e.g. `"master"`) that have a
+//! stale local version, causing `allocate` to silently use stale data
+//! when the bare upstream has advanced.
+//!
+//! Companion to `acquire_fetches_bare.rs`, which covers the SHA path:
+//! when `allocate` is called with a full SHA the bare upstream learned
+//! about *after* the template was bootstrapped, `has_commit` on the
+//! stale template returns `false` (the sha isn't in the local odb) and
+//! the fetch fires. That path is healthy.
+//!
+//! This test covers the **refname** path. Calling `allocate(dest,
+//! "master")` against a stale template, where `refs/heads/master` in
+//! the template points at the bootstrap-time sha (`sha-A`) and the
+//! bare upstream has since advanced to `sha-B`:
+//!
+//! - The buggy code runs `git cat-file -e master` against the
+//!   template. Git resolves `master` to the stale local sha (`sha-A`)
+//!   and the cat-file succeeds. `has_commit` returns `true`. The
+//!   fetch is skipped. The clone is checked out at `sha-A`.
+//! - The fixed code recognizes that `commit` is not a 40-char sha and
+//!   refuses to short-circuit on `has_commit` — it always fetches
+//!   `master` from the template's origin, which updates
+//!   `refs/heads/master` to `sha-B`. The clone is then checked out at
+//!   `sha-B`.
+//!
+//! Real git via `std::process::Command` mirrors the pattern in
+//! `tests/acquire_fetches_bare.rs` (including the low-level
+//! plumbing used to advance the bare without touching the pool).
+
+use clone_pool::Pool;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::tempdir;
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Build a bare upstream with one commit on `master` and return its
+/// path plus the SHA at `master`.
+fn make_bare_with_initial_commit(root: &Path) -> (PathBuf, String) {
+    let bare = root.join("upstream.git");
+    Command::new("git")
+        .args(["init", "--bare", "--initial-branch=master"])
+        .arg(&bare)
+        .output()
+        .unwrap();
+
+    let work = root.join("upstream-work");
+    Command::new("git")
+        .args(["clone"])
+        .arg(&bare)
+        .arg(&work)
+        .output()
+        .unwrap();
+    run_git(&work, &["config", "user.email", "test@example.com"]);
+    run_git(&work, &["config", "user.name", "Test"]);
+    run_git(&work, &["checkout", "-B", "master"]);
+    std::fs::write(work.join("README.md"), "# initial\n").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "initial"]);
+    run_git(&work, &["push", "-u", "origin", "master"]);
+
+    let sha_a = git_stdout(&bare, &["rev-parse", "refs/heads/master"]);
+    (bare, sha_a)
+}
+
+/// Advance the bare upstream's `master` by one commit without going
+/// through the clone-pool API. Plumbing-only (`hash-object`/`mktree`/
+/// `commit-tree`/`update-ref`) so we don't accidentally update any
+/// clone-pool-managed state. Returns the new SHA at `master`.
+fn advance_bare_one_commit(bare: &Path, parent_sha: &str, blob_contents: &str) -> String {
+    // Stage a blob.
+    let mut child = Command::new("git")
+        .args(["hash-object", "-w", "--stdin"])
+        .current_dir(bare)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(blob_contents.as_bytes())
+            .unwrap();
+    }
+    let blob_out = child.wait_with_output().unwrap();
+    assert!(
+        blob_out.status.success(),
+        "hash-object failed: {}",
+        String::from_utf8_lossy(&blob_out.stderr)
+    );
+    let blob_sha = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+
+    // Build a tree containing that blob as "NEW.txt".
+    let mut tree_child = Command::new("git")
+        .args(["mktree"])
+        .current_dir(bare)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let entry = format!("100644 blob {blob_sha}\tNEW.txt\n");
+        tree_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(entry.as_bytes())
+            .unwrap();
+    }
+    let tree_out = tree_child.wait_with_output().unwrap();
+    assert!(
+        tree_out.status.success(),
+        "mktree failed: {}",
+        String::from_utf8_lossy(&tree_out.stderr)
+    );
+    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    // commit-tree <tree> -p <parent> -m "advance"
+    let commit_out = Command::new("git")
+        .args(["commit-tree", &tree_sha, "-p", parent_sha, "-m", "advance"])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .current_dir(bare)
+        .output()
+        .unwrap();
+    assert!(
+        commit_out.status.success(),
+        "commit-tree failed: {}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+    let new_sha = String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_string();
+
+    // Fast-forward master.
+    run_git(bare, &["update-ref", "refs/heads/master", &new_sha, parent_sha]);
+    new_sha
+}
+
+/// The smoking-gun for issue #56. Allocate with a *refname* (not a
+/// SHA) must follow the upstream's current tip even when the
+/// template's local `refs/heads/<branch>` is stale.
+///
+/// Without the fix:
+///   - `ensure_template_has_commit(template, "master")` runs
+///     `git cat-file -e master` against the template, which resolves
+///     `master` via the local `refs/heads/master` (stale, at sha-A).
+///     cat-file succeeds, the function returns Ok early, no fetch
+///     happens. `prepare_clone` then does `git checkout --detach
+///     master`, which checks out the stale sha-A.
+///   - Assertion fails: `HEAD == sha-A`, expected sha-B.
+///
+/// With the fix:
+///   - The `has_commit` short-circuit is gated on `looks_like_sha` —
+///     `"master"` doesn't qualify, so we fall through to the fetch
+///     against origin. The fetch updates `refs/heads/master` to sha-B.
+///   - `prepare_clone`'s checkout lands at sha-B. Assertion passes.
+#[test]
+fn allocate_with_refname_follows_advanced_bare_upstream() {
+    let tmp = tempdir().unwrap();
+
+    // 1) Bare upstream at sha-A.
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+
+    // 2) Pool bootstrapped against the bare. Template's
+    //    `refs/heads/master` now points at sha-A.
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    let initialized = pool
+        .init(bare.to_str().unwrap(), Some("master"))
+        .expect("template init must succeed");
+    assert_eq!(initialized.as_str(), sha_a);
+
+    // 3) Advance the bare to sha-B *without* touching the pool.
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "new contents\n");
+    assert_ne!(sha_a, sha_b);
+
+    // 4) Ask the pool for "master" — the symbolic refname, not the
+    //    sha. This is the path exposed by issue #56: the buggy
+    //    `ensure_template_has_commit` sees that `master` resolves
+    //    locally (to the stale sha-A) and skips the fetch.
+    let dest = tmp.path().join("clone-master");
+    let result = pool.allocate(&dest, "master");
+
+    // 5) Must succeed and check out the *current* bare master (sha-B),
+    //    not the stale local master (sha-A).
+    let clone = result.expect(
+        "allocate(dest, \"master\") must succeed against an advanced bare upstream",
+    );
+    let head_on_dest = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        head_on_dest, sha_b,
+        "clone must follow the bare upstream's current master (sha-B), \
+         not the template's stale local master (sha-A); HEAD={head_on_dest}, \
+         sha_a={sha_a}, sha_b={sha_b}"
+    );
+    drop(clone);
+}
