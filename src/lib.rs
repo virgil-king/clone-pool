@@ -3055,6 +3055,21 @@ impl AllocatedClone {
         &self.path
     }
 
+    /// **Test-only.** Construct an [`AllocatedClone`] from raw fields,
+    /// bypassing the usual pool-side validation done by
+    /// [`RepoPool::allocate`] / [`RepoPool::adopt`].
+    ///
+    /// Production code must use one of those instead — they enforce
+    /// the pool-membership invariant the newtype exists to guarantee.
+    /// This entry point exists solely so downstream crates can build
+    /// fixture values in pure unit tests (e.g. for a prompt formatter
+    /// that reads `path()` without touching the filesystem), where
+    /// spinning up a real pool would be pure scaffolding cost.
+    #[doc(hidden)]
+    pub fn for_tests(path: PathBuf, repo_root: PathBuf) -> Self {
+        Self { path, repo_root }
+    }
+
     /// True iff the clone has tracked-file changes (ignores untracked).
     /// For the stricter "any changes including untracked" check, see
     /// [`Self::is_clean`].
