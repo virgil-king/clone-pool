@@ -2565,8 +2565,8 @@ impl RepoPool {
         drop_retained_refs(&self.root, namespace).map_err(CloneError::from)
     }
 
-    /// Stage a retained commit into an arbitrary existing clone
-    /// directory by fetching it directly from this pool's retain repo.
+    /// Stage a retained commit into an existing clone by fetching it
+    /// directly from this pool's retain repo.
     ///
     /// Use when a caller (e.g. council driving a rebase iteration)
     /// holds a working clone that was allocated at the new merge
@@ -2578,13 +2578,13 @@ impl RepoPool {
     /// fail even though the SHA is correct.
     ///
     /// The fetch is SHA-direct (no `refs/retained/**` is created in
-    /// `clone_path`); the object lands under `FETCH_HEAD` and is
+    /// the clone); the object lands under `FETCH_HEAD` and is
     /// reachable by SHA from then on. Callers that need the commit
     /// to survive a checkout/reset should pin it themselves (branch,
     /// tag, or `reset --hard`).
     ///
     /// Returns:
-    /// - `Ok(true)` — the commit is now reachable in `clone_path`.
+    /// - `Ok(true)` — the commit is now reachable in the clone.
     /// - `Ok(false)` — the retain repo does not have the commit (or
     ///   the retain repo does not exist). Treat as a precondition
     ///   violation: the commit should have been [`Self::retain_commits`]'d
@@ -2593,17 +2593,20 @@ impl RepoPool {
     /// - `Err(CloneError)` — a real fetch failure (transport, lock,
     ///   corruption). Subject to [`CloneError::is_retryable`].
     ///
-    /// `clone_path` does *not* need to be an [`AllocatedClone`] of
-    /// this pool: any git working directory is acceptable. The caller
-    /// is responsible for ensuring exclusive access — concurrent
-    /// writers on the same `clone_path` are unsafe regardless of
-    /// pool ownership.
+    /// The clone handle ties the operation to a pool-owned working
+    /// directory at the type level (Rule 4: newtype discipline). The
+    /// caller is still responsible for exclusive access — concurrent
+    /// writers on the same clone are unsafe regardless of pool
+    /// ownership.
+    ///
+    /// See also [`AllocatedClone::stage_retained_commit`] for the
+    /// same operation as a method on the handle.
     pub fn stage_retained_commit(
         &self,
-        clone_path: &Path,
+        clone: &AllocatedClone,
         commit: &Sha,
     ) -> Result<bool, CloneError> {
-        try_fetch_retain_only_commit_into(&self.root, clone_path, commit.as_str())
+        try_fetch_retain_only_commit_into(&self.root, &clone.path, commit.as_str())
             .map_err(CloneError::from)
     }
 
@@ -3153,6 +3156,21 @@ impl AllocatedClone {
     /// wants to update a specific refspec from it.
     pub fn fetch(&self, remote: &str, refspec: &str) -> Result<(), CloneError> {
         run_git(&self.path, &["fetch", remote, refspec]).map_err(CloneError::from)
+    }
+
+    /// Fetch `commit` from this clone's pool's retain repo into this
+    /// clone's object database. See
+    /// [`RepoPool::stage_retained_commit`] for the full contract,
+    /// return-value semantics, and concurrency notes.
+    ///
+    /// This method is the ergonomic surface: the handle already
+    /// records its originating pool's `repo_root`, so the caller does
+    /// not need to thread the [`RepoPool`] through. The pool-side
+    /// method is kept for callers that already have a pool reference
+    /// and want the symmetry with `retain_commits` / `drop_retained`.
+    pub fn stage_retained_commit(&self, commit: &Sha) -> Result<bool, CloneError> {
+        try_fetch_retain_only_commit_into(&self.repo_root, &self.path, commit.as_str())
+            .map_err(CloneError::from)
     }
 
     /// Snapshot of the working tree and index, parsed from

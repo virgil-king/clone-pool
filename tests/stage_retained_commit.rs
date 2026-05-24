@@ -166,7 +166,7 @@ fn stage_retained_commit_fetches_retain_only_sha_into_existing_clone() {
 
     // 6) Stage sha-C into the working clone via the public API.
     let staged = pool
-        .stage_retained_commit(&working_dest, &Sha::new(sha_c.clone()))
+        .stage_retained_commit(&working, &Sha::new(sha_c.clone()))
         .expect("stage_retained_commit must not error on a retained commit");
     assert!(
         staged,
@@ -213,7 +213,7 @@ fn stage_retained_commit_returns_false_when_retain_lacks_commit() {
     assert!(!has_commit(&working_dest, bogus_sha));
 
     let staged = pool
-        .stage_retained_commit(&working_dest, &Sha::new(bogus_sha.to_string()))
+        .stage_retained_commit(&working, &Sha::new(bogus_sha.to_string()))
         .expect("stage_retained_commit must not error when retain lacks the commit");
     assert!(
         !staged,
