@@ -2256,6 +2256,48 @@ impl RepoPool {
         drop_retained_refs(&self.root, namespace).map_err(CloneError::from)
     }
 
+    /// Stage a retained commit into an arbitrary existing clone
+    /// directory by fetching it directly from this pool's retain repo.
+    ///
+    /// Use when a caller (e.g. council driving a rebase iteration)
+    /// holds a working clone that was allocated at the new merge
+    /// target but also needs an *earlier in-flight* artifact — a
+    /// commit that lives only in the retain repo because it has not
+    /// yet been merged to the bare upstream. Without this call the
+    /// working clone's object DB cannot reach that artifact, so
+    /// operations naming it (`git cherry-pick`, `git show`, `git diff`)
+    /// fail even though the SHA is correct.
+    ///
+    /// The fetch is SHA-direct (no `refs/retained/**` is created in
+    /// `clone_path`); the object lands under `FETCH_HEAD` and is
+    /// reachable by SHA from then on. Callers that need the commit
+    /// to survive a checkout/reset should pin it themselves (branch,
+    /// tag, or `reset --hard`).
+    ///
+    /// Returns:
+    /// - `Ok(true)` — the commit is now reachable in `clone_path`.
+    /// - `Ok(false)` — the retain repo does not have the commit (or
+    ///   the retain repo does not exist). Treat as a precondition
+    ///   violation: the commit should have been [`Self::retain_commits`]'d
+    ///   before this call. Not retryable in the same sense as a
+    ///   transport error — re-fetching cannot conjure the object.
+    /// - `Err(CloneError)` — a real fetch failure (transport, lock,
+    ///   corruption). Subject to [`CloneError::is_retryable`].
+    ///
+    /// `clone_path` does *not* need to be an [`AllocatedClone`] of
+    /// this pool: any git working directory is acceptable. The caller
+    /// is responsible for ensuring exclusive access — concurrent
+    /// writers on the same `clone_path` are unsafe regardless of
+    /// pool ownership.
+    pub fn stage_retained_commit(
+        &self,
+        clone_path: &Path,
+        commit: &Sha,
+    ) -> Result<bool, CloneError> {
+        try_fetch_retain_only_commit_into(&self.root, clone_path, commit.as_str())
+            .map_err(CloneError::from)
+    }
+
     /// GitHub-style pre-merge check: snapshot upstream's current SHA for
     /// `target_branch` and report whether `sha` would land as a fast-
     /// forward. `sha` must be reachable from the retain repo (typically
