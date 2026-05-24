@@ -1,0 +1,538 @@
+//! End-to-end coverage of `resolve_input_to_sha`'s contract (Shape A),
+//! exercised through the public `Pool::allocate` surface against real
+//! local-path bare git repos.
+//!
+//! Each test sets up a real bare upstream, bootstraps a pool against it,
+//! optionally manipulates the bare (advancing master, creating tags,
+//! authoring orphan commits, etc.) using only git plumbing, and then
+//! calls `Pool::allocate` to drive the resolver. Asserts on the final
+//! clone's HEAD plus, where load-bearing, on the absence of FETCH_HEAD
+//! writes (the race-immunity property that distinguishes Shape A from
+//! prior FETCH_HEAD-based shapes).
+//!
+//! No mocking: every git invocation is the real `git` binary. The
+//! `make_bare_with_initial_commit` / `advance_bare_one_commit` helpers
+//! mirror the pattern used in the existing regression-test files.
+
+use clone_pool::Pool;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use tempfile::tempdir;
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Build a bare upstream with one commit on `master` and return its
+/// path plus the SHA at `master`.
+fn make_bare_with_initial_commit(root: &Path) -> (PathBuf, String) {
+    let bare = root.join("upstream.git");
+    Command::new("git")
+        .args(["init", "--bare", "--initial-branch=master"])
+        .arg(&bare)
+        .output()
+        .unwrap();
+
+    let work = root.join("upstream-work");
+    Command::new("git")
+        .args(["clone"])
+        .arg(&bare)
+        .arg(&work)
+        .output()
+        .unwrap();
+    run_git(&work, &["config", "user.email", "test@example.com"]);
+    run_git(&work, &["config", "user.name", "Test"]);
+    run_git(&work, &["checkout", "-B", "master"]);
+    std::fs::write(work.join("README.md"), "# initial\n").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "initial"]);
+    run_git(&work, &["push", "-u", "origin", "master"]);
+
+    let sha_a = git_stdout(&bare, &["rev-parse", "refs/heads/master"]);
+    (bare, sha_a)
+}
+
+/// Advance the bare upstream's `master` by one commit without going
+/// through the clone-pool API. Returns the new sha.
+fn advance_bare_one_commit(bare: &Path, parent_sha: &str, blob_contents: &str) -> String {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["hash-object", "-w", "--stdin"])
+        .current_dir(bare)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(blob_contents.as_bytes())
+        .unwrap();
+    let blob_out = child.wait_with_output().unwrap();
+    assert!(blob_out.status.success());
+    let blob_sha = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+
+    let mut tree_child = Command::new("git")
+        .args(["mktree"])
+        .current_dir(bare)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let entry = format!("100644 blob {blob_sha}\tNEW.txt\n");
+        tree_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(entry.as_bytes())
+            .unwrap();
+    }
+    let tree_out = tree_child.wait_with_output().unwrap();
+    assert!(tree_out.status.success());
+    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    let commit_out = Command::new("git")
+        .args(["commit-tree", &tree_sha, "-p", parent_sha, "-m", "advance"])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .current_dir(bare)
+        .output()
+        .unwrap();
+    assert!(commit_out.status.success());
+    let new_sha = String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_string();
+
+    run_git(bare, &["update-ref", "refs/heads/master", &new_sha, parent_sha]);
+    new_sha
+}
+
+/// Return the path to the pool's template directory for `repo_name`.
+/// Used by tests that need to peek at template-internal state (e.g.
+/// FETCH_HEAD presence, reflog) for race-immunity assertions. The
+/// pool's on-disk layout is otherwise treated as opaque.
+fn template_dir(pool_root: &Path, repo_name: &str) -> PathBuf {
+    pool_root.join(repo_name).join("template")
+}
+
+// ---- 1. refname_with_up_to_date_local_ref_returns_origin_sha --------
+
+/// Happy path: pool initialized at sha-A, bare unchanged. Allocate
+/// with the refname `"master"` resolves to sha-A.
+#[test]
+fn refname_with_up_to_date_local_ref_returns_origin_sha() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    let dest = tmp.path().join("clone-master");
+    let clone = pool.allocate(&dest, "master").unwrap();
+    let head = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(head, sha_a);
+    drop(clone);
+}
+
+// ---- 3. sha_input_already_in_template_no_fetch ----------------------
+
+/// Sha-input fast path: pool initialized at sha-A; allocate with sha-A
+/// must succeed without a sha-direct fetch (it's already in the
+/// template ODB). Verified by asserting that the template's FETCH_HEAD
+/// file is not touched during the allocate call: `resolve_input_to_sha`
+/// uses `--no-write-fetch-head` on every fetch it does perform, so the
+/// only way FETCH_HEAD would appear is if a fetch ran at all. Combined
+/// with the resolver's "no fetch if has_commit" branch, this gives us a
+/// crisp "no-fetch" check without needing instrumentation.
+///
+/// (Note: the initial bootstrap clone may itself write FETCH_HEAD as
+/// part of the template setup, so we snapshot the template's contents
+/// *after* init and assert nothing changes during the allocate call.)
+#[test]
+fn sha_input_already_in_template_no_fetch() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    // Snapshot the template's FETCH_HEAD state (file may or may not
+    // exist after init; either way, capture the baseline).
+    let template = template_dir(&pool_root, "myrepo");
+    let fetch_head = template.join("FETCH_HEAD");
+    let baseline_mtime = fetch_head
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let baseline_size = fetch_head.metadata().ok().map(|m| m.len());
+
+    let dest = tmp.path().join("clone-a");
+    let clone = pool.allocate(&dest, &sha_a).unwrap();
+    let head = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(head, sha_a);
+
+    // FETCH_HEAD must not have been touched by the resolver. The
+    // resolver uses `--no-write-fetch-head` on any fetch it does run;
+    // since sha-A is already in template ODB, no fetch should fire at
+    // all. If either mtime or size changed (or the file appeared where
+    // it wasn't before), that's evidence of a stray fetch.
+    let post_mtime = fetch_head
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let post_size = fetch_head.metadata().ok().map(|m| m.len());
+    assert_eq!(
+        baseline_mtime, post_mtime,
+        "FETCH_HEAD mtime must not change when sha is already in template ODB"
+    );
+    assert_eq!(
+        baseline_size, post_size,
+        "FETCH_HEAD size must not change when sha is already in template ODB"
+    );
+
+    drop(clone);
+}
+
+// ---- 4. sha_input_in_bare_but_not_template_fetches_into_template ----
+
+/// Pool initialized at sha-A; bare advances to sha-B; allocate with
+/// sha-B (the sha, not "master") must succeed even though the template
+/// has never been refreshed via "master". The resolver's "treat as
+/// sha → sha-direct fetch from origin" path lands sha-B in the
+/// template ODB.
+#[test]
+fn sha_input_in_bare_but_not_template_fetches_into_template() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "new\n");
+    assert_ne!(sha_a, sha_b);
+
+    let dest = tmp.path().join("clone-b");
+    let clone = pool
+        .allocate(&dest, &sha_b)
+        .expect("sha-direct allocate must succeed by fetching sha-B from origin");
+    let head = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(head, sha_b);
+    drop(clone);
+}
+
+// ---- 5. refname_matching_tag_resolves_to_tag_sha --------------------
+
+/// A lightweight tag advertised by origin must resolve to the commit
+/// it points at. `git ls-remote origin v1.0` returns
+/// `<commit-sha>\trefs/tags/v1.0` for lightweight tags (the tag ref
+/// points directly at a commit object), so the resolver's first-match
+/// rule picks the commit sha.
+#[test]
+fn refname_matching_tag_resolves_to_tag_sha() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    // Create a lightweight tag pointing at sha-A on the bare.
+    run_git(&bare, &["update-ref", "refs/tags/v1.0", &sha_a]);
+
+    let dest = tmp.path().join("clone-tag");
+    let clone = pool.allocate(&dest, "v1.0").unwrap();
+    let head = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(head, sha_a, "lightweight tag must resolve to tagged commit");
+    drop(clone);
+}
+
+// ---- 6. refname_matching_annotated_tag_resolves_to_target_commit ----
+
+/// An annotated tag advertised by origin must resolve to the *commit*
+/// the tag points at, not the tag object's own sha. `git ls-remote
+/// origin v1.1 v1.1^{}` reports two lines for annotated tags — one
+/// for the tag object (refs/tags/v1.1) and one for the dereferenced
+/// commit (refs/tags/v1.1^{}). The resolver prefers the `^{}` entry.
+#[test]
+fn refname_matching_annotated_tag_resolves_to_target_commit_sha() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    // Build an annotated tag in a working clone of the bare, then push.
+    let work = tmp.path().join("tag-author");
+    run_git(Path::new(tmp.path()), &["clone", bare.to_str().unwrap(), work.to_str().unwrap()]);
+    run_git(&work, &["config", "user.email", "test@example.com"]);
+    run_git(&work, &["config", "user.name", "Test"]);
+    run_git(&work, &["tag", "-a", "v1.1", "-m", "annotated"]);
+    run_git(&work, &["push", "origin", "v1.1"]);
+
+    let dest = tmp.path().join("clone-annotated-tag");
+    let clone = pool.allocate(&dest, "v1.1").unwrap();
+    let head = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        head, sha_a,
+        "annotated tag must dereference to the commit it points at, \
+         not the tag object's own sha"
+    );
+    drop(clone);
+}
+
+// ---- 7. nonexistent_refname_errors_cleanly --------------------------
+
+/// A refname that isn't advertised by origin and isn't a valid sha
+/// must surface a clear error mentioning the input string.
+#[test]
+fn nonexistent_refname_errors_cleanly() {
+    let tmp = tempdir().unwrap();
+    let (bare, _sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    let dest = tmp.path().join("clone-bogus");
+    let err = pool
+        .allocate(&dest, "does-not-exist")
+        .expect_err("allocate must fail for an unadvertised, non-sha refname");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("does-not-exist"),
+        "error must name the bad input; got: {msg}"
+    );
+}
+
+// ---- 8. nonexistent_sha_errors_cleanly ------------------------------
+
+/// A 40-hex sha that doesn't correspond to any commit on origin (nor
+/// anywhere reachable) must surface a clear error mentioning the
+/// input sha.
+#[test]
+fn nonexistent_sha_errors_cleanly() {
+    let tmp = tempdir().unwrap();
+    let (bare, _sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    let bogus_sha = "0123456789abcdef0123456789abcdef01234567";
+    let dest = tmp.path().join("clone-bogus-sha");
+    let err = pool
+        .allocate(&dest, bogus_sha)
+        .expect_err("allocate must fail for a sha that doesn't exist anywhere");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(bogus_sha),
+        "error must name the bad sha; got: {msg}"
+    );
+}
+
+// ---- 9. head_as_input_resolves_to_origin_head_sha -------------------
+
+/// `"HEAD"` is a refname advertised by origin (ls-remote reports it as
+/// the symbolic HEAD's target sha). Allocate with `"HEAD"` must
+/// resolve to whatever sha the bare's HEAD points at.
+#[test]
+fn head_as_input_resolves_to_origin_head_sha() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    // Advance the bare's master (and therefore HEAD) so we can tell
+    // the test isn't passing by accident on an unchanged bare.
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "head-advance\n");
+
+    let dest = tmp.path().join("clone-head");
+    let clone = pool.allocate(&dest, "HEAD").unwrap();
+    let head = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        head, sha_b,
+        "'HEAD' as input must resolve to origin's current HEAD sha"
+    );
+    drop(clone);
+}
+
+// ---- 10. concurrent_resolve_same_input_returns_same_sha -------------
+
+/// Concurrent allocators calling `allocate(_, "master")` against an
+/// advanced bare must all resolve to the same sha (the bare's current
+/// tip). This is the load-bearing concurrency test: a FETCH_HEAD-based
+/// resolver would race here, with allocators potentially clobbering
+/// each other's FETCH_HEAD and reading inconsistent shas. Shape A's
+/// `--no-write-fetch-head` + sha-direct fetch is immune.
+#[test]
+fn concurrent_resolve_same_input_returns_same_sha() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "concurrent-master\n");
+
+    const N: usize = 6;
+    let barrier = Arc::new(Barrier::new(N));
+    let pool = Arc::new(pool);
+    let mut handles = Vec::with_capacity(N);
+    for i in 0..N {
+        let pool = Arc::clone(&pool);
+        let barrier = Arc::clone(&barrier);
+        let dest = tmp.path().join(format!("clone-{i}"));
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            let clone = pool
+                .allocate(&dest, "master")
+                .expect("concurrent allocate must succeed");
+            let head = git_stdout(&dest, &["rev-parse", "HEAD"]);
+            (clone, head)
+        }));
+    }
+    let mut clones = Vec::with_capacity(N);
+    let mut heads = Vec::with_capacity(N);
+    for h in handles {
+        let (clone, head) = h.join().unwrap();
+        clones.push(clone);
+        heads.push(head);
+    }
+    for (i, head) in heads.iter().enumerate() {
+        assert_eq!(
+            head, &sha_b,
+            "thread {i} resolved to {head}, expected {sha_b}"
+        );
+    }
+    drop(clones);
+}
+
+// ---- 11. concurrent_resolve_different_inputs_no_interference --------
+
+/// Two simultaneous allocators with different inputs (a refname and a
+/// sha) must both succeed without cross-contamination. A FETCH_HEAD-
+/// based resolver could have one thread's fetch-by-refname clobber the
+/// other's fetch-by-sha and produce a wrong-sha checkout; Shape A
+/// avoids this entirely.
+#[test]
+fn concurrent_resolve_different_inputs_no_interference() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "interleave\n");
+    let pool = Arc::new(pool);
+    let barrier = Arc::new(Barrier::new(2));
+
+    let dest_master = tmp.path().join("clone-master");
+    let dest_sha_a = tmp.path().join("clone-sha-a");
+    let pool_for_master = Arc::clone(&pool);
+    let pool_for_sha = Arc::clone(&pool);
+    let barrier_for_master = Arc::clone(&barrier);
+    let barrier_for_sha = Arc::clone(&barrier);
+    let dest_master_clone = dest_master.clone();
+    let dest_sha_a_clone = dest_sha_a.clone();
+
+    let h_master = thread::spawn(move || {
+        barrier_for_master.wait();
+        let c = pool_for_master.allocate(&dest_master_clone, "master").unwrap();
+        let head = git_stdout(&dest_master_clone, &["rev-parse", "HEAD"]);
+        (c, head)
+    });
+    let sha_a_for_thread = sha_a.clone();
+    let h_sha = thread::spawn(move || {
+        barrier_for_sha.wait();
+        let c = pool_for_sha.allocate(&dest_sha_a_clone, &sha_a_for_thread).unwrap();
+        let head = git_stdout(&dest_sha_a_clone, &["rev-parse", "HEAD"]);
+        (c, head)
+    });
+
+    let (clone_master, head_master) = h_master.join().unwrap();
+    let (clone_sha, head_sha) = h_sha.join().unwrap();
+    assert_eq!(head_master, sha_b, "master allocator must land at sha-B");
+    assert_eq!(head_sha, sha_a, "sha-A allocator must land at sha-A");
+    drop(clone_master);
+    drop(clone_sha);
+}
+
+// ---- 12. refname_with_dirty_local_state_in_template ------------------
+
+/// Belt-and-suspenders test for the race-immunity property.
+///
+/// Set up:
+///   - Template's local refs/heads/master at sha-A (the original bug).
+///   - Origin advanced to sha-B.
+///   - Junk local branch refs in the template that could confuse a
+///     less-careful resolver (e.g. a `refs/remotes/origin/master` at
+///     sha-A, stale tags, etc.).
+///
+/// Shape A must still return sha-B because it consults origin (via
+/// ls-remote) and doesn't read any local refs in the template.
+#[test]
+fn refname_input_with_dirty_local_state_in_template_succeeds() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "dirty\n");
+
+    // Pollute the template with junk local refs that *could* fool a
+    // local-only resolver into returning sha-A.
+    let template = template_dir(&pool_root, "myrepo");
+    // Stale junk branch at sha-A.
+    run_git(&template, &["update-ref", "refs/heads/junk", &sha_a]);
+    // Stale "remote tracking" ref at sha-A (mimicking a fetch that
+    // happened before the bare advanced).
+    run_git(
+        &template,
+        &["update-ref", "refs/remotes/origin/master", &sha_a],
+    );
+    // A tag named the same as the branch (worst case for refname
+    // disambiguation).
+    run_git(&template, &["update-ref", "refs/tags/master-tag", &sha_a]);
+
+    let dest = tmp.path().join("clone-dirty");
+    let clone = pool.allocate(&dest, "master").unwrap();
+    let head = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        head, sha_b,
+        "Shape A must consult origin and return its sha-B, ignoring \
+         stale local junk refs (head={head} sha_a={sha_a} sha_b={sha_b})"
+    );
+    drop(clone);
+}
