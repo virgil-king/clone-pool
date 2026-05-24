@@ -53,6 +53,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tracing::{debug, info, warn};
 
 /// Template (shallow) repository directory: `<repo_dir>/template/`.
 fn template_dir(repo_dir: &Path) -> PathBuf {
@@ -742,54 +743,320 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
     Ok(())
 }
 
-/// Ensure the template has `commit` in its object DB, fetching from
-/// `origin` if needed.
+/// Resolve `input` (refname or sha) to a definite sha against `origin`,
+/// guaranteeing the resolved sha's objects are reachable in `template`'s
+/// object database.
 ///
-/// Called from [`materialize_allocation`] before any clone or checkout
-/// step, to close the stale-template gap: when the bare upstream
-/// advances after the pool was bootstrapped, `commit` may exist on
-/// the bare but not in the template. Without refreshing,
-/// clone-from-template plus `git checkout --detach <commit>` fails
-/// with `unable to read tree`.
+/// # Race-free without locking
 ///
-/// Scope: this helper handles *only* the origin → template refresh.
-/// The retain repo is the caller's responsibility — both
-/// [`AllocationClaim`] arms have their own retain-handling step
-/// (the `FreshClone` retain fast-path; the `RecycledSlot`
-/// retain-fetch-into-dest step) and must take the retain branch
-/// *before* calling this helper so a retain-only commit (one the
-/// bare upstream has not seen yet) never triggers a doomed
-/// `git fetch origin <sha>`.
+/// Every step is either a pure read ([`ls_remote_lookup`], [`has_commit`])
+/// or writes only to git's per-object atomic object database
+/// (`git fetch --no-write-fetch-head origin <sha>`). The resolver
+/// **never reads or writes `FETCH_HEAD`** and **never touches
+/// `refs/heads/*`** in any way that could race a concurrent allocator's
+/// own Phase 2 fetch. This is the load-bearing property that
+/// distinguishes this design (Shape A) from FETCH_HEAD-based shapes
+/// rejected for clone-pool's lock-free Phase 2.
 ///
-/// Decision tree:
+/// # Decision tree
 ///
-/// - Template already has the commit → no-op. The allocator's clone
-///   or recycled-slot fetch can land it without reaching out.
-/// - Template has no `origin` configured (local-only repos in tests,
-///   exotic setups) → no-op. We can't fetch from somewhere that
-///   doesn't exist; the downstream checkout will fail loudly if the
-///   commit really is unreachable, and that's a clearer error than a
-///   misleading "fetch failed".
-/// - Otherwise → `git fetch origin <commit>`. A failure here is a
-///   real fetch error (network down, ref not found upstream, host
-///   refuses SHA-direct fetch) and surfaces to the caller as
-///   `CloneError::Other`, which is retryable by contract — genuine
-///   transient network blips will recover on a retry.
-fn ensure_template_has_commit(template: &Path, commit: &str) -> io::Result<()> {
-    if has_commit(template, commit)? {
-        return Ok(());
+/// 1. Ask origin whether `input` is an advertised refname
+///    ([`ls_remote_lookup`], which writes nothing locally). If it is,
+///    origin reports the authoritative sha for that name. Then ensure
+///    the template has that sha — if not, sha-direct fetch from origin
+///    lands it. Returns the resolved sha.
+/// 2. Otherwise treat `input` as a sha. If the template already has it,
+///    nothing to do. If not, sha-direct fetch from origin. If the fetch
+///    succeeds and the template now has it, return it. If not, the
+///    input doesn't resolve and we return a clear error.
+///
+/// # Refname vs sha precedence
+///
+/// `git ls-remote <url> <pattern>` matches against advertised refs.
+/// 40-hex shas are *not* advertised, so a sha input falls through to
+/// step 2 cleanly. If a caller passes an ambiguous string that happens
+/// to match a refname *and* is structurally a sha, the refname wins
+/// (step 1 returns first) — this is the expected behavior for
+/// commit-addressed APIs that occasionally see branch names.
+fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
+    info!(target: "clone_pool::resolve", input = %input, "resolve_input_to_sha entry");
+
+    // Step 1: ls-remote against origin. Read-only; writes nothing
+    // locally. `Ok(None)` means "no advertised ref matched"; we fall
+    // through and treat `input` as a sha. `Err` propagates so genuine
+    // ls-remote failures (network down, transport error) aren't
+    // silently swallowed.
+    if let Some(sha) = ls_remote_lookup(template, input)? {
+        debug!(
+            target: "clone_pool::resolve",
+            input = %input,
+            sha = %sha,
+            "ls-remote hit; input is an advertised refname"
+        );
+        // Refname resolved at origin. Ensure objects are present in
+        // template ODB. A sha-direct fetch is the only way to land
+        // objects without touching refs/heads/* (which would race a
+        // concurrent allocator running on a different branch) or
+        // writing FETCH_HEAD (which would race a concurrent allocator
+        // resolving a different input at the same time).
+        if !has_commit(template, &sha)? {
+            debug!(
+                target: "clone_pool::resolve",
+                input = %input,
+                sha = %sha,
+                "template ODB lacks sha; fetching by sha (--no-write-fetch-head)"
+            );
+            if let Err(e) = run_git(
+                template,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "origin",
+                    &sha,
+                ],
+            ) {
+                warn!(
+                    target: "clone_pool::resolve",
+                    input = %input,
+                    sha = %sha,
+                    error = %e,
+                    "sha-direct fetch for ls-remote-resolved refname failed"
+                );
+                return Err(e);
+            }
+        } else {
+            debug!(
+                target: "clone_pool::resolve",
+                input = %input,
+                sha = %sha,
+                "template ODB already has sha; no fetch needed"
+            );
+        }
+        return Ok(sha);
     }
-    // No origin configured → nothing to refresh against. Leave the
-    // template alone and let the materialization step fail with its
-    // native diagnostic if the commit really is unreachable.
-    if git_output(template, &["remote", "get-url", "origin"]).is_err() {
-        return Ok(());
+
+    // Step 2: not an advertised refname. Treat `input` as a sha.
+    if has_commit(template, input)? {
+        debug!(
+            target: "clone_pool::resolve",
+            input = %input,
+            "template ODB already has sha (treated as sha; no fetch needed)"
+        );
+        return Ok(input.to_string());
     }
-    // Genuine fetch. A network blip or upstream that refuses
-    // SHA-direct fetch surfaces as a CloneError::Other (retryable) —
-    // that's intentional: retrying when the bare comes back up is
-    // exactly the right policy.
-    run_git(template, &["fetch", "--no-tags", "origin", commit])
+
+    // Sha not in template ODB. Try sha-direct fetch from origin.
+    // Local-path remotes always permit this; for HTTP/SSH origins,
+    // `uploadpack.allowReachableSHA1InWant=true` (git default) is
+    // sufficient.
+    debug!(
+        target: "clone_pool::resolve",
+        input = %input,
+        "input is not an advertised refname; fetching as sha (--no-write-fetch-head)"
+    );
+    if let Err(e) = run_git(
+        template,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "origin",
+            input,
+        ],
+    ) {
+        warn!(
+            target: "clone_pool::resolve",
+            input = %input,
+            error = %e,
+            "sha-direct fetch failed; input is neither an advertised refname nor a reachable sha"
+        );
+        return Err(io::Error::other(format!(
+            "cannot resolve {input}: not advertised by origin and \
+             not present in template ODB; sha-direct fetch failed: {e}"
+        )));
+    }
+    if has_commit(template, input)? {
+        Ok(input.to_string())
+    } else {
+        warn!(
+            target: "clone_pool::resolve",
+            input = %input,
+            "sha-direct fetch reported success but commit still absent in template ODB"
+        );
+        Err(io::Error::other(format!(
+            "cannot resolve {input}: not advertised by origin and \
+             not present in template ODB even after sha-direct fetch"
+        )))
+    }
+}
+
+/// `git ls-remote --exit-code origin <input>` — ask origin whether
+/// `input` is an advertised refname, and if so return the sha origin
+/// reports for it.
+///
+/// # Exit-code semantics
+///
+/// - 0 → at least one ref matched. Output is one or more
+///   `<sha>\t<refname>\n` lines.
+/// - 2 → no ref matched (when `--exit-code` is passed). We map this to
+///   `Ok(None)` so callers can fall through to a sha-direct path.
+/// - other non-zero → real error (transport, auth, malformed URL).
+///   Surfaced as `Err`.
+///
+/// # No-origin handling
+///
+/// If the template has no `origin` remote configured (local-only test
+/// fixtures, exotic setups), ls-remote fails with a recognizable error.
+/// We treat that as "no advertised ref" (`Ok(None)`) so the resolver
+/// can still serve commits that are already in the template ODB. A
+/// refname input against a local-only template will fall through to
+/// the sha-direct fetch in step 2 and fail with a clear error — which
+/// is the right outcome (you can't resolve `master` against a repo
+/// with no upstream to ask).
+///
+/// # Refname-vs-tag precedence
+///
+/// We query `refs/heads/<input>` first, falling back to a bare
+/// `<input>` query. This is the typical caller intent for
+/// `target_branch`-style inputs: a branch named `v1.0` beats a tag
+/// named `v1.0` when both exist. The bare-`<input>` fallback catches
+/// tags, fully-qualified refnames, and `HEAD`.
+///
+/// # Annotated tag handling
+///
+/// `git ls-remote <url> <tag>` returns the *tag object* sha for
+/// annotated tags. To land the commit the tag points at, we also
+/// query `<input>^{}` which returns the dereferenced commit sha. When
+/// both are reported, we prefer the dereferenced (`^{}`) sha because
+/// that's the commit callers want to check out. Lightweight tags
+/// report only the commit sha (no `^{}` entry), so the same logic
+/// works uniformly.
+fn ls_remote_lookup(template: &Path, input: &str) -> io::Result<Option<String>> {
+    // First try `refs/heads/<input>`. If that matches, we're done — a
+    // branch with this name exists, prefer it over a same-name tag.
+    let heads_pattern = format!("refs/heads/{input}");
+    if let Some(sha) = ls_remote_first_match(template, &heads_pattern)? {
+        return Ok(Some(sha));
+    }
+
+    // Fall back to a bare query: matches tags, fully-qualified
+    // refnames, and HEAD. Also request `<input>^{}` so annotated tags
+    // are resolved to the commit they point at, not the tag object.
+    let deref_pattern = format!("{input}^{{}}");
+    ls_remote_best_match(template, input, &deref_pattern)
+}
+
+/// Run `git ls-remote --exit-code origin <pattern>` and return the
+/// first matching sha, or `Ok(None)` if no refs matched. Errors when
+/// origin is unreachable or unconfigured are mapped to `Ok(None)` so
+/// the caller can fall through to the sha-direct path.
+fn ls_remote_first_match(template: &Path, pattern: &str) -> io::Result<Option<String>> {
+    let (status, stdout) = run_ls_remote(template, &[pattern])?;
+    match status {
+        LsRemoteStatus::Match => Ok(parse_first_ls_remote_sha(&stdout)),
+        LsRemoteStatus::NoMatch | LsRemoteStatus::NoOrigin => Ok(None),
+    }
+}
+
+/// Run `git ls-remote --exit-code origin <input> <deref_pattern>` and
+/// pick the best match: prefer the dereferenced (`^{}`) entry if
+/// present (annotated tags), otherwise the bare match. Same no-origin
+/// handling as [`ls_remote_first_match`].
+fn ls_remote_best_match(
+    template: &Path,
+    input: &str,
+    deref_pattern: &str,
+) -> io::Result<Option<String>> {
+    let (status, stdout) = run_ls_remote(template, &[input, deref_pattern])?;
+    match status {
+        LsRemoteStatus::Match => {
+            // Prefer the `^{}` line (commit sha for annotated tags).
+            // Otherwise fall back to the first matching line.
+            for line in stdout.lines() {
+                if let Some((sha, refname)) = parse_ls_remote_line(line) {
+                    if refname.ends_with("^{}") {
+                        return Ok(Some(sha));
+                    }
+                }
+            }
+            Ok(parse_first_ls_remote_sha(&stdout))
+        }
+        LsRemoteStatus::NoMatch | LsRemoteStatus::NoOrigin => Ok(None),
+    }
+}
+
+/// Result of an `ls-remote --exit-code` invocation.
+enum LsRemoteStatus {
+    /// Exit 0: at least one ref matched.
+    Match,
+    /// Exit 2: no refs matched (with `--exit-code`).
+    NoMatch,
+    /// ls-remote failed with no-origin-configured (typical of
+    /// local-only repos). Treated as `NoMatch` by callers.
+    NoOrigin,
+}
+
+/// Invoke `git ls-remote --exit-code origin <patterns...>` against the
+/// template. Returns the classified status plus stdout (only meaningful
+/// for `Match`). Errors that aren't no-match / no-origin propagate as
+/// `Err`.
+fn run_ls_remote(template: &Path, patterns: &[&str]) -> io::Result<(LsRemoteStatus, String)> {
+    let mut args: Vec<&str> = vec!["ls-remote", "--exit-code", "origin"];
+    args.extend_from_slice(patterns);
+    let output = Command::new("git")
+        .args(&args)
+        .current_dir(template)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match output.status.code() {
+        Some(0) => Ok((LsRemoteStatus::Match, stdout)),
+        Some(2) => Ok((LsRemoteStatus::NoMatch, stdout)),
+        Some(_) => {
+            // Heuristic: classify "no origin configured" as NoOrigin so
+            // local-only templates can still resolve sha inputs. The
+            // exact stderr is git-version-dependent but stable enough
+            // for a substring check; anything else is a real error.
+            if stderr.contains("'origin' does not appear to be a git repository")
+                || stderr.contains("does not appear to be a git repository")
+                || stderr.contains("No such remote")
+            {
+                Ok((LsRemoteStatus::NoOrigin, stdout))
+            } else {
+                Err(io::Error::other(format!(
+                    "git ls-remote --exit-code origin {patterns:?} in {} failed: {}",
+                    template.display(),
+                    stderr.trim()
+                )))
+            }
+        }
+        None => Err(io::Error::other(format!(
+            "git ls-remote --exit-code origin {patterns:?} in {} terminated by signal",
+            template.display()
+        ))),
+    }
+}
+
+/// Parse the first `<sha>\t<refname>` line of ls-remote output and
+/// return the sha. Returns `None` if no line parses (caller-decided
+/// what that means).
+fn parse_first_ls_remote_sha(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find_map(|line| parse_ls_remote_line(line).map(|(sha, _)| sha))
+}
+
+/// Parse one `<sha>\t<refname>` line. Returns `None` for blank /
+/// malformed lines.
+fn parse_ls_remote_line(line: &str) -> Option<(String, String)> {
+    let mut parts = line.splitn(2, '\t');
+    let sha = parts.next()?.trim();
+    let refname = parts.next()?.trim();
+    if sha.is_empty() || refname.is_empty() {
+        return None;
+    }
+    Some((sha.to_string(), refname.to_string()))
 }
 
 /// Fetch `commit` from the retain repo directly into `dest` if the
@@ -829,29 +1096,34 @@ fn try_fetch_retain_only_commit_into(
 /// - [`AllocationClaim::RecycledSlot`]: `dest` already holds a renamed
 ///   slot. If the retain repo serves the commit (retain-only WIP),
 ///   fetch it directly from retain into `dest` and reset. Otherwise
-///   refresh the template from origin if needed, then [`prepare_clone`]
-///   fetches from `template`, resets, and cleans.
+///   resolve `base_commit` against origin via [`resolve_input_to_sha`]
+///   (which lands objects in the template ODB as needed), then
+///   [`prepare_clone`] fetches from `template`, resets, and cleans.
 /// - [`AllocationClaim::FreshClone`]: `dest` is empty; clone fresh
 ///   from `template` (or, if the retain repo has the commit, clone
-///   from template and fetch retained refs), then reset to the commit.
+///   from template and fetch retained refs), then reset to the
+///   resolved sha.
 ///
 /// Retain-handling parity: both arms must consult the retain repo
 /// *before* attempting an origin refresh. The retain repo is the
 /// authoritative store for in-flight commits that the bare upstream
-/// has not yet seen; a `git fetch origin <retain-only-sha>` would
-/// fail and the `unable to read tree` checkout error would follow.
-/// [`ensure_template_has_commit`] therefore handles only origin →
-/// template; the retain step is the caller's responsibility.
+/// has not yet seen; a `git fetch origin <retain-only-sha>` (via
+/// [`resolve_input_to_sha`]) would fail and the `unable to read tree`
+/// checkout error would follow. The resolve helper therefore handles
+/// only origin → template; the retain step is the caller's
+/// responsibility.
 ///
 /// `dest` is exclusively owned by this process for the duration of
 /// this call (via the allocation record written by the claim phase),
 /// so no further locking is needed for the success path. The template
 /// and retain repo are read-only here; concurrent allocators reading
-/// either are safe under git's own per-repo file locking.
+/// either are safe under git's own per-repo file locking. The resolve
+/// helper is itself race-free without locking — see
+/// [`resolve_input_to_sha`].
 ///
 /// Slot-recovery contract: if the `RecycledSlot` finishing pass fails
-/// — whether in the retain-fetch step, the upstream-refresh step
-/// ([`ensure_template_has_commit`]), or [`prepare_clone`] itself —
+/// — whether in the retain-fetch step, the resolve step
+/// ([`resolve_input_to_sha`]), or [`prepare_clone`] itself —
 /// the half-prepared `dest` is renamed back into `clones/` under a
 /// briefly-reacquired pool lock before the error propagates. The
 /// slot is a previously-valid recycled clone whose only fault was a
@@ -872,8 +1144,8 @@ fn materialize_allocation(
             // arm: a retain-only commit (one the bare upstream has not
             // yet learned about, e.g. an in-flight PR artifact pushed
             // via `retain_commits`) must be pulled directly out of
-            // retain into `dest`, because both `ensure_template_has_commit`
-            // (which only fetches from origin) and `prepare_clone`
+            // retain into `dest`, because both `resolve_input_to_sha`
+            // (which only consults origin) and `prepare_clone`
             // (which only fetches from the template) cannot reach
             // such a commit. If retain serves the commit, we skip the
             // template refresh entirely — there is no need to bloat
@@ -889,8 +1161,11 @@ fn materialize_allocation(
                 if try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)? {
                     return reset_to(dest, base_commit);
                 }
-                ensure_template_has_commit(template, base_commit)?;
-                prepare_clone(dest, template, base_commit)
+                // Resolve here, not at the top of materialize_allocation —
+                // otherwise we'd try to resolve retain-only commits against
+                // origin and fail (origin doesn't have them).
+                let resolved = resolve_input_to_sha(template, base_commit)?;
+                prepare_clone(dest, template, &resolved)
             })();
             if let Err(e) = finish {
                 // Re-acquire the pool lock briefly: the slot index
@@ -945,16 +1220,15 @@ fn materialize_allocation(
                 return reset_to(dest, base_commit);
             }
             // No recycled clones and no retain repo hit — clone fresh
-            // from template. Refresh the template from origin first so
-            // commits the bare upstream learned about *after* the pool
-            // was bootstrapped land in the template's object DB before
-            // we clone-and-checkout. Without this, `git checkout
-            // --detach <sha>` below would fail with
-            // `fatal: unable to read tree` for any SHA the template
-            // never fetched.
-            ensure_template_has_commit(template, base_commit)?;
+            // from template. Resolve the caller's input (refname or
+            // sha) against origin first so the resolved sha's objects
+            // are in the template's ODB before we clone-and-checkout.
+            // Without this, `git checkout --detach <sha>` below would
+            // fail with `fatal: unable to read tree` for any sha the
+            // template never fetched.
+            let resolved = resolve_input_to_sha(template, base_commit)?;
             clone_local(template, dest)?;
-            reset_to(dest, base_commit)
+            reset_to(dest, &resolved)
         }
     }
 }
