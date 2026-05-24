@@ -745,19 +745,26 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
 /// Ensure the template has `commit` in its object DB, fetching from
 /// `origin` if needed.
 ///
-/// Called from [`allocate`] before [`materialize_allocation`], to close
-/// the stale-template gap: when the bare upstream advances after the
-/// pool was bootstrapped, `commit` may exist on the bare but not in
-/// the template. Without refreshing, clone-from-template plus
-/// `git checkout --detach <commit>` fails with `unable to read tree`.
+/// Called from [`materialize_allocation`] before any clone or checkout
+/// step, to close the stale-template gap: when the bare upstream
+/// advances after the pool was bootstrapped, `commit` may exist on
+/// the bare but not in the template. Without refreshing,
+/// clone-from-template plus `git checkout --detach <commit>` fails
+/// with `unable to read tree`.
+///
+/// Scope: this helper handles *only* the origin → template refresh.
+/// The retain repo is the caller's responsibility — both
+/// [`AllocationClaim`] arms have their own retain-handling step
+/// (the `FreshClone` retain fast-path; the `RecycledSlot`
+/// retain-fetch-into-dest step) and must take the retain branch
+/// *before* calling this helper so a retain-only commit (one the
+/// bare upstream has not seen yet) never triggers a doomed
+/// `git fetch origin <sha>`.
 ///
 /// Decision tree:
 ///
 /// - Template already has the commit → no-op. The allocator's clone
 ///   or recycled-slot fetch can land it without reaching out.
-/// - Retain repo has the commit → no-op. The fresh-clone path will
-///   take the retain fast path and pull objects directly from the
-///   retain repo; the template doesn't need a refresh.
 /// - Template has no `origin` configured (local-only repos in tests,
 ///   exotic setups) → no-op. We can't fetch from somewhere that
 ///   doesn't exist; the downstream checkout will fail loudly if the
@@ -768,20 +775,8 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
 ///   refuses SHA-direct fetch) and surfaces to the caller as
 ///   `CloneError::Other`, which is retryable by contract — genuine
 ///   transient network blips will recover on a retry.
-fn ensure_template_has_commit(
-    repo_dir: &Path,
-    template: &Path,
-    commit: &str,
-) -> io::Result<()> {
+fn ensure_template_has_commit(template: &Path, commit: &str) -> io::Result<()> {
     if has_commit(template, commit)? {
-        return Ok(());
-    }
-    // Retain repo is checked under the same conditions
-    // `materialize_allocation` checks it: a `FreshClone` path with the
-    // commit in the retain repo bypasses the template entirely, so we
-    // skip the origin refresh in that case.
-    let retain_repo = retain_repo_path(repo_dir);
-    if retain_repo.exists() && has_commit(&retain_repo, commit)? {
         return Ok(());
     }
     // No origin configured → nothing to refresh against. Leave the
@@ -797,15 +792,56 @@ fn ensure_template_has_commit(
     run_git(template, &["fetch", "--no-tags", "origin", commit])
 }
 
+/// Fetch `commit` from the retain repo directly into `dest` if the
+/// retain repo holds it.
+///
+/// Used by the `RecycledSlot` finishing path so a retain-only commit
+/// (one the bare upstream has not yet learned about, e.g. an
+/// in-flight PR artifact pushed via [`retain_commits`]) can be
+/// checked out without first detouring through the template. The
+/// fetch is SHA-direct so it lands the object under `FETCH_HEAD`
+/// without creating any `refs/retained/**` ref in the clone —
+/// [`reset_to`] later pins it as reachable from HEAD.
+///
+/// `Ok(true)` means we successfully fetched the commit;
+/// `Ok(false)` means the retain repo does not have the commit (or
+/// does not exist) and the caller should fall back to the
+/// template-refresh path.
+fn try_fetch_retain_only_commit_into(
+    repo_dir: &Path,
+    dest: &Path,
+    commit: &str,
+) -> io::Result<bool> {
+    let retain_repo = retain_repo_path(repo_dir);
+    if !retain_repo.exists() || !has_commit(&retain_repo, commit)? {
+        return Ok(false);
+    }
+    let retain_repo_str = retain_repo
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path"))?;
+    run_git(dest, &["fetch", "--no-tags", retain_repo_str, commit])?;
+    Ok(true)
+}
+
 /// Lock-free finishing pass for [`allocate`]. Performs whichever git
 /// work the claim phase ([`AllocationClaim`]) deferred:
 ///
 /// - [`AllocationClaim::RecycledSlot`]: `dest` already holds a renamed
-///   slot; [`prepare_clone`] fetches the target commit from `template`
-///   if needed, then resets and cleans.
+///   slot. If the retain repo serves the commit (retain-only WIP),
+///   fetch it directly from retain into `dest` and reset. Otherwise
+///   refresh the template from origin if needed, then [`prepare_clone`]
+///   fetches from `template`, resets, and cleans.
 /// - [`AllocationClaim::FreshClone`]: `dest` is empty; clone fresh
 ///   from `template` (or, if the retain repo has the commit, clone
 ///   from template and fetch retained refs), then reset to the commit.
+///
+/// Retain-handling parity: both arms must consult the retain repo
+/// *before* attempting an origin refresh. The retain repo is the
+/// authoritative store for in-flight commits that the bare upstream
+/// has not yet seen; a `git fetch origin <retain-only-sha>` would
+/// fail and the `unable to read tree` checkout error would follow.
+/// [`ensure_template_has_commit`] therefore handles only origin →
+/// template; the retain step is the caller's responsibility.
 ///
 /// `dest` is exclusively owned by this process for the duration of
 /// this call (via the allocation record written by the claim phase),
@@ -814,8 +850,8 @@ fn ensure_template_has_commit(
 /// either are safe under git's own per-repo file locking.
 ///
 /// Slot-recovery contract: if the `RecycledSlot` finishing pass fails
-/// — whether in the upstream-refresh step
-/// ([`ensure_template_has_commit`]) or in [`prepare_clone`] itself —
+/// — whether in the retain-fetch step, the upstream-refresh step
+/// ([`ensure_template_has_commit`]), or [`prepare_clone`] itself —
 /// the half-prepared `dest` is renamed back into `clones/` under a
 /// briefly-reacquired pool lock before the error propagates. The
 /// slot is a previously-valid recycled clone whose only fault was a
@@ -832,12 +868,30 @@ fn materialize_allocation(
 ) -> io::Result<()> {
     match claim {
         AllocationClaim::RecycledSlot => {
-            // Refresh the template from origin first, *inside* the slot's
-            // failure-handling envelope, so a fetch error doesn't permanently
-            // shrink the pool: the half-claimed slot is restored to
-            // `clones/` exactly the same way `prepare_clone` failures are.
-            let refresh = ensure_template_has_commit(repo_dir, template, base_commit);
-            let finish = refresh.and_then(|()| prepare_clone(dest, template, base_commit));
+            // Check the retain repo first, mirroring the FreshClone
+            // arm: a retain-only commit (one the bare upstream has not
+            // yet learned about, e.g. an in-flight PR artifact pushed
+            // via `retain_commits`) must be pulled directly out of
+            // retain into `dest`, because both `ensure_template_has_commit`
+            // (which only fetches from origin) and `prepare_clone`
+            // (which only fetches from the template) cannot reach
+            // such a commit. If retain serves the commit, we skip the
+            // template refresh entirely — there is no need to bloat
+            // the template with retain-only commits, and the origin
+            // would fail the fetch anyway.
+            //
+            // Whichever path lands the commit, the whole pass runs
+            // *inside* the slot's failure-handling envelope so a fetch
+            // error doesn't permanently shrink the pool: the
+            // half-claimed slot is restored to `clones/` exactly the
+            // same way `prepare_clone` failures are.
+            let finish = (|| -> io::Result<()> {
+                if try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)? {
+                    return reset_to(dest, base_commit);
+                }
+                ensure_template_has_commit(template, base_commit)?;
+                prepare_clone(dest, template, base_commit)
+            })();
             if let Err(e) = finish {
                 // Re-acquire the pool lock briefly: the slot index
                 // assignment must be race-free against concurrent
@@ -898,7 +952,7 @@ fn materialize_allocation(
             // --detach <sha>` below would fail with
             // `fatal: unable to read tree` for any SHA the template
             // never fetched.
-            ensure_template_has_commit(repo_dir, template, base_commit)?;
+            ensure_template_has_commit(template, base_commit)?;
             clone_local(template, dest)?;
             reset_to(dest, base_commit)
         }
