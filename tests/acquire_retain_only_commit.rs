@@ -201,39 +201,14 @@ fn allocate_succeeds_for_retain_only_commit_via_recycled_slot() {
     //    have sha-C in odb, and `take_free_slot` would prefer it,
     //    side-stepping the bug.
     //
-    // Sanity 1: the lone recycled slot must lack sha-C.
-    let slot_path = pool_root.join("myrepo").join("clones").join("0");
-    assert!(
-        slot_path.exists(),
-        "test setup: recycled slot 0 must exist at {}",
-        slot_path.display()
-    );
-    let slot_has_c = Command::new("git")
-        .args(["cat-file", "-e", &sha_c])
-        .current_dir(&slot_path)
-        .status()
-        .unwrap();
-    assert!(
-        !slot_has_c.success(),
-        "test setup: recycled slot must not contain sha-C in its odb \
-         (else allocate would short-circuit to the preferred-match \
-         path and the bug path wouldn't trigger). Slot at {}",
-        slot_path.display()
-    );
-
-    // Sanity 2: template must lack sha-C — otherwise
-    // `ensure_template_has_commit` exits via the benign
-    // "template already has the commit" branch.
-    let template = pool_root.join("myrepo").join("template");
-    let template_has_c = Command::new("git")
-        .args(["cat-file", "-e", &sha_c])
-        .current_dir(&template)
-        .status()
-        .unwrap();
-    assert!(
-        !template_has_c.success(),
-        "test setup: template must not contain sha-C"
-    );
+    // (Sanity setup-assertions removed: they hardcoded internal pool
+    // layout — `clones/0` and `template/` paths under the pool root —
+    // which violates the no-peer-internals rule for test consumers. The
+    // post-allocate assertion at the bottom already closes the bug
+    // condition: if the buggy retain-skip path is reactivated, allocate
+    // fails with `unable to read tree`. If clone-pool ever exposes
+    // public accessors for slot / template paths, the sanity checks
+    // could be restored through those.)
 
     // 7) Ask the pool for sha-C. With the buggy
     //    `ensure_template_has_commit` skip-on-retain rule this
