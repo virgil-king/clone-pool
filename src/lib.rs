@@ -836,14 +836,26 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
         return Ok(sha);
     }
 
-    // Step 2: not an advertised refname. Treat `input` as a sha.
-    if has_commit(template, input)? {
+    // Step 2: not advertised by origin. Canonicalize `input` against
+    // the template's own ODB. `rev-parse --verify <input>^{commit}`
+    // accepts shas (full or abbreviated), local refnames cached in the
+    // template (e.g. `refs/heads/feat/x` left behind by an older
+    // bootstrap), `HEAD~N`, and so on — and crucially returns the
+    // resolved *commit sha*, never the input string. Returning the
+    // input string would break `reset_to(dest, refname)` because the
+    // dest clone (cloned from the local template) does not carry
+    // `refs/heads/*` from the source.
+    if let Ok(sha) = git_output(
+        template,
+        &["rev-parse", "--verify", &format!("{input}^{{commit}}")],
+    ) {
         debug!(
             target: "clone_pool::resolve",
             input = %input,
-            "template ODB already has sha (treated as sha; no fetch needed)"
+            sha = %sha,
+            "resolve_input_to_sha: canonicalized locally without fetch"
         );
-        return Ok(input.to_string());
+        return Ok(sha);
     }
 
     // Sha not in template ODB. Try sha-direct fetch from origin.
@@ -876,8 +888,19 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
              not present in template ODB; sha-direct fetch failed: {e}"
         )));
     }
-    if has_commit(template, input)? {
-        Ok(input.to_string())
+    // Canonicalize again after the fetch. Same rationale as step 2:
+    // return the resolved commit sha, not the input string.
+    if let Ok(sha) = git_output(
+        template,
+        &["rev-parse", "--verify", &format!("{input}^{{commit}}")],
+    ) {
+        debug!(
+            target: "clone_pool::resolve",
+            input = %input,
+            sha = %sha,
+            "resolve_input_to_sha: canonicalized after sha-direct fetch"
+        );
+        Ok(sha)
     } else {
         warn!(
             target: "clone_pool::resolve",
@@ -1001,7 +1024,26 @@ enum LsRemoteStatus {
 /// template. Returns the classified status plus stdout (only meaningful
 /// for `Match`). Errors that aren't no-match / no-origin propagate as
 /// `Err`.
+///
+/// # No-origin detection
+///
+/// Before invoking ls-remote we probe `git config --get
+/// remote.origin.url`. Exit 0 = origin configured; non-zero = unset.
+/// `git config`'s exit code is git's stable API for this — locale-
+/// independent and version-independent — so we never have to parse
+/// ls-remote's stderr to classify the "no origin" case. The
+/// post-ls-remote dispatch is then purely exit-code based:
+/// 0 → `Match`, 2 → `NoMatch`, anything else → `Err`.
 fn run_ls_remote(template: &Path, patterns: &[&str]) -> io::Result<(LsRemoteStatus, String)> {
+    // Probe origin config first. Exit code is git's API for this query;
+    // no stderr inspection. If origin is not configured (local-only
+    // templates, exotic setups), short-circuit to `NoOrigin` so the
+    // resolver can still serve commits already present in the template
+    // ODB.
+    if git_output(template, &["config", "--get", "remote.origin.url"]).is_err() {
+        return Ok((LsRemoteStatus::NoOrigin, String::new()));
+    }
+
     let mut args: Vec<&str> = vec!["ls-remote", "--exit-code", "origin"];
     args.extend_from_slice(patterns);
     let output = Command::new("git")
@@ -1009,27 +1051,20 @@ fn run_ls_remote(template: &Path, patterns: &[&str]) -> io::Result<(LsRemoteStat
         .current_dir(template)
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr);
     match output.status.code() {
         Some(0) => Ok((LsRemoteStatus::Match, stdout)),
         Some(2) => Ok((LsRemoteStatus::NoMatch, stdout)),
         Some(_) => {
-            // Heuristic: classify "no origin configured" as NoOrigin so
-            // local-only templates can still resolve sha inputs. The
-            // exact stderr is git-version-dependent but stable enough
-            // for a substring check; anything else is a real error.
-            if stderr.contains("'origin' does not appear to be a git repository")
-                || stderr.contains("does not appear to be a git repository")
-                || stderr.contains("No such remote")
-            {
-                Ok((LsRemoteStatus::NoOrigin, stdout))
-            } else {
-                Err(io::Error::other(format!(
-                    "git ls-remote --exit-code origin {patterns:?} in {} failed: {}",
-                    template.display(),
-                    stderr.trim()
-                )))
-            }
+            // Origin is configured (we probed above) but the command
+            // failed for another reason — transport error, auth, bad
+            // URL, etc. Surface as a real error; do not classify by
+            // stderr substrings.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(io::Error::other(format!(
+                "git ls-remote --exit-code origin {patterns:?} in {} failed: {}",
+                template.display(),
+                stderr.trim()
+            )))
         }
         None => Err(io::Error::other(format!(
             "git ls-remote --exit-code origin {patterns:?} in {} terminated by signal",

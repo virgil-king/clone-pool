@@ -536,3 +536,93 @@ fn refname_input_with_dirty_local_state_in_template_succeeds() {
     );
     drop(clone);
 }
+
+// ---- 13. fetch_does_not_write_FETCH_HEAD ----------------------------
+
+/// Load-bearing race-immunity property of Shape A: every fetch the
+/// resolver issues passes `--no-write-fetch-head`, so a concurrent
+/// allocator running its own fetch in the same template cannot
+/// clobber this one's FETCH_HEAD and read a wrong sha later. The
+/// existing concurrent_* tests cover end-to-end correctness but they
+/// don't actually inspect FETCH_HEAD, so a future regression that
+/// dropped `--no-write-fetch-head` would still let those tests pass
+/// in the (overwhelmingly common) case where both fetches happen to
+/// land the same sha by coincidence of timing.
+///
+/// This test pins the property directly: snapshot FETCH_HEAD before
+/// the resolver fetches, drive a fetch via the resolver (by
+/// allocating against a sha that origin has but the template
+/// doesn't), and assert FETCH_HEAD did not change.
+#[test]
+#[allow(non_snake_case)]
+fn fetch_does_not_write_FETCH_HEAD() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    // Advance the bare to sha_b so the resolver has to actually fetch
+    // (otherwise it short-circuits on "already in template ODB" and
+    // FETCH_HEAD trivially doesn't change).
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "fetch-head probe\n");
+    assert_ne!(sha_a, sha_b);
+
+    // Snapshot the template's FETCH_HEAD state immediately before
+    // driving the resolver. The shallow clone done by init may have
+    // produced a FETCH_HEAD; capture mtime + size so we can detect any
+    // write the resolver performs.
+    let template = template_dir(&pool_root, "myrepo");
+    let fetch_head = template.join(".git").join("FETCH_HEAD");
+    let existed_before = fetch_head.exists();
+    let baseline_mtime = if existed_before {
+        Some(std::fs::metadata(&fetch_head).unwrap().modified().unwrap())
+    } else {
+        None
+    };
+    let baseline_size = if existed_before {
+        Some(std::fs::metadata(&fetch_head).unwrap().len())
+    } else {
+        None
+    };
+
+    // Drive a sha-direct fetch: input is a sha the template has never
+    // seen, so the resolver must hit origin. `--no-write-fetch-head`
+    // means FETCH_HEAD stays put.
+    let dest = tmp.path().join("clone-probe");
+    let clone = pool
+        .allocate(&dest, &sha_b)
+        .expect("allocate must succeed via sha-direct fetch");
+    let head = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(head, sha_b);
+
+    // Assertion: FETCH_HEAD presence and contents are unchanged.
+    let exists_after = fetch_head.exists();
+    if existed_before {
+        assert!(
+            exists_after,
+            "FETCH_HEAD existed before the fetch but is gone after; \
+             something other than --no-write-fetch-head touched it"
+        );
+        let post_mtime = std::fs::metadata(&fetch_head).unwrap().modified().unwrap();
+        let post_size = std::fs::metadata(&fetch_head).unwrap().len();
+        assert_eq!(
+            baseline_mtime.unwrap(),
+            post_mtime,
+            "FETCH_HEAD mtime changed; --no-write-fetch-head not effective"
+        );
+        assert_eq!(
+            baseline_size.unwrap(),
+            post_size,
+            "FETCH_HEAD size changed; --no-write-fetch-head not effective"
+        );
+    } else {
+        assert!(
+            !exists_after,
+            "FETCH_HEAD was created at {} despite --no-write-fetch-head",
+            fetch_head.display()
+        );
+    }
+
+    drop(clone);
+}
