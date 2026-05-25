@@ -114,8 +114,15 @@ impl PoolLock {
     /// Acquire the pool lock for `repo_dir`. Blocks until available.
     /// Creates the directory and `lock` file if needed.
     fn acquire(repo_dir: &Path) -> io::Result<Self> {
+        debug!(
+            target: "clone_pool::lock",
+            repo_dir = %repo_dir.display(),
+            "PoolLock: acquiring flock"
+        );
         std::fs::create_dir_all(repo_dir)?;
-        Self::acquire_file(&lock_path(repo_dir))
+        let lock = Self::acquire_file(&lock_path(repo_dir))?;
+        debug!(target: "clone_pool::lock", "PoolLock: flock acquired");
+        Ok(lock)
     }
 
     /// Acquire the retain-repo lock for `repo_dir`. Blocks until
@@ -123,12 +130,21 @@ impl PoolLock {
     /// needed. Held only across local structural mutations of the
     /// retain repo — never across network I/O.
     fn acquire_retain(repo_dir: &Path) -> io::Result<Self> {
+        debug!(
+            target: "clone_pool::lock",
+            repo_dir = %repo_dir.display(),
+            "PoolLock: acquiring retain flock"
+        );
         std::fs::create_dir_all(repo_dir)?;
-        Self::acquire_file(&retain_lock_path(repo_dir))
+        let lock = Self::acquire_file(&retain_lock_path(repo_dir))?;
+        debug!(target: "clone_pool::lock", "PoolLock: retain flock acquired");
+        Ok(lock)
     }
 
     /// Open (creating if needed) `lock_file` and take an exclusive
-    /// advisory `flock`, blocking until granted.
+    /// advisory `flock`, blocking until granted. Emits a `warn!` if the
+    /// blocking `flock(2)` call takes longer than the warn-threshold so
+    /// an operator scanning the log can spot a stuck lock.
     fn acquire_file(lock_file: &Path) -> io::Result<Self> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -136,10 +152,31 @@ impl PoolLock {
             .write(true)
             .truncate(false)
             .open(lock_file)?;
+        // `flock(LOCK_EX)` blocks indefinitely; we can't time it from the
+        // outside without spawning a thread. Monotonic-clock around the
+        // call so a slow lock acquisition leaves a visible breadcrumb
+        // after the fact rather than disappearing into a silent park.
+        let start = std::time::Instant::now();
         // SAFETY: `file` owns the fd for the call's duration.
         let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if ret != 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            warn!(
+                target: "clone_pool::lock",
+                lock_file = %lock_file.display(),
+                error = %err,
+                "PoolLock: flock failed"
+            );
+            return Err(err);
+        }
+        let elapsed = start.elapsed();
+        if elapsed.as_secs() >= 5 {
+            warn!(
+                target: "clone_pool::lock",
+                lock_file = %lock_file.display(),
+                elapsed_secs = elapsed.as_secs(),
+                "PoolLock: flock acquisition was slow"
+            );
         }
         Ok(Self { _file: file })
     }
@@ -392,12 +429,20 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
     if output.status.code() == Some(1) {
         return Ok(false);
     }
-    Err(io::Error::other(format!(
+    let err = io::Error::other(format!(
         "git cat-file -e {commit} in {} failed: status={:?} stderr={}",
         dir.display(),
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
-    )))
+    ));
+    warn!(
+        target: "clone_pool::has_commit",
+        dir = %dir.display(),
+        commit = %commit,
+        error = %err,
+        "has_commit: probe failed (not exit-1)"
+    );
+    Err(err)
 }
 
 /// Resolve a ref (branch name, tag, `HEAD`, full or abbreviated SHA,
@@ -486,14 +531,58 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
 /// Reset a clone to a clean state at a specific commit, then clean untracked files.
 fn reset_to(dir: &Path, commit: impl AsRef<str>) -> io::Result<()> {
     let commit = commit.as_ref();
-    run_git(dir, &["checkout", "--detach", commit])?;
-    run_git(dir, &["reset", "--hard", commit])?;
-    run_git(dir, &["clean", "-fdx"])?;
+    debug!(
+        target: "clone_pool::reset_to",
+        dir = %dir.display(),
+        commit = %commit,
+        "reset_to: entry"
+    );
+    if let Err(e) = run_git(dir, &["checkout", "--detach", commit]) {
+        warn!(
+            target: "clone_pool::reset_to",
+            dir = %dir.display(),
+            commit = %commit,
+            error = %e,
+            "reset_to: checkout failed"
+        );
+        return Err(e);
+    }
+    if let Err(e) = run_git(dir, &["reset", "--hard", commit]) {
+        warn!(
+            target: "clone_pool::reset_to",
+            dir = %dir.display(),
+            commit = %commit,
+            error = %e,
+            "reset_to: reset --hard failed"
+        );
+        return Err(e);
+    }
+    if let Err(e) = run_git(dir, &["clean", "-fdx"]) {
+        warn!(
+            target: "clone_pool::reset_to",
+            dir = %dir.display(),
+            error = %e,
+            "reset_to: clean -fdx failed"
+        );
+        return Err(e);
+    }
     Ok(())
 }
 
 /// Local clone from `source` to `dest`.
+#[tracing::instrument(
+    level = "info",
+    name = "clone_local",
+    skip(source, dest),
+    fields(source = %source.display(), dest = %dest.display())
+)]
 fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
+    info!(
+        target: "clone_pool::clone_local",
+        source = %source.display(),
+        dest = %dest.display(),
+        "clone_local: entry"
+    );
     let output = Command::new("git")
         .args(["clone"])
         .arg(source)
@@ -501,8 +590,17 @@ fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(io::Error::other(format!("git clone failed: {}", stderr)));
+        let err = io::Error::other(format!("git clone failed: {}", stderr));
+        warn!(
+            target: "clone_pool::clone_local",
+            source = %source.display(),
+            dest = %dest.display(),
+            error = %err,
+            "clone_local: failed"
+        );
+        return Err(err);
     }
+    info!(target: "clone_pool::clone_local", "clone_local: completed");
     Ok(())
 }
 
@@ -670,9 +768,26 @@ enum AllocationClaim {
 /// owned by this process (via the record reservation) and the record
 /// file is keyed by `slot_id_for(dest)`, so its removal cannot affect
 /// any concurrent allocator's record.
+#[tracing::instrument(
+    level = "info",
+    name = "allocate",
+    skip(repo_dir, dest, base_commit),
+    fields(
+        repo_dir = %repo_dir.display(),
+        dest = %dest.display(),
+        base_commit = %base_commit.as_ref(),
+    )
+)]
 fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Result<(), CloneError> {
     let base_commit = base_commit.as_ref();
     let template = template_dir(repo_dir);
+    info!(
+        target: "clone_pool::allocate",
+        repo_dir = %repo_dir.display(),
+        dest = %dest.display(),
+        base_commit = %base_commit,
+        "allocate: entry"
+    );
 
     // ----------------------------------------------------------------
     // Phase 1: lock-protected claim.
@@ -683,8 +798,13 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
     // we'll fresh-clone. The lock is dropped when this block returns —
     // before any slow git work runs.
     // ----------------------------------------------------------------
+    debug!(target: "clone_pool::allocate", "allocate: acquiring pool lock");
     let claim_result: Result<AllocationClaim, CloneError> = (|| {
         let _lock = PoolLock::acquire(repo_dir)?;
+        debug!(
+            target: "clone_pool::allocate",
+            "allocate: pool lock held; entering claim phase"
+        );
         if read_pool_anchor(repo_dir)?.is_none() {
             let head = resolve_commit(&template, "HEAD")?;
             write_pool_anchor(repo_dir, &head)?;
@@ -706,10 +826,23 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
                 // visible to a concurrent `take_free_slot` scan. We can
                 // safely drop the lock and finish prepping `dest`
                 // out-of-band.
+                debug!(
+                    target: "clone_pool::allocate",
+                    slot_path = %slot_path.display(),
+                    recycled = true,
+                    "allocate: claim resolved (recycled slot)"
+                );
                 std::fs::rename(&slot_path, dest)?;
                 Ok(AllocationClaim::RecycledSlot)
             }
-            None => Ok(AllocationClaim::FreshClone),
+            None => {
+                debug!(
+                    target: "clone_pool::allocate",
+                    recycled = false,
+                    "allocate: claim resolved (fresh clone)"
+                );
+                Ok(AllocationClaim::FreshClone)
+            }
         }
     })();
     let claim = match claim_result {
@@ -720,6 +853,11 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
             // drop it best-effort, and remove `dest` in case a partial
             // rename somehow left a directory (which shouldn't happen
             // but the call is cheap).
+            warn!(
+                target: "clone_pool::allocate",
+                error = ?e,
+                "allocate: failed in claim phase"
+            );
             let _ = std::fs::remove_dir_all(dest);
             remove_allocation_record(repo_dir, dest);
             return Err(e);
@@ -734,12 +872,25 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
     // Concurrent allocators with overlapping lifetimes can run their
     // own Phase 2 work in parallel with ours.
     // ----------------------------------------------------------------
+    debug!(
+        target: "clone_pool::allocate",
+        "allocate: entering lock-free finishing phase"
+    );
     let materialize_result = materialize_allocation(&template, repo_dir, dest, base_commit, &claim);
     if let Err(e) = materialize_result {
+        warn!(
+            target: "clone_pool::allocate",
+            error = ?e,
+            "allocate: failed in materialization phase"
+        );
         let _ = std::fs::remove_dir_all(dest);
         remove_allocation_record(repo_dir, dest);
         return Err(e.into());
     }
+    info!(
+        target: "clone_pool::allocate",
+        "allocate: materialization complete"
+    );
     Ok(())
 }
 
@@ -1114,14 +1265,65 @@ fn try_fetch_retain_only_commit_into(
     dest: &Path,
     commit: &str,
 ) -> io::Result<bool> {
+    debug!(
+        target: "clone_pool::retain_fetch",
+        commit = %commit,
+        "try_fetch_retain_only: entry"
+    );
     let retain_repo = retain_repo_path(repo_dir);
-    if !retain_repo.exists() || !has_commit(&retain_repo, commit)? {
+    if !retain_repo.exists() {
+        debug!(
+            target: "clone_pool::retain_fetch",
+            retain_repo = %retain_repo.display(),
+            "try_fetch_retain_only: retain repo absent; returning false"
+        );
+        debug!(
+            target: "clone_pool::retain_fetch",
+            success = false,
+            "try_fetch_retain_only: completed"
+        );
+        return Ok(false);
+    }
+    debug!(
+        target: "clone_pool::retain_fetch",
+        "try_fetch_retain_only: retain repo exists; checking has_commit"
+    );
+    if !has_commit(&retain_repo, commit)? {
+        debug!(
+            target: "clone_pool::retain_fetch",
+            commit = %commit,
+            "try_fetch_retain_only: retain repo lacks commit; returning false"
+        );
+        debug!(
+            target: "clone_pool::retain_fetch",
+            success = false,
+            "try_fetch_retain_only: completed"
+        );
         return Ok(false);
     }
     let retain_repo_str = retain_repo
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path"))?;
-    run_git(dest, &["fetch", "--no-tags", retain_repo_str, commit])?;
+    debug!(
+        target: "clone_pool::retain_fetch",
+        commit = %commit,
+        retain_repo = %retain_repo.display(),
+        "try_fetch_retain_only: fetching commit from retain into dest"
+    );
+    if let Err(e) = run_git(dest, &["fetch", "--no-tags", retain_repo_str, commit]) {
+        warn!(
+            target: "clone_pool::retain_fetch",
+            commit = %commit,
+            error = %e,
+            "try_fetch_retain_only: git fetch failed"
+        );
+        return Err(e);
+    }
+    debug!(
+        target: "clone_pool::retain_fetch",
+        success = true,
+        "try_fetch_retain_only: completed"
+    );
     Ok(true)
 }
 
@@ -1166,6 +1368,12 @@ fn try_fetch_retain_only_commit_into(
 /// pool by one slot on every transient hiccup. `FreshClone` failures,
 /// by contrast, leave an unrecoverable partial directory and fall
 /// through to the wrapper's `remove_dir_all`.
+#[tracing::instrument(
+    level = "info",
+    name = "materialize_allocation",
+    skip(template, repo_dir, dest, base_commit, claim),
+    fields(dest = %dest.display())
+)]
 fn materialize_allocation(
     template: &Path,
     repo_dir: &Path,
@@ -1173,6 +1381,17 @@ fn materialize_allocation(
     base_commit: &str,
     claim: &AllocationClaim,
 ) -> io::Result<()> {
+    let claim_kind: &str = match claim {
+        AllocationClaim::RecycledSlot => "RecycledSlot",
+        AllocationClaim::FreshClone => "FreshClone",
+    };
+    info!(
+        target: "clone_pool::materialize",
+        claim = %claim_kind,
+        base_commit = %base_commit,
+        dest = %dest.display(),
+        "materialize_allocation: entry"
+    );
     match claim {
         AllocationClaim::RecycledSlot => {
             // Check the retain repo first, mirroring the FreshClone
@@ -1193,16 +1412,40 @@ fn materialize_allocation(
             // half-claimed slot is restored to `clones/` exactly the
             // same way `prepare_clone` failures are.
             let finish = (|| -> io::Result<()> {
+                debug!(
+                    target: "clone_pool::materialize",
+                    "materialize: RecycledSlot - probing retain"
+                );
                 if try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)? {
+                    info!(
+                        target: "clone_pool::materialize",
+                        sha = %base_commit,
+                        "materialize: retain-fast-path hit; staging from retain"
+                    );
                     return reset_to(dest, base_commit);
                 }
                 // Resolve here, not at the top of materialize_allocation —
                 // otherwise we'd try to resolve retain-only commits against
                 // origin and fail (origin doesn't have them).
+                debug!(
+                    target: "clone_pool::materialize",
+                    input = %base_commit,
+                    "materialize: retain miss; calling resolve_input_to_sha"
+                );
                 let resolved = resolve_input_to_sha(template, base_commit)?;
+                debug!(
+                    target: "clone_pool::materialize",
+                    resolved_sha = %resolved,
+                    "materialize: prepare_clone"
+                );
                 prepare_clone(dest, template, &resolved)
             })();
             if let Err(e) = finish {
+                warn!(
+                    target: "clone_pool::materialize",
+                    error = ?e,
+                    "materialize: RecycledSlot finishing failed; restoring slot"
+                );
                 // Re-acquire the pool lock briefly: the slot index
                 // assignment must be race-free against concurrent
                 // allocators' `take_free_slot` / `next_slot_index`.
@@ -1216,6 +1459,12 @@ fn materialize_allocation(
                     // wrapper's `remove_dir_all` to avoid leaking a
                     // half-prepared dest. Annotate the original error
                     // so the operator sees both causes.
+                    warn!(
+                        target: "clone_pool::materialize",
+                        restored = %restored.display(),
+                        rename_error = %rename_err,
+                        "materialize: slot restoration rename also failed"
+                    );
                     return Err(io::Error::other(format!(
                         "{e}; additionally failed to restore slot to {}: {rename_err}",
                         restored.display()
@@ -1234,7 +1483,16 @@ fn materialize_allocation(
             // `clone_local + reset_to` which fails with "fatal: reference
             // is not a tree" for a SHA that doesn't exist in the template.
             let retain_repo = retain_repo_path(repo_dir);
+            debug!(
+                target: "clone_pool::materialize",
+                "materialize: FreshClone - probing retain"
+            );
             if retain_repo.exists() && has_commit(&retain_repo, base_commit)? {
+                info!(
+                    target: "clone_pool::materialize",
+                    sha = %base_commit,
+                    "materialize: retain-fast-path used (FreshClone)"
+                );
                 clone_local(template, dest)?;
                 let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
@@ -1261,21 +1519,67 @@ fn materialize_allocation(
             // Without this, `git checkout --detach <sha>` below would
             // fail with `fatal: unable to read tree` for any sha the
             // template never fetched.
+            debug!(
+                target: "clone_pool::materialize",
+                input = %base_commit,
+                "materialize: FreshClone - resolving and cloning from template"
+            );
             let resolved = resolve_input_to_sha(template, base_commit)?;
             clone_local(template, dest)?;
-            reset_to(dest, &resolved)
+            debug!(
+                target: "clone_pool::materialize",
+                resolved_sha = %resolved,
+                "materialize: reset_to (FreshClone)"
+            );
+            let res = reset_to(dest, &resolved);
+            if res.is_ok() {
+                debug!(
+                    target: "clone_pool::materialize",
+                    resolved_sha = %resolved,
+                    "materialize: reset_to completed"
+                );
+            }
+            res
         }
     }
 }
 
 /// Fetch missing commit and reset. Used after moving a recycled clone to dest.
 fn prepare_clone(dest: &Path, template: &Path, base_commit: &str) -> io::Result<()> {
-    if !has_commit(dest, base_commit)? {
+    debug!(
+        target: "clone_pool::prepare_clone",
+        dest = %dest.display(),
+        template = %template.display(),
+        base_commit = %base_commit,
+        "prepare_clone: entry"
+    );
+    let has = has_commit(dest, base_commit)?;
+    debug!(
+        target: "clone_pool::prepare_clone",
+        has = has,
+        "prepare_clone: probe complete"
+    );
+    if !has {
         let template_str = template
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
-        run_git(dest, &["fetch", template_str])?;
+        debug!(
+            target: "clone_pool::prepare_clone",
+            "prepare_clone: fetching from template"
+        );
+        if let Err(e) = run_git(dest, &["fetch", template_str]) {
+            warn!(
+                target: "clone_pool::prepare_clone",
+                error = %e,
+                "prepare_clone: fetch from template failed"
+            );
+            return Err(e);
+        }
     }
+    debug!(
+        target: "clone_pool::prepare_clone",
+        "prepare_clone: reset_to"
+    );
     reset_to(dest, base_commit)
 }
 
