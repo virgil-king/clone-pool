@@ -2610,6 +2610,23 @@ impl RepoPool {
             .map_err(CloneError::from)
     }
 
+    /// Returns `Ok(true)` iff the pool's retain repo holds the object
+    /// for `commit`. Pure read; takes no locks; creates no refs;
+    /// mutates nothing. Returns `Ok(false)` if the retain repo does
+    /// not exist (no commit has ever been retained for this pool).
+    ///
+    /// Use when a caller needs to test retain reachability without
+    /// performing the side-effectful fetch [`Self::stage_retained_commit`]
+    /// would do (e.g. council's `validate_starting_refs` checking that
+    /// a manager-supplied sha is known before accepting it).
+    pub fn retain_has_commit(&self, commit: &Sha) -> Result<bool, CloneError> {
+        let retain_repo = retain_repo_path(&self.root);
+        if !retain_repo.exists() {
+            return Ok(false);
+        }
+        has_commit(&retain_repo, commit.as_str()).map_err(CloneError::from)
+    }
+
     /// GitHub-style pre-merge check: snapshot upstream's current SHA for
     /// `target_branch` and report whether `sha` would land as a fast-
     /// forward. `sha` must be reachable from the retain repo (typically
