@@ -140,14 +140,6 @@ fn advance_bare_one_commit(bare: &Path, parent_sha: &str, blob_contents: &str) -
     new_sha
 }
 
-/// Return the path to the pool's template directory for `repo_name`.
-/// Used by tests that need to peek at template-internal state (e.g.
-/// FETCH_HEAD presence, reflog) for race-immunity assertions. The
-/// pool's on-disk layout is otherwise treated as opaque.
-fn template_dir(pool_root: &Path, repo_name: &str) -> PathBuf {
-    pool_root.join(repo_name).join("template")
-}
-
 // ---- 1. refname_with_up_to_date_local_ref_returns_origin_sha --------
 
 /// Happy path: pool initialized at sha-A, bare unchanged. Allocate
@@ -191,7 +183,7 @@ fn sha_input_already_in_template_no_fetch() {
 
     // Snapshot the template's FETCH_HEAD state (file may or may not
     // exist after init; either way, capture the baseline).
-    let template = template_dir(&pool_root, "myrepo");
+    let template = pool.template_path();
     let fetch_head = template.join("FETCH_HEAD");
     let baseline_mtime = fetch_head
         .metadata()
@@ -513,7 +505,7 @@ fn refname_input_with_dirty_local_state_in_template_succeeds() {
 
     // Pollute the template with junk local refs that *could* fool a
     // local-only resolver into returning sha-A.
-    let template = template_dir(&pool_root, "myrepo");
+    let template = pool.template_path();
     // Stale junk branch at sha-A.
     run_git(&template, &["update-ref", "refs/heads/junk", &sha_a]);
     // Stale "remote tracking" ref at sha-A (mimicking a fetch that
@@ -572,7 +564,7 @@ fn fetch_does_not_write_FETCH_HEAD() {
     // driving the resolver. The shallow clone done by init may have
     // produced a FETCH_HEAD; capture mtime + size so we can detect any
     // write the resolver performs.
-    let template = template_dir(&pool_root, "myrepo");
+    let template = pool.template_path();
     let fetch_head = template.join(".git").join("FETCH_HEAD");
     let existed_before = fetch_head.exists();
     let baseline_mtime = if existed_before {

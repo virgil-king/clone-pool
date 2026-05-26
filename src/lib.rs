@@ -2737,6 +2737,14 @@ impl RepoPool {
             .unwrap_or_default()
     }
 
+    /// Path to this repo's pool template directory. The template is
+    /// the local shallow clone of the upstream that fresh allocations
+    /// clone from. Useful for diagnostics and test fixtures that need
+    /// to observe template state without peering at pool layout.
+    pub fn template_path(&self) -> PathBuf {
+        template_dir(&self.root)
+    }
+
     /// True iff the repo has been initialized (template exists).
     pub fn is_initialized(&self) -> bool {
         template_dir(&self.root).exists()

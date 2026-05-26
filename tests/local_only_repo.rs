@@ -25,11 +25,11 @@ fn run_git(dir: &std::path::Path, args: &[&str]) {
 /// Returns (pool_root, repo_name) for opening with `Pool::open`.
 fn init_local_only_template() -> (tempfile::TempDir, String) {
     let tmp = tempdir().unwrap();
-    let pool_root = tmp.path();
     let name = "local-only";
 
-    // Use the umbrella layout directly: <pool>/<name>/template/
-    let template = pool_root.join(name).join("template");
+    // Use the pool's typed template-path accessor instead of peering at
+    // the on-disk layout.
+    let template = Pool::open(tmp.path()).repo(name).template_path();
     std::fs::create_dir_all(&template).unwrap();
     run_git(&template, &["init"]);
     run_git(&template, &["config", "user.email", "test@example.com"]);
