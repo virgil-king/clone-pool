@@ -1416,13 +1416,34 @@ fn materialize_allocation(
                     target: "clone_pool::materialize",
                     "materialize: RecycledSlot - probing retain"
                 );
-                if try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)? {
-                    info!(
-                        target: "clone_pool::materialize",
-                        sha = %base_commit,
-                        "materialize: retain-fast-path hit; staging from retain"
-                    );
-                    return reset_to(dest, base_commit);
+                // Speculative retain probe: if the retain repo serves
+                // the commit, we use the retain fast-path. Any other
+                // result — probe `Err` *or* `Ok(false)` — falls
+                // through to the regular template path. The retain
+                // probe is an optimization, never a precondition: a
+                // probe failure (e.g. `git cat-file -e master`
+                // against `retained.git` exiting 128 because the
+                // retain repo carries only `refs/retained/**`) must
+                // not abort the whole allocate.
+                match try_fetch_retain_only_commit_into(repo_dir, dest, base_commit) {
+                    Ok(true) => {
+                        info!(
+                            target: "clone_pool::materialize",
+                            sha = %base_commit,
+                            "materialize: retain-fast-path hit; staging from retain"
+                        );
+                        return reset_to(dest, base_commit);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        debug!(
+                            target: "clone_pool::materialize",
+                            input = %base_commit,
+                            error = %e,
+                            "materialize: RecycledSlot retain probe failed; \
+                             falling through to template path (best-effort)"
+                        );
+                    }
                 }
                 // Resolve here, not at the top of materialize_allocation —
                 // otherwise we'd try to resolve retain-only commits against
@@ -1487,7 +1508,31 @@ fn materialize_allocation(
                 target: "clone_pool::materialize",
                 "materialize: FreshClone - probing retain"
             );
-            if retain_repo.exists() && has_commit(&retain_repo, base_commit)? {
+            // Speculative retain probe: only take the retain fast-path
+            // when `has_commit` definitively says yes. Any other
+            // outcome — probe `Err` *or* `Ok(false)` — falls through
+            // to the regular template clone. The retain probe is an
+            // optimization, never a precondition: when `base_commit`
+            // is a refname like `"master"`, `git cat-file -e master`
+            // against `retained.git` exits 128 because retain only
+            // carries `refs/retained/**` refs. That `Err` is logged
+            // and treated as "fall through", not as a fatal env
+            // error.
+            let retain_hit = retain_repo.exists()
+                && match has_commit(&retain_repo, base_commit) {
+                    Ok(hit) => hit,
+                    Err(e) => {
+                        debug!(
+                            target: "clone_pool::materialize",
+                            input = %base_commit,
+                            error = %e,
+                            "materialize: FreshClone retain probe failed; \
+                             falling through to template path (best-effort)"
+                        );
+                        false
+                    }
+                };
+            if retain_hit {
                 info!(
                     target: "clone_pool::materialize",
                     sha = %base_commit,
