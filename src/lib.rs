@@ -1610,9 +1610,31 @@ fn prepare_clone(dest: &Path, template: &Path, base_commit: &str) -> io::Result<
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
         debug!(
             target: "clone_pool::prepare_clone",
-            "prepare_clone: fetching from template"
+            sha = %base_commit,
+            "prepare_clone: sha-direct fetching from template"
         );
-        if let Err(e) = run_git(dest, &["fetch", template_str]) {
+        // Sha-direct fetch: pull EXACTLY the requested commit, not
+        // whatever template's HEAD/master happens to point at.
+        // Template's local refs can lag origin — `resolve_input_to_sha`
+        // deepens template's ODB via `--no-write-fetch-head` fetches
+        // that deliberately do not update `refs/heads/*`, so the same
+        // sha can be in template's ODB but not at any of template's
+        // refs. A bare `git fetch <template>` would follow template's
+        // HEAD-branch tip and miss the resolved sha entirely; the
+        // subsequent `reset_to` would then fail with "fatal: reference
+        // is not a tree". A sha-direct fetch works against local-path
+        // sources without needing `uploadpack.allowAnySHA1InWant` and
+        // sidesteps the stale-refs trap by naming the exact commit.
+        if let Err(e) = run_git(
+            dest,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                template_str,
+                base_commit,
+            ],
+        ) {
             warn!(
                 target: "clone_pool::prepare_clone",
                 error = %e,
