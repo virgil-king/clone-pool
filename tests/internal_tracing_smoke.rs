@@ -182,6 +182,7 @@ fn allocate_emits_expected_log_sequence() {
         "materialize_allocation: entry",
         "materialize: FreshClone - probing retain",
         "materialize: FreshClone - resolving and cloning from template",
+        "resolve_input_to_sha: resolved",
         "clone_local: entry",
         "clone_local: completed",
         "materialize: reset_to",

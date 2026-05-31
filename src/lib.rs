@@ -137,7 +137,7 @@ impl PoolLock {
             "PoolLock: acquiring flock"
         );
         std::fs::create_dir_all(repo_dir)?;
-        let lock = Self::acquire_file(&lock_path(repo_dir))?;
+        let lock = Self::acquire_file(&lock_path(repo_dir), "pool")?;
         debug!(target: "clone_pool::lock", "PoolLock: flock acquired");
         Ok(lock)
     }
@@ -153,7 +153,7 @@ impl PoolLock {
             "PoolLock: acquiring retain flock"
         );
         std::fs::create_dir_all(repo_dir)?;
-        let lock = Self::acquire_file(&retain_lock_path(repo_dir))?;
+        let lock = Self::acquire_file(&retain_lock_path(repo_dir), "retain")?;
         debug!(target: "clone_pool::lock", "PoolLock: retain flock acquired");
         Ok(lock)
     }
@@ -162,7 +162,7 @@ impl PoolLock {
     /// advisory `flock`, blocking until granted. Emits a `warn!` if the
     /// blocking `flock(2)` call takes longer than the warn-threshold so
     /// an operator scanning the log can spot a stuck lock.
-    fn acquire_file(lock_file: &Path) -> io::Result<Self> {
+    fn acquire_file(lock_file: &Path, lock_type: &str) -> io::Result<Self> {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -180,6 +180,7 @@ impl PoolLock {
             let err = io::Error::last_os_error();
             warn!(
                 target: "clone_pool::lock",
+                lock_type,
                 lock_file = %lock_file.display(),
                 error = %err,
                 "PoolLock: flock failed"
@@ -187,12 +188,35 @@ impl PoolLock {
             return Err(err);
         }
         let elapsed = start.elapsed();
+        let elapsed_ms = elapsed.as_millis() as u64;
+        // Graduated reporting: a sub-second grab is routine (debug), a
+        // multi-second wait means real contention (info), and the
+        // existing slow-path threshold stays a warn so an operator
+        // scanning for stuck locks still sees it.
         if elapsed.as_secs() >= 5 {
             warn!(
                 target: "clone_pool::lock",
+                lock_type,
                 lock_file = %lock_file.display(),
+                elapsed_ms,
                 elapsed_secs = elapsed.as_secs(),
                 "PoolLock: flock acquisition was slow"
+            );
+        } else if elapsed.as_secs() >= 1 {
+            info!(
+                target: "clone_pool::lock",
+                lock_type,
+                lock_file = %lock_file.display(),
+                elapsed_ms,
+                "PoolLock: flock acquired after contention"
+            );
+        } else {
+            debug!(
+                target: "clone_pool::lock",
+                lock_type,
+                lock_file = %lock_file.display(),
+                elapsed_ms,
+                "PoolLock: flock acquired"
             );
         }
         Ok(Self { _file: file })
@@ -215,29 +239,128 @@ fn is_clean(dir: &Path) -> io::Result<bool> {
     Ok(output.stdout.is_empty())
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
-    let output = Command::new("git").args(args).current_dir(dir).output()?;
+/// First word of `args` — the git subcommand — used as the `operation`
+/// field on subprocess timing events so a trace can be filtered by git
+/// op (`fetch`, `clone`, `ls_remote`, …) without parsing the full arg
+/// vector. Sub-subcommands like `ls-remote` are normalized to
+/// underscore form for a stable field vocabulary.
+fn git_operation(args: &[&str]) -> &'static str {
+    match args.first().copied() {
+        Some("fetch") => "fetch",
+        Some("clone") => "clone",
+        Some("ls-remote") => "ls_remote",
+        Some("push") => "push",
+        Some("rev-parse") => "rev_parse",
+        Some("merge-base") => "merge_base",
+        Some("status") => "status",
+        Some("config") => "config",
+        Some("for-each-ref") => "for_each_ref",
+        Some("update-ref") => "update_ref",
+        Some("branch") => "branch",
+        Some("reset") => "reset",
+        Some("clean") => "clean",
+        Some("checkout") => "checkout",
+        Some("init") => "init",
+        Some("fsck") => "fsck",
+        _ => "git",
+    }
+}
+
+/// A short, single-line excerpt of subprocess stderr suitable for a log
+/// field — last non-empty line, truncated — so a failing git op leaves a
+/// human-readable cause in the trace without dumping the full (possibly
+/// large) stderr stream.
+fn stderr_excerpt(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.chars().count() > 200 {
+        let truncated: String = line.chars().take(200).collect();
+        format!("{truncated}…")
+    } else {
+        line.to_string()
+    }
+}
+
+/// Run a prepared `git` [`Command`], measure wall-clock duration, and emit
+/// the standard `clone_pool::git` subprocess timing event — `debug!` on a
+/// zero exit, `warn!` (with a `stderr` excerpt) on any non-zero exit — then
+/// hand the raw [`Output`] back to the caller for its own error mapping.
+///
+/// This is the single place the subprocess timing/outcome breadcrumb is
+/// produced, so every git call site shares one field vocabulary
+/// (`operation`, `exit_code`, `elapsed_ms`, and `dir` when one applies)
+/// and one failed subprocess produces exactly one warn at this layer.
+/// `operation` is the [`git_operation`] label; `dir` is the working
+/// directory to record (`None` for remote-only ops like `clone` and
+/// `ls-remote` that run without `current_dir`).
+fn run_git_logged(
+    cmd: &mut Command,
+    operation: &'static str,
+    dir: Option<&Path>,
+) -> io::Result<std::process::Output> {
+    let start = std::time::Instant::now();
+    let output = cmd.output()?;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let dir_field = dir.map(|d| d.display().to_string());
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        warn!(
+            target: "clone_pool::git",
+            operation,
+            exit_code = output.status.code().unwrap_or(-1),
+            elapsed_ms,
+            dir = dir_field.as_deref(),
+            stderr = %stderr_excerpt(&output.stderr),
+            "git subprocess exited non-zero"
+        );
+    } else {
+        debug!(
+            target: "clone_pool::git",
+            operation,
+            exit_code = 0,
+            elapsed_ms,
+            dir = dir_field.as_deref(),
+            "git subprocess completed"
+        );
+    }
+    Ok(output)
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
+    let operation = git_operation(args);
+    let output = run_git_logged(
+        Command::new("git").args(args).current_dir(dir),
+        operation,
+        Some(dir),
+    )?;
+    if !output.status.success() {
         return Err(io::Error::other(format!(
             "git {:?} in {} failed: {}",
             args,
             dir.display(),
-            stderr
+            String::from_utf8_lossy(&output.stderr)
         )));
     }
     Ok(())
 }
 
 fn git_output(dir: &Path, args: &[&str]) -> io::Result<String> {
-    let output = Command::new("git").args(args).current_dir(dir).output()?;
+    let operation = git_operation(args);
+    let output = run_git_logged(
+        Command::new("git").args(args).current_dir(dir),
+        operation,
+        Some(dir),
+    )?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(
             "git {:?} in {} failed: {}",
             args,
             dir.display(),
-            stderr
+            String::from_utf8_lossy(&output.stderr)
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -362,9 +485,11 @@ fn parse_push_porcelain_line(line: &str) -> Option<PushPorcelainStatus> {
 /// exist upstream (ls-remote succeeds with empty stdout).
 fn ls_remote_branch(upstream_url: &str, branch: &str) -> io::Result<Option<String>> {
     let refname = format!("refs/heads/{branch}");
-    let output = Command::new("git")
-        .args(["ls-remote", upstream_url, &refname])
-        .output()?;
+    let output = run_git_logged(
+        Command::new("git").args(["ls-remote", upstream_url, &refname]),
+        "ls_remote",
+        None,
+    )?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "git ls-remote {upstream_url} {refname} failed: {}",
@@ -600,22 +725,18 @@ fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
         dest = %dest.display(),
         "clone_local: entry"
     );
-    let output = Command::new("git")
-        .args(["clone"])
-        .arg(source)
-        .arg(dest)
-        .output()?;
+    // The single `clone_pool::git` warn/debug breadcrumb (exit code,
+    // elapsed_ms, stderr excerpt) is emitted by `run_git_logged`; the
+    // surrounding `clone_local` span already carries `source`/`dest`, so a
+    // failed clone produces exactly one warn at the git layer.
+    let output = run_git_logged(
+        Command::new("git").args(["clone"]).arg(source).arg(dest),
+        "clone",
+        None,
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let err = io::Error::other(format!("git clone failed: {}", stderr));
-        warn!(
-            target: "clone_pool::clone_local",
-            source = %source.display(),
-            dest = %dest.display(),
-            error = %err,
-            "clone_local: failed"
-        );
-        return Err(err);
+        return Err(io::Error::other(format!("git clone failed: {}", stderr)));
     }
     info!(target: "clone_pool::clone_local", "clone_local: completed");
     Ok(())
@@ -976,6 +1097,7 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
 /// commit-addressed APIs that occasionally see branch names.
 fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
     info!(target: "clone_pool::resolve", input = %input, "resolve_input_to_sha entry");
+    let start = std::time::Instant::now();
 
     // Step 1: ls-remote against origin. Read-only; writes nothing
     // locally. `Ok(None)` means "no advertised ref matched"; we fall
@@ -1017,6 +1139,7 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
                     input = %input,
                     sha = %sha,
                     error = %e,
+                    elapsed_ms = start.elapsed().as_millis() as u64,
                     "sha-direct fetch for ls-remote-resolved refname failed"
                 );
                 return Err(e);
@@ -1029,6 +1152,14 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
                 "template ODB already has sha; no fetch needed"
             );
         }
+        info!(
+            target: "clone_pool::resolve",
+            input = %input,
+            sha = %sha,
+            resolution_path = "ls_remote_hit",
+            elapsed_ms = start.elapsed().as_millis() as u64,
+            "resolve_input_to_sha: resolved"
+        );
         return Ok(sha);
     }
 
@@ -1050,6 +1181,14 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
             input = %input,
             sha = %sha,
             "resolve_input_to_sha: canonicalized locally without fetch"
+        );
+        info!(
+            target: "clone_pool::resolve",
+            input = %input,
+            sha = %sha,
+            resolution_path = "local",
+            elapsed_ms = start.elapsed().as_millis() as u64,
+            "resolve_input_to_sha: resolved"
         );
         return Ok(sha);
     }
@@ -1077,6 +1216,7 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
             target: "clone_pool::resolve",
             input = %input,
             error = %e,
+            elapsed_ms = start.elapsed().as_millis() as u64,
             "sha-direct fetch failed; input is neither an advertised refname nor a reachable sha"
         );
         return Err(io::Error::other(format!(
@@ -1096,11 +1236,20 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
             sha = %sha,
             "resolve_input_to_sha: canonicalized after sha-direct fetch"
         );
+        info!(
+            target: "clone_pool::resolve",
+            input = %input,
+            sha = %sha,
+            resolution_path = "fetch",
+            elapsed_ms = start.elapsed().as_millis() as u64,
+            "resolve_input_to_sha: resolved"
+        );
         Ok(sha)
     } else {
         warn!(
             target: "clone_pool::resolve",
             input = %input,
+            elapsed_ms = start.elapsed().as_millis() as u64,
             "sha-direct fetch reported success but commit still absent in template ODB"
         );
         Err(io::Error::other(format!(
@@ -1242,20 +1391,46 @@ fn run_ls_remote(template: &Path, patterns: &[&str]) -> io::Result<(LsRemoteStat
 
     let mut args: Vec<&str> = vec!["ls-remote", "--exit-code", "origin"];
     args.extend_from_slice(patterns);
+    let start = std::time::Instant::now();
     let output = Command::new("git")
         .args(&args)
         .current_dir(template)
         .output()?;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     match output.status.code() {
-        Some(0) => Ok((LsRemoteStatus::Match, stdout)),
-        Some(2) => Ok((LsRemoteStatus::NoMatch, stdout)),
+        // Exit 0 (match) and 2 (--exit-code: no match) are both expected
+        // outcomes of the probe, not failures.
+        Some(code @ (0 | 2)) => {
+            debug!(
+                target: "clone_pool::git",
+                operation = "ls_remote",
+                exit_code = code,
+                elapsed_ms,
+                dir = %template.display(),
+                "git subprocess completed"
+            );
+            if code == 0 {
+                Ok((LsRemoteStatus::Match, stdout))
+            } else {
+                Ok((LsRemoteStatus::NoMatch, stdout))
+            }
+        }
         Some(_) => {
             // Origin is configured (we probed above) but the command
             // failed for another reason — transport error, auth, bad
             // URL, etc. Surface as a real error; do not classify by
             // stderr substrings.
             let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!(
+                target: "clone_pool::git",
+                operation = "ls_remote",
+                exit_code = output.status.code().unwrap_or(-1),
+                elapsed_ms,
+                dir = %template.display(),
+                stderr = %stderr_excerpt(&output.stderr),
+                "git subprocess exited non-zero"
+            );
             Err(io::Error::other(format!(
                 "git ls-remote --exit-code origin {patterns:?} in {} failed: {}",
                 template.display(),
