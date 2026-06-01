@@ -609,7 +609,21 @@ fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
 /// `source` is a string so it accepts both local paths and URLs like
 /// `https://github.com/foo/bar.git`. If `branch` is provided, only that
 /// branch is cloned.
+#[tracing::instrument(
+    level = "info",
+    name = "shallow_clone",
+    skip(source, dest),
+    fields(source = %source, dest = %dest.display(), branch = ?branch)
+)]
 fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    info!(
+        target: "clone_pool::shallow_clone",
+        source = %source,
+        dest = %dest.display(),
+        branch = ?branch,
+        "shallow_clone: entry"
+    );
     let mut cmd = Command::new("git");
     cmd.args(["clone", "--depth", "1"]);
     if let Some(b) = branch {
@@ -618,8 +632,22 @@ fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Result<
     let output = cmd.arg(source).arg(dest).output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(io::Error::other(format!("git clone failed: {}", stderr)));
+        let err = io::Error::other(format!("git clone failed: {}", stderr));
+        warn!(
+            target: "clone_pool::shallow_clone",
+            source = %source,
+            dest = %dest.display(),
+            branch = ?branch,
+            error = %err,
+            "shallow_clone: failed"
+        );
+        return Err(err);
     }
+    info!(
+        target: "clone_pool::shallow_clone",
+        elapsed_ms = start.elapsed().as_millis(),
+        "shallow_clone: completed"
+    );
     Ok(())
 }
 
