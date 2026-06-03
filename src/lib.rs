@@ -21,6 +21,23 @@
 //! are implementation details — callers go through the handle types and
 //! never touch paths directly.
 //!
+//! ## Locking
+//!
+//! Coordination uses two distinct advisory file locks (the details below
+//! are a high-level overview; the exact mechanics remain internal):
+//!
+//! - **Pool lock** (`lock` file): held only during the *claim* phase of an
+//!   allocation — initializing the anchor, writing the allocation record,
+//!   and reserving a slot (either renaming a recycled slot into place or
+//!   deciding to fresh-clone). It is released before the slow git work, so
+//!   clone materialization (fetch / clone / reset / clean) runs lock-free
+//!   and concurrent allocations proceed in parallel.
+//! - **Retain lock** (`retained.lock` file): a separate lock guarding
+//!   structural mutations of the bare retain repo. It is deliberately kept
+//!   distinct from the pool lock — they lock different files and never
+//!   nest — and is held only across local structural mutations of the
+//!   retain repo, never across network I/O.
+//!
 //! # Example
 //!
 //! ```no_run
