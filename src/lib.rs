@@ -2353,14 +2353,22 @@ fn is_process_alive(pid: u32) -> bool {
     // dedicated existence probe defined by POSIX. No invariants in our
     // address space are touched.
     let ret = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if ret == 0 {
-        return true;
-    }
-    match io::Error::last_os_error().raw_os_error() {
-        Some(libc::ESRCH) => false,
-        Some(libc::EPERM) => true,
-        _ => true,
-    }
+    let alive = if ret == 0 {
+        true
+    } else {
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => false,
+            Some(libc::EPERM) => true,
+            _ => true,
+        }
+    };
+    debug!(
+        target: "clone_pool::is_process_alive",
+        pid = pid,
+        alive = alive,
+        "is_process_alive: liveness probe"
+    );
+    alive
 }
 
 /// Read a single allocation record. Returns an error for malformed or
@@ -2411,8 +2419,19 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 ///
 /// Safe to call multiple times; holds the same exclusive `flock` as
 /// [`allocate`] and [`release`] so it never races them.
+#[tracing::instrument(
+    level = "info",
+    name = "reclaim_orphans",
+    skip(repo_dir, scope),
+    fields(repo_dir = %repo_dir.display(), scope = %scope.display())
+)]
 fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> io::Result<usize> {
     let scope = normalize_path(scope);
+    info!(
+        target: "clone_pool::reclaim_orphans",
+        scope = %scope.display(),
+        "reclaim_orphans_in: entry"
+    );
     // Serialize with concurrent allocate/release on the same pool.
     // Acquire BEFORE checking alloc_dir existence — otherwise a racing
     // allocator can create the directory + drop a record between our
@@ -2424,6 +2443,7 @@ fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> io::Result<usize> {
     }
 
     let mut processed = 0usize;
+    let mut scanned = 0usize;
     for entry in std::fs::read_dir(&alloc_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -2440,23 +2460,59 @@ fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> io::Result<usize> {
                 // Corrupt or schema-mismatched records are left in
                 // place for manual inspection rather than silently
                 // dropped. Surface them so operators see them.
+                warn!(
+                    target: "clone_pool::reclaim_orphans",
+                    path = %path.display(),
+                    error = %e,
+                    "reclaim_orphans_in: corrupt allocation record"
+                );
                 return Err(e);
             }
         };
+        scanned += 1;
         // Only touch records whose destination is under `scope`. This
         // keeps a reclaim sweep from clobbering clones owned by an
         // unrelated subtree whose logical workflow may outlive the OS
         // process that allocated it.
         if !normalize_path(&record.dest_path).starts_with(&scope) {
+            debug!(
+                target: "clone_pool::reclaim_orphans",
+                pid = record.pid,
+                decision = "skip",
+                reason = "out_of_scope",
+                "reclaim_orphans_in: record skipped (dest_path outside scope)"
+            );
             continue;
         }
-        if is_process_alive(record.pid) {
+        let alive = is_process_alive(record.pid);
+        if alive {
+            debug!(
+                target: "clone_pool::reclaim_orphans",
+                pid = record.pid,
+                alive = alive,
+                decision = "skip",
+                reason = "alive_pid",
+                "reclaim_orphans_in: record skipped (owning process alive)"
+            );
             continue;
         }
+        debug!(
+            target: "clone_pool::reclaim_orphans",
+            pid = record.pid,
+            alive = alive,
+            decision = "reclaim",
+            "reclaim_orphans_in: reclaiming orphaned record (owning process dead)"
+        );
         reclaim_one(repo_dir, &record)?;
         let _ = std::fs::remove_file(&path);
         processed += 1;
     }
+    info!(
+        target: "clone_pool::reclaim_orphans",
+        scanned = scanned,
+        reclaimed = processed,
+        "reclaim_orphans_in: summary"
+    );
     Ok(processed)
 }
 
