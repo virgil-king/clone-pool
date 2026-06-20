@@ -93,6 +93,32 @@ fn retain_repo_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("retained.git")
 }
 
+/// Read-only tip worktree for `branch`: `<repo_dir>/tip-<branch>/`, where
+/// `<branch>` is sanitized into a single filesystem-safe path component.
+/// The worktree is a linked worktree of the template, so it shares the
+/// template's object store and only its working tree costs disk.
+fn tip_worktree_path(repo_dir: &Path, branch: &str) -> PathBuf {
+    repo_dir.join(format!("tip-{}", sanitize_branch_component(branch)))
+}
+
+/// Turn a branch name into a single filesystem-safe path component.
+/// ASCII alphanumerics, `.`, `_`, and `-` pass through; every other
+/// character (including `/`, the branch-namespace separator) becomes
+/// `-`. Distinct branch names can collide after sanitization, which is
+/// acceptable for a read-only view materialized per branch on demand.
+fn sanitize_branch_component(branch: &str) -> String {
+    branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
 /// Anchor commit file: `<repo_dir>/anchor`. Holds the commit every
 /// released clone must contain.
 fn anchor_path(repo_dir: &Path) -> PathBuf {
@@ -262,6 +288,7 @@ fn git_operation(args: &[&str]) -> &'static str {
         Some("checkout") => "checkout",
         Some("init") => "init",
         Some("fsck") => "fsck",
+        Some("worktree") => "worktree",
         _ => "git",
     }
 }
@@ -1058,6 +1085,74 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
         "allocate: materialization complete"
     );
     Ok(())
+}
+
+/// Ensure a detached, read-only worktree of the template checked out at
+/// `branch`'s current tip exists at `<repo_dir>/tip-<branch>/`, and
+/// return its path.
+///
+/// Resolves `branch` against the template's local view (the same source
+/// allocations clone from). The first call adds the worktree with
+/// `git worktree add --detach`, sharing the template's object store. A
+/// later call hard-resets the existing worktree to the current tip,
+/// fast-forwarding it to the latest checked-out state. The worktree is a
+/// view only: it is never registered as an allocation, retained, or
+/// returned as a writable clone.
+///
+/// Holds the pool lock for the duration. The operation registers a
+/// linked worktree in the template's git metadata and creates a
+/// directory under `repo_dir`, so it is serialized against itself and
+/// against the other structural pool mutators.
+fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
+    let template = template_dir(repo_dir);
+    let worktree = tip_worktree_path(repo_dir, branch);
+    info!(
+        target: "clone_pool::tip_worktree",
+        repo_dir = %repo_dir.display(),
+        branch = %branch,
+        worktree = %worktree.display(),
+        "tip_worktree: entry"
+    );
+
+    let _lock = PoolLock::acquire(repo_dir)?;
+
+    // Resolve the branch tip against the template's local view. No
+    // network fetch is added here: the pool's refresh machinery keeps the
+    // object store current, and this materializes from what is present.
+    let tip = resolve_commit(&template, branch)?;
+
+    if worktree.exists() {
+        // Refresh the existing worktree to the current tip. A hard reset
+        // is fine for a read-only view: there is nothing in it to
+        // preserve.
+        debug!(
+            target: "clone_pool::tip_worktree",
+            worktree = %worktree.display(),
+            tip = %tip,
+            "tip_worktree: refreshing existing worktree to tip"
+        );
+        reset_to(&worktree, &tip)?;
+    } else {
+        debug!(
+            target: "clone_pool::tip_worktree",
+            worktree = %worktree.display(),
+            tip = %tip,
+            "tip_worktree: adding worktree at tip"
+        );
+        let worktree_str = worktree.to_string_lossy();
+        run_git(
+            &template,
+            &["worktree", "add", "--detach", &worktree_str, &tip],
+        )?;
+    }
+
+    info!(
+        target: "clone_pool::tip_worktree",
+        worktree = %worktree.display(),
+        tip = %tip,
+        "tip_worktree: ready"
+    );
+    Ok(worktree)
 }
 
 /// Resolve `input` (refname or sha) to a definite sha against `origin`,
@@ -3120,6 +3215,23 @@ impl RepoPool {
         resolve_commit(&template_dir(&self.root), refspec.as_ref()).map(Sha::new)
     }
 
+    /// Ensure a read-only worktree checked out at `branch`'s current tip
+    /// exists under this repo's pool directory, and return its path.
+    /// Idempotent: the first call creates the worktree; later calls
+    /// fast-forward it to the current tip of `branch`. The worktree
+    /// shares this repo's object store, so only its working tree costs
+    /// disk. Intended for read-only consumers; it is not allocated,
+    /// retained, or handed out as a writable clone.
+    ///
+    /// `branch` is resolved against the template's local view of the
+    /// upstream — the same source allocations clone from. This method
+    /// does not fetch; if the template's knowledge of `branch` is stale,
+    /// refresh it first (e.g. via [`Self::ensure_branch`]), consistent
+    /// with [`Self::resolve`]'s staleness contract.
+    pub fn tip_worktree(&self, branch: &str) -> Result<PathBuf, CloneError> {
+        tip_worktree(&self.root, branch)
+    }
+
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
     /// recycled slots, then the retain repo, then a fresh template clone.
     /// Returns an owned handle; dropping it without releasing leaves an
@@ -4271,6 +4383,103 @@ mod tests {
         assert_eq!(clone.head().unwrap(), new_head, "reuse_at must move HEAD");
         assert_eq!(clone.path(), dest, "reuse_at must not rename the clone");
         assert!(clone.is_clean().unwrap(), "reuse_at leaves a clean tree");
+    }
+
+    /// The template's current branch name, for tests that resolve a tip
+    /// worktree against whatever default branch the fixture produced.
+    fn template_branch(rd: &Path) -> String {
+        git_output(&template_dir(rd), &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap()
+    }
+
+    /// Commit `content` to `file` directly on the template's branch and
+    /// return the new tip SHA. Advances the template's local view the way
+    /// the pool's refresh machinery would.
+    fn advance_template(rd: &Path, file: &str, content: &str) -> Sha {
+        let tpl = template_dir(rd);
+        run_git(&tpl, &["config", "user.email", "test@test.com"]).unwrap();
+        run_git(&tpl, &["config", "user.name", "Test"]).unwrap();
+        fs::write(tpl.join(file), content).unwrap();
+        run_git(&tpl, &["add", "."]).unwrap();
+        run_git(&tpl, &["commit", "--no-verify", "-m", "advance"]).unwrap();
+        head_commit(&tpl)
+    }
+
+    /// A fresh `tip_worktree` checks out the branch tip with real files on
+    /// disk, detached at the resolved SHA, sharing the template's objects.
+    #[test]
+    fn tip_worktree_checks_out_branch_tip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let branch = template_branch(&rd);
+        let tip = head_commit(&template_dir(&rd));
+
+        let path = Pool::open(tmp.path())
+            .repo("repo")
+            .tip_worktree(&branch)
+            .unwrap();
+
+        assert!(path.exists(), "worktree directory must exist");
+        assert_eq!(
+            fs::read_to_string(path.join("README.md")).unwrap(),
+            "# Test\n",
+            "the branch-tip file must be checked out",
+        );
+        assert_eq!(
+            head_commit(&path),
+            tip,
+            "the worktree must be checked out at the branch tip",
+        );
+    }
+
+    /// A second `tip_worktree` call after the branch advances refreshes
+    /// the same worktree to the new tip — file content updates in place.
+    #[test]
+    fn tip_worktree_refreshes_to_advanced_tip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let branch = template_branch(&rd);
+        let repo = Pool::open(tmp.path()).repo("repo");
+
+        let first = repo.tip_worktree(&branch).unwrap();
+        assert!(!first.join("note.txt").exists(), "precondition: file absent");
+
+        let new_tip = advance_template(&rd, "note.txt", "fresh content");
+
+        let second = repo.tip_worktree(&branch).unwrap();
+        assert_eq!(second, first, "refresh reuses the same worktree path");
+        assert_eq!(
+            head_commit(&second),
+            new_tip,
+            "refresh must fast-forward the worktree to the new tip",
+        );
+        assert_eq!(
+            fs::read_to_string(second.join("note.txt")).unwrap(),
+            "fresh content",
+            "refresh must materialize the new tip's files",
+        );
+    }
+
+    /// `tip_worktree` is idempotent on a stationary branch: repeated calls
+    /// return the same reusable path without error.
+    #[test]
+    fn tip_worktree_is_idempotent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let branch = template_branch(&rd);
+        let repo = Pool::open(tmp.path()).repo("repo");
+
+        let first = repo.tip_worktree(&branch).unwrap();
+        let second = repo.tip_worktree(&branch).unwrap();
+
+        assert_eq!(first, second, "repeated calls return the same path");
+        assert!(second.exists());
+        assert_eq!(
+            fs::read_to_string(second.join("README.md")).unwrap(),
+            "# Test\n",
+        );
     }
 
     /// `reuse_at` recovers a WIP commit that lives only in the retain
