@@ -7452,4 +7452,174 @@ mod tests {
         }
         assert_eq!(count_records(&allocated_dir(&rd)), n);
     }
+
+    // -----------------------------------------------------------------
+    // Refname (non-sha) coverage for commit-or-refname functions.
+    //
+    // The functions below accept a "commit" that may be a 40-hex sha or
+    // a symbolic refname (branch, tag, HEAD). Most existing tests pass a
+    // sha; these exercise a branch name so a regression that only works
+    // for a literal sha is caught.
+    // -----------------------------------------------------------------
+
+    /// `has_commit` accepts a branch name and reports presence by
+    /// resolving the ref, not just an object-id lookup: a branch the
+    /// repo carries resolves to `Ok(true)`.
+    #[test]
+    fn has_commit_accepts_existing_branch_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let branch = source_default_branch(&source);
+
+        assert!(
+            has_commit(&clone, &branch).unwrap(),
+            "a branch the repo carries must resolve to present"
+        );
+        assert!(
+            has_commit(&clone, "HEAD").unwrap(),
+            "HEAD must resolve to present"
+        );
+    }
+
+    /// A *nonexistent* refname makes `git cat-file -e` exit 128 ("Not a
+    /// valid object name"), which `has_commit` surfaces as `Err` — it
+    /// must not collapse a failed refname lookup into the `Ok(false)`
+    /// reserved for a genuinely-absent object (the exit-1 case for a
+    /// well-formed but missing sha). This is the distinction that keeps
+    /// a refname probe failure from masquerading as "commit absent".
+    #[test]
+    fn has_commit_errors_on_nonexistent_refname() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+
+        // A well-formed-but-absent sha is a genuine absence: Ok(false).
+        assert!(
+            !has_commit(&clone, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").unwrap(),
+            "a missing 40-hex sha is a genuine absence (exit 1 → Ok(false))"
+        );
+        // A nonexistent refname is exit 128, not exit 1 → Err.
+        let err = has_commit(&clone, "no-such-branch-xyz")
+            .expect_err("a nonexistent refname must surface as Err, not Ok(false)");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
+
+    /// `reset_to` accepts a branch name and checks the working tree out
+    /// at that branch's tip in the clone's own object database (the
+    /// local, no-fetch contract this function documents).
+    #[test]
+    fn reset_to_accepts_branch_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let branch = source_default_branch(&source);
+        let branch_tip = head_commit(&clone);
+
+        fs::write(clone.join("README.md"), "modified").unwrap();
+        fs::write(clone.join("scratch.txt"), "scratch").unwrap();
+
+        reset_to(&clone, &branch).unwrap();
+
+        assert!(is_clean(&clone).unwrap(), "reset_to cleans the worktree");
+        assert!(!clone.join("scratch.txt").exists());
+        assert_eq!(
+            head_commit(&clone),
+            branch_tip,
+            "reset_to resolves the branch name to its tip and detaches there",
+        );
+        // Detached HEAD, not on the branch.
+        let head_ref = git_output(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
+        assert_eq!(head_ref, "HEAD", "reset_to detaches HEAD");
+    }
+
+    /// `reset_to` with a branch name resolves against the *clone's own*
+    /// branch tip, not origin. The clone's local label is the contract
+    /// (this function does no fetching by design); advancing origin out
+    /// from under it must not change where `reset_to(branch)` lands.
+    #[test]
+    fn reset_to_branch_uses_local_label_not_advanced_origin() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let branch = source_default_branch(&source);
+        let local_label = head_commit(&clone);
+
+        // Advance origin without fetching into the clone: its local
+        // branch label is now stale relative to upstream.
+        let new_tip = Sha::new(advance_source(tmp.path()));
+        assert_ne!(local_label, new_tip, "precondition: origin advanced");
+
+        reset_to(&clone, &branch).unwrap();
+        assert_eq!(
+            head_commit(&clone),
+            local_label,
+            "reset_to is a local, no-fetch operation: it lands at the \
+             clone's own branch tip, not origin's advanced tip",
+        );
+    }
+
+    /// `reuse_at` accepts a branch name. The clone already carries the
+    /// branch ref, so no fetch is needed and the handle is rebased onto
+    /// the local branch tip in place.
+    #[test]
+    fn reuse_at_accepts_branch_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let branch = source_default_branch(&source);
+
+        let dest = tmp.path().join("alloc");
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&dest, &base)
+            .unwrap();
+
+        fs::write(dest.join("dirty.txt"), "scratch").unwrap();
+        assert!(!clone.is_clean().unwrap(), "precondition: dirty");
+
+        clone.reuse_at(&branch).unwrap();
+
+        assert!(clone.is_clean().unwrap(), "reuse_at leaves a clean tree");
+        assert_eq!(
+            clone.head().unwrap(),
+            base,
+            "reuse_at resolves the branch name to the clone's branch tip",
+        );
+        assert_eq!(clone.path(), dest, "reuse_at does not rename the clone");
+    }
+
+    /// `RepoPool::resolve` / `AllocatedClone::resolve` canonicalize a
+    /// branch name to its commit sha (not the input string), the
+    /// behavior `reset_to`/`allocate` rely on downstream.
+    #[test]
+    fn resolve_canonicalizes_branch_name_to_sha() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let branch = source_default_branch(&source);
+        let repo = Pool::open(tmp.path()).repo("repo");
+
+        // RepoPool::resolve against the template.
+        assert_eq!(
+            repo.resolve(&branch).unwrap(),
+            base,
+            "RepoPool::resolve must canonicalize the branch name to its sha",
+        );
+
+        // AllocatedClone::resolve against the clone.
+        let dest = tmp.path().join("alloc");
+        let clone = repo.allocate(&dest, &base).unwrap();
+        assert_eq!(
+            clone.resolve(&branch).unwrap(),
+            base,
+            "AllocatedClone::resolve must canonicalize the branch name to its sha",
+        );
+    }
 }
