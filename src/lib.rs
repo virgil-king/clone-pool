@@ -2218,30 +2218,64 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
 /// need to preserve WIP must [`retain_commits`] first (exactly as they
 /// would before [`release`]).
 ///
-/// Ordering (all under one pool-lock acquisition):
-/// 1. anchor check — reject a clone misrouted from another pool.
-/// 2. fetch `new_commit` if absent — from the template, then the retain
-///    repo (which may hold a WIP commit after a yield), mirroring
-///    [`materialize_allocation`].
-/// 3. `reset_to(new_commit)` — detach, hard reset, clean.
-/// 4. strip `refs/retained/**` so the reused clone starts as clean a
-///    slate as a fresh allocation.
+/// Lock scoping mirrors [`allocate`]: the pool lock guards only the
+/// brief check against shared pool state, and the slow git work runs
+/// lock-free so concurrent pool operations are not stalled by a slow
+/// upstream.
+///
+/// 1. Lock held — anchor check: reject a clone misrouted from another
+///    pool. The anchor is shared pool state, so the read is serialized
+///    against a concurrent [`allocate`] that may be writing it for a
+///    brand-new pool.
+/// 2. Lock-free — materialize at `new_commit`:
+///    - fetch `new_commit` if absent: from the template, then the retain
+///      repo (which may hold a WIP commit after a yield), mirroring
+///      [`materialize_allocation`].
+///    - `reset_to(new_commit)`: detach, hard reset, clean.
+///    - strip `refs/retained/**` so the reused clone starts as clean a
+///      slate as a fresh allocation.
+///
+/// Phase 2 touches only the live clone's own working tree and object
+/// store; the template and retain repo are read as remotes (fetched
+/// from, never written), exactly as [`allocate`]'s lock-free finishing
+/// phase does. The clone already holds a live allocation record and is
+/// never visible to a concurrent [`allocate`]'s slot scan, so no shared
+/// pool state is read or written outside the lock.
 fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<()> {
-    let _lock = PoolLock::acquire(repo_dir)?;
-    if let Some(anchor) = read_pool_anchor(repo_dir)? {
-        if !has_commit(clone_dir, &anchor)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "clone at {} does not contain pool anchor commit {} \
-                     (likely a clone from the wrong pool — anchor commit \
-                     absent from clone's object database)",
-                    clone_dir.display(),
-                    anchor
-                ),
-            ));
+    // ----------------------------------------------------------------
+    // Phase 1: lock-protected anchor check.
+    //
+    // The anchor is shared pool state. Reading it under the lock closes
+    // a TOCTOU against a concurrent `allocate` writing the anchor for a
+    // brand-new pool. The lock is dropped when this block returns —
+    // before any slow git work runs.
+    // ----------------------------------------------------------------
+    {
+        let _lock = PoolLock::acquire(repo_dir)?;
+        if let Some(anchor) = read_pool_anchor(repo_dir)? {
+            if !has_commit(clone_dir, &anchor)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "clone at {} does not contain pool anchor commit {} \
+                         (likely a clone from the wrong pool — anchor commit \
+                         absent from clone's object database)",
+                        clone_dir.display(),
+                        anchor
+                    ),
+                ));
+            }
         }
     }
+
+    // ----------------------------------------------------------------
+    // Phase 2: lock-free materialization.
+    //
+    // Slow git work (fetch / reset / clean) on the live clone's own
+    // working tree and object store. The template and retain repo are
+    // read as remotes only. None of this touches shared pool state, so
+    // a slow upstream here never stalls concurrent pool operations.
+    // ----------------------------------------------------------------
     if !has_commit(clone_dir, new_commit)? {
         let template = template_dir(repo_dir);
         let template_str = template
@@ -7620,6 +7654,180 @@ mod tests {
             clone.resolve(&branch).unwrap(),
             base,
             "AllocatedClone::resolve must canonicalize the branch name to its sha",
+        );
+    }
+
+    /// `reuse_at` must release the pool lock *before* its fetch/reset
+    /// phase, exactly as `allocate` does. The two `git fetch` calls plus
+    /// `reset_to` touch only the live clone's own working tree and object
+    /// store (the template and retain repo are read as remotes), so a
+    /// slow upstream during that work must not stall concurrent pool
+    /// operations on the same pool.
+    ///
+    /// We prove it by:
+    ///
+    /// 1. Installing a `uploadpack.packObjectsHook` that sleeps for a
+    ///    fixed window when fetched from the pool's template — making
+    ///    `reuse_at`'s template fetch deterministically slow. The hook is
+    ///    scoped to a sentinel file in the template's git dir, so it only
+    ///    affects this pool's template and leaves every other repo's
+    ///    fetch untouched.
+    /// 2. Advancing the template past the clone's commit so `reuse_at`
+    ///    is forced down the fetch path (the slow hook fires).
+    /// 3. Running `reuse_at` in a worker thread and, from the test
+    ///    thread, probing the pool lock with `flock(LOCK_EX|LOCK_NB)` on
+    ///    a tight loop while the worker runs.
+    ///
+    /// If `reuse_at` held the lock across its fetch, the lock would be
+    /// busy for the whole multi-second fetch window and nearly every
+    /// probe would fail (`EWOULDBLOCK`). With the claim-then-release
+    /// scope, the lock is dropped after the brief anchor check, so an
+    /// outside probe succeeds for the overwhelming majority of the run.
+    #[test]
+    fn reuse_at_drops_lock_before_fetch_phase() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
+        let template = template_dir(&rd);
+
+        // A pack-objects hook that sleeps only when the served repo
+        // carries the sentinel. `packObjectsHook` is honored solely from
+        // protected configuration, so we deliver it via GIT_CONFIG_GLOBAL
+        // (an env file is protected scope). The hook runs with cwd =
+        // served git dir, so the sentinel check keys off the template's
+        // own git dir: every other repo's fetch falls straight through to
+        // `exec "$@"`, even though the config is process-global.
+        let hook = tmp.path().join("slow-pack-hook.sh");
+        fs::write(
+            &hook,
+            "#!/bin/sh\nif [ -f \"$(pwd)/slow-fetch-sentinel\" ]; then sleep 2; fi\nexec \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let global_cfg = tmp.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[uploadpack]\n\tpackObjectsHook = {}\n",
+                hook.display()
+            ),
+        )
+        .unwrap();
+        // Arm the hook for *this* template only. A non-bare clone keeps
+        // its git dir under `template/.git`, which is the hook's cwd.
+        let sentinel = template.join(".git").join("slow-fetch-sentinel");
+        fs::write(&sentinel, b"").unwrap();
+        // RAII guard: clear GIT_CONFIG_GLOBAL on scope exit, including on a
+        // panic (a failed assertion or the 15s worker deadline). A leaked
+        // GIT_CONFIG_GLOBAL points at a hook script inside the about-to-be-
+        // dropped tempdir, after which every other test's smart `git fetch`
+        // in this process fails (`cannot exec <hook>` -> rc 128). The hook is
+        // honored only from protected config (global/system), not repo-local,
+        // so this must be process-global; the guard bounds its lifetime.
+        struct GitConfigGlobalGuard;
+        impl Drop for GitConfigGlobalGuard {
+            fn drop(&mut self) {
+                std::env::remove_var("GIT_CONFIG_GLOBAL");
+            }
+        }
+        std::env::set_var("GIT_CONFIG_GLOBAL", &global_cfg);
+        let _git_config_guard = GitConfigGlobalGuard;
+
+        // Allocate a live clone at the template's current HEAD.
+        let base = head_commit(&template);
+        let clone_dir = tmp.path().join("live-clone");
+        allocate(&rd, &clone_dir, base.as_str()).unwrap();
+
+        // Advance the template by a commit so `reuse_at` must fetch the
+        // new commit — driving it through the slow hook.
+        run_git(&template, &["config", "user.email", "test@test.com"]).unwrap();
+        run_git(&template, &["config", "user.name", "Test"]).unwrap();
+        fs::write(template.join("advance.txt"), "advance").unwrap();
+        run_git(&template, &["add", "."]).unwrap();
+        run_git(&template, &["commit", "--no-verify", "-m", "advance"]).unwrap();
+        let new_commit = Arc::new(head_commit(&template));
+        assert!(
+            !has_commit(&clone_dir, new_commit.as_str()).unwrap(),
+            "fixture: clone must not yet have the new commit",
+        );
+
+        // Run reuse_at in a worker, released by a barrier so the test
+        // thread starts probing at the same moment.
+        let barrier = Arc::new(Barrier::new(2));
+        let rd_worker = Arc::clone(&rd);
+        let sha_worker = Arc::clone(&new_commit);
+        let clone_worker = clone_dir.clone();
+        let b = Arc::clone(&barrier);
+        let worker = thread::spawn(move || {
+            b.wait();
+            reuse_at(&clone_worker, &rd_worker, sha_worker.as_str())
+        });
+
+        // Separate fd on the pool lock for non-blocking probing.
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path(&rd))
+            .unwrap();
+
+        barrier.wait();
+
+        let mut probes_total: u32 = 0;
+        let mut probes_succeeded: u32 = 0;
+        let probe_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            // SAFETY: `probe` owns the fd for the call's duration.
+            let ret = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            probes_total += 1;
+            if ret == 0 {
+                probes_succeeded += 1;
+                let _ = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+            }
+            if worker.is_finished() {
+                break;
+            }
+            if Instant::now() > probe_deadline {
+                panic!("reuse_at worker did not finish within 15s");
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+
+        worker.join().unwrap().unwrap();
+        // GIT_CONFIG_GLOBAL is cleared by `_git_config_guard` on scope exit
+        // (panic-safe), so it is not removed inline here.
+
+        // With the claim-then-release scope the lock is held only for the
+        // brief anchor check (~1ms) and free for the multi-second fetch
+        // window, so probes succeed for the overwhelming majority of the
+        // run. Under the old lock-held-throughout behavior the lock is
+        // busy for the entire ~2s fetch and nearly every probe fails.
+        let success_rate = (probes_succeeded as f64) / (probes_total.max(1) as f64);
+        assert!(
+            success_rate > 0.5,
+            "pool lock was observed busy on {}/{} probes ({:.1}%) while \
+             reuse_at ran a slow fetch. The fetch must run lock-free, so \
+             the lock should be free for nearly the whole window.",
+            probes_total - probes_succeeded,
+            probes_total,
+            (1.0 - success_rate) * 100.0,
+        );
+
+        // Sanity: reuse_at actually landed the new commit in place.
+        assert_eq!(
+            head_commit(&clone_dir),
+            *new_commit,
+            "reuse_at must leave the clone at the new commit",
+        );
+        assert!(
+            clone_dir.exists(),
+            "reuse_at must not rename the clone directory",
         );
     }
 }
