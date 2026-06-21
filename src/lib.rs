@@ -2315,7 +2315,17 @@ fn clean_clones(repo_dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     let _lock = PoolLock::acquire(repo_dir)?;
-    std::fs::remove_dir_all(&cd)
+    match std::fs::remove_dir_all(&cd) {
+        Ok(()) => Ok(()),
+        // Idempotent under concurrency: the `exists` check above is a
+        // TOCTOU against a racing `clean`/`clean_all` on the same repo —
+        // both can observe the directory present, then serialize on the
+        // lock, and the loser would otherwise fail on an already-removed
+        // directory. A missing clones dir means the eviction is already
+        // done, which is exactly what this call wanted.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Retain a list of commit SHAs in the pool's bare retain repository.
@@ -2367,6 +2377,31 @@ fn retain_commits(
         }
     }
 
+    // Pool clones are shallow — the template fetches branch tips at
+    // depth 1 (see `ensure_branch`), so a commit authored on a clone
+    // carries a shallow history boundary. Pushing such a commit into a
+    // bare repo is refused by default (`receive.shallowUpdate`), which
+    // would make `retain_commits` silently fail to archive the commit a
+    // caller asked to keep. Enable shallow updates on the retain repo —
+    // which clone-pool owns — so retaining from a shallow clone just
+    // works, with no manual deepening required of the caller. The retain
+    // repo only needs to hold the object reachable-by-sha; the in-flight
+    // commits stay above any shallow cut, so `preflight_push_retained`'s
+    // ancestry checks against the merge target remain correct. Set every
+    // call (idempotent) so retain repos created before this fix are
+    // upgraded too.
+    let cfg = Command::new("git")
+        .args(["config", "receive.shallowUpdate", "true"])
+        .current_dir(&retain_repo)
+        .output()?;
+    if !cfg.status.success() {
+        return Err(io::Error::other(format!(
+            "git config receive.shallowUpdate in {:?} failed: {}",
+            retain_repo,
+            String::from_utf8_lossy(&cfg.stderr).trim()
+        )));
+    }
+
     let retain_repo_str = retain_repo
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path"))?;
@@ -2404,14 +2439,19 @@ fn retain_commits(
             .current_dir(clone_dir)
             .output()?;
         if !out.status.success() {
-            // Non-fatal: log the failure but don't abort the release.
-            // The SHAs are best-effort; if the push fails the iteration
-            // simply cannot recover that particular commit.
-            eprintln!(
-                "retain_commits: push of {sha_str} into {:?} failed (non-fatal): {}",
+            // The SHA is present in the clone (checked above) and the
+            // retain repo accepts shallow updates, so a failure here is a
+            // genuine error (transport, disk, corruption) — surface it
+            // rather than silently dropping a commit the caller asked to
+            // retain. Returning `Err` keeps the contract honest: if
+            // `retain_commits` succeeds, the listed present commits are
+            // archived. (A SHA legitimately absent from the clone is
+            // skipped above and never reaches this push.)
+            return Err(io::Error::other(format!(
+                "retain_commits: push of {sha_str} into {:?} failed: {}",
                 retain_repo,
                 String::from_utf8_lossy(&out.stderr).trim()
-            );
+            )));
         }
     }
 
@@ -3554,7 +3594,24 @@ impl RepoPool {
             }
             _ => {}
         }
-        // Lease matches; attempt the push.
+        // Lease matches: the current tip == `expected_target_at`. Enforce
+        // fast-forward ourselves rather than relying on the upstream to
+        // reject it. `--force-with-lease` *forces* the update once the lease
+        // matches, so against an unprotected branch a non-descendant `sha`
+        // would silently rewind the branch to unrelated history. A merge
+        // primitive must never do that: verify `expected_target_at` is an
+        // ancestor of `sha` and report `NotFastForward` otherwise. (The
+        // forced push that follows is then always a genuine fast-forward;
+        // the lease still guards against a concurrent tip move, surfacing as
+        // `LeaseStale`.) Mirrors `preflight_push_retained`'s ancestry check,
+        // but here it is authoritative rather than advisory.
+        fetch_sha_into(&retain_repo, &upstream_url, expected_target_at.as_str())?;
+        if !is_ancestor_in(&retain_repo, expected_target_at.as_str(), sha.as_str())? {
+            return Ok(PushOutcome::NotFastForward {
+                current_tip: expected_target_at.clone(),
+            });
+        }
+        // Fast-forward confirmed; attempt the push.
         let refspec = format!("{}:refs/heads/{target_branch}", sha.as_str());
         let lease = format!("refs/heads/{target_branch}:{}", expected_target_at.as_str());
         let out = Command::new("git")
