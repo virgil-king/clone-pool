@@ -1091,13 +1091,13 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
 /// `branch`'s current tip exists at `<repo_dir>/tip-<branch>/`, and
 /// return its path.
 ///
-/// Resolves `branch` against the template's local view (the same source
-/// allocations clone from). The first call adds the worktree with
-/// `git worktree add --detach`, sharing the template's object store. A
-/// later call hard-resets the existing worktree to the current tip,
-/// fast-forwarding it to the latest checked-out state. The worktree is a
-/// view only: it is never registered as an allocation, retained, or
-/// returned as a writable clone.
+/// Resolves `branch`'s tip against origin (the canonical bare the pool
+/// was seeded from), so the worktree reflects the real upstream tip. The
+/// first call adds the worktree with `git worktree add --detach`, sharing
+/// the template's object store. A later call hard-resets the existing
+/// worktree to the current tip, fast-forwarding it to the latest
+/// checked-out state. The worktree is a view only: it is never registered
+/// as an allocation, retained, or returned as a writable clone.
 ///
 /// Holds the pool lock for the duration. The operation registers a
 /// linked worktree in the template's git metadata and creates a
@@ -1116,10 +1116,14 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
 
     let _lock = PoolLock::acquire(repo_dir)?;
 
-    // Resolve the branch tip against the template's local view. No
-    // network fetch is added here: the pool's refresh machinery keeps the
-    // object store current, and this materializes from what is present.
-    let tip = resolve_commit(&template, branch)?;
+    // Resolve the branch tip against origin, so the worktree reflects the
+    // real upstream tip rather than the template's branch label (which the
+    // pool keeps present-but-not-current — it lands objects but never
+    // advances `refs/heads/*`). `resolve_input_to_sha` ls-remotes origin
+    // for the authoritative sha, then a sha-direct fetch lands the objects
+    // without touching `refs/heads/*` or `FETCH_HEAD`, preserving the
+    // resolver's lock-free, race-safe property.
+    let tip = resolve_input_to_sha(&template, branch)?;
 
     if worktree.exists() {
         // Refresh the existing worktree to the current tip. A hard reset
@@ -3223,11 +3227,12 @@ impl RepoPool {
     /// disk. Intended for read-only consumers; it is not allocated,
     /// retained, or handed out as a writable clone.
     ///
-    /// `branch` is resolved against the template's local view of the
-    /// upstream — the same source allocations clone from. This method
-    /// does not fetch; if the template's knowledge of `branch` is stale,
-    /// refresh it first (e.g. via [`Self::ensure_branch`]), consistent
-    /// with [`Self::resolve`]'s staleness contract.
+    /// `branch`'s tip is resolved against origin, so the worktree reflects
+    /// the real current upstream tip — not the template's local branch
+    /// label, which the pool keeps present-but-not-current. Resolution
+    /// ls-remotes origin for the authoritative sha and lands its objects
+    /// with a sha-direct fetch, never advancing `refs/heads/*`, so it stays
+    /// lock-free and race-safe against concurrent allocations.
     pub fn tip_worktree(&self, branch: &str) -> Result<PathBuf, CloneError> {
         tip_worktree(&self.root, branch)
     }
@@ -4391,19 +4396,6 @@ mod tests {
         git_output(&template_dir(rd), &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap()
     }
 
-    /// Commit `content` to `file` directly on the template's branch and
-    /// return the new tip SHA. Advances the template's local view the way
-    /// the pool's refresh machinery would.
-    fn advance_template(rd: &Path, file: &str, content: &str) -> Sha {
-        let tpl = template_dir(rd);
-        run_git(&tpl, &["config", "user.email", "test@test.com"]).unwrap();
-        run_git(&tpl, &["config", "user.name", "Test"]).unwrap();
-        fs::write(tpl.join(file), content).unwrap();
-        run_git(&tpl, &["add", "."]).unwrap();
-        run_git(&tpl, &["commit", "--no-verify", "-m", "advance"]).unwrap();
-        head_commit(&tpl)
-    }
-
     /// A fresh `tip_worktree` checks out the branch tip with real files on
     /// disk, detached at the resolved SHA, sharing the template's objects.
     #[test]
@@ -4432,8 +4424,9 @@ mod tests {
         );
     }
 
-    /// A second `tip_worktree` call after the branch advances refreshes
-    /// the same worktree to the new tip — file content updates in place.
+    /// A second `tip_worktree` call after origin advances refreshes the
+    /// same worktree to the new upstream tip — file content updates in
+    /// place.
     #[test]
     fn tip_worktree_refreshes_to_advanced_tip() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -4443,20 +4436,23 @@ mod tests {
         let repo = Pool::open(tmp.path()).repo("repo");
 
         let first = repo.tip_worktree(&branch).unwrap();
-        assert!(!first.join("note.txt").exists(), "precondition: file absent");
+        assert!(
+            !first.join("advance.txt").exists(),
+            "precondition: file absent",
+        );
 
-        let new_tip = advance_template(&rd, "note.txt", "fresh content");
+        let new_tip = Sha::new(advance_source(tmp.path()));
 
         let second = repo.tip_worktree(&branch).unwrap();
         assert_eq!(second, first, "refresh reuses the same worktree path");
         assert_eq!(
             head_commit(&second),
             new_tip,
-            "refresh must fast-forward the worktree to the new tip",
+            "refresh must fast-forward the worktree to origin's new tip",
         );
         assert_eq!(
-            fs::read_to_string(second.join("note.txt")).unwrap(),
-            "fresh content",
+            fs::read_to_string(second.join("advance.txt")).unwrap(),
+            "advance",
             "refresh must materialize the new tip's files",
         );
     }
@@ -4479,6 +4475,51 @@ mod tests {
         assert_eq!(
             fs::read_to_string(second.join("README.md")).unwrap(),
             "# Test\n",
+        );
+    }
+
+    /// `tip_worktree` materializes the real upstream tip even when the
+    /// template's local branch label lags origin. The pool keeps objects
+    /// present without advancing `refs/heads/*`, so the template's label is
+    /// stale here; resolution against origin must still find the new tip.
+    #[test]
+    fn tip_worktree_resolves_advanced_origin_past_stale_template_label() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let branch = template_branch(&rd);
+
+        // The template's local label for `branch` at setup time.
+        let stale_label = head_commit(&template_dir(&rd));
+
+        // Advance origin by one commit, without any ref-updating fetch into
+        // the template — so the template's `refs/heads/<branch>` still
+        // points at `stale_label`, reproducing the present-not-current
+        // condition the pool maintains.
+        let new_tip = Sha::new(advance_source(tmp.path()));
+        assert_ne!(
+            stale_label, new_tip,
+            "precondition: origin must be ahead of the template label",
+        );
+        assert_eq!(
+            head_commit(&template_dir(&rd)),
+            stale_label,
+            "precondition: template label must still be stale (no fetch happened)",
+        );
+
+        let path = Pool::open(tmp.path())
+            .repo("repo")
+            .tip_worktree(&branch)
+            .unwrap();
+
+        assert_eq!(
+            head_commit(&path),
+            new_tip,
+            "tip_worktree must materialize origin's current tip, not the stale local label",
+        );
+        assert!(
+            path.join("advance.txt").exists(),
+            "the new tip's file must be checked out",
         );
     }
 
