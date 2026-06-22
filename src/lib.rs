@@ -3190,6 +3190,21 @@ pub enum RemotePushOutcome {
     OtherGitError { reason: String },
 }
 
+/// Outcome of [`RepoPool::ensure_upstream_branch`] — a create-if-missing
+/// for a branch ref on the template's upstream. Idempotent: a branch that
+/// already exists is reported as [`EnsureBranchOutcome::AlreadyExists`]
+/// (with its current tip) rather than an error, so a replay/retry that
+/// re-runs the call converges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureBranchOutcome {
+    /// The branch did not exist and was created at `at` (the resolved
+    /// base-ref tip).
+    Created { branch: String, at: Sha },
+    /// The branch already existed upstream, currently at `at`. No push
+    /// happened.
+    AlreadyExists { branch: String, at: Sha },
+}
+
 /// Finer classification of a *successful* `git push --porcelain` per-
 /// ref line for [`RepoPool::push_retained_branch_to_remote`]. Unlike
 /// the existing [`PushPorcelainStatus::Updated`], this preserves the
@@ -3944,6 +3959,92 @@ impl RepoPool {
                 Ok(RemotePushOutcome::OtherGitError { reason })
             }
         }
+    }
+
+    /// Read the current upstream tip of `branch` (the template's `origin`),
+    /// or `None` if the branch does not exist upstream. Pure read
+    /// (`git ls-remote`); takes no locks, mutates nothing. Use to resolve a
+    /// topic branch's live tip — e.g. when integrating it into another
+    /// branch — without going through the staler template label.
+    pub fn upstream_tip(&self, branch: &str) -> Result<Option<Sha>, CloneError> {
+        let upstream_url = template_origin_url(&self.root)?;
+        Ok(ls_remote_branch(&upstream_url, branch)?.map(Sha::new))
+    }
+
+    /// Create `branch` on the template's upstream at `base_ref`'s current
+    /// tip if it does not already exist. Idempotent: an existing branch is
+    /// reported as [`EnsureBranchOutcome::AlreadyExists`] (with its current
+    /// tip) and no push happens.
+    ///
+    /// This is the primitive behind lazy topic-branch creation: a PR job
+    /// that targets a not-yet-existing branch creates it here, rooted at the
+    /// repo's default branch. `base_ref` is resolved against the upstream
+    /// (`ls-remote`), so the branch is rooted at the *live* base tip, not a
+    /// stale template label.
+    ///
+    /// The create push is plain (no `--force`): if a concurrent caller
+    /// created the branch between the existence probe and the push, the push
+    /// is rejected and we re-read, converging on `AlreadyExists`. The new
+    /// ref points at an existing upstream commit (the base tip), so no new
+    /// objects are transferred — only a ref is written.
+    ///
+    /// **Concurrency.** Reads/writes the template's object DB to stage the
+    /// base tip; does not take the retain lock (the retain repo is not
+    /// involved). The network push must never run under a held lock, and
+    /// none is taken here.
+    pub fn ensure_upstream_branch(
+        &self,
+        branch: &str,
+        base_ref: &str,
+    ) -> Result<EnsureBranchOutcome, CloneError> {
+        let upstream_url = template_origin_url(&self.root)?;
+        // Already present? Idempotent no-op.
+        if let Some(at) = ls_remote_branch(&upstream_url, branch)? {
+            return Ok(EnsureBranchOutcome::AlreadyExists {
+                branch: branch.to_string(),
+                at: Sha::new(at),
+            });
+        }
+        // Resolve the base ref's live upstream tip — the root for the new branch.
+        let base_sha = ls_remote_branch(&upstream_url, base_ref)?.ok_or_else(|| {
+            CloneError::Other(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "base branch {base_ref} not found on upstream for pool {}",
+                    self.root.display()
+                ),
+            ))
+        })?;
+        // Bring the base tip into the template's odb so the create push has
+        // the object to advertise, then create the ref upstream.
+        let template = template_dir(&self.root);
+        fetch_sha_into(&template, &upstream_url, &base_sha)?;
+        let refspec = format!("{base_sha}:refs/heads/{branch}");
+        let out = run_git_logged(
+            Command::new("git")
+                .current_dir(&template)
+                .args(["push", "--porcelain", "--no-verify", &upstream_url, &refspec]),
+            "ensure_upstream_branch",
+            Some(&template),
+        )?;
+        if out.status.success() {
+            return Ok(EnsureBranchOutcome::Created {
+                branch: branch.to_string(),
+                at: Sha::new(base_sha),
+            });
+        }
+        // The push lost a race (or the ref appeared concurrently). Re-read:
+        // if the branch now exists, that is success-by-convergence.
+        if let Some(at) = ls_remote_branch(&upstream_url, branch)? {
+            return Ok(EnsureBranchOutcome::AlreadyExists {
+                branch: branch.to_string(),
+                at: Sha::new(at),
+            });
+        }
+        Err(CloneError::Other(io::Error::other(format!(
+            "failed to create branch {branch} at {base_sha} on {upstream_url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))))
     }
 
     /// Recycle clones whose owner PID is dead **and** whose destination
@@ -5307,6 +5408,86 @@ mod tests {
             PushOutcome::AlreadyAtTip { tip } => assert_eq!(tip, base),
             other => panic!("expected AlreadyAtTip, got {other:?}"),
         }
+    }
+
+    // ---
+    // ensure_upstream_branch / upstream_tip (lazy topic-branch creation).
+    // ---
+
+    #[test]
+    fn ensure_upstream_branch_creates_missing_branch_at_base_tip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+        let default = source_default_branch(&source);
+        let upstream_url = source.to_string_lossy().to_string();
+
+        let outcome = pool.ensure_upstream_branch("topic/x", &default).unwrap();
+        match outcome {
+            EnsureBranchOutcome::Created { branch, at } => {
+                assert_eq!(branch, "topic/x");
+                assert_eq!(at, base);
+            }
+            other => panic!("expected Created, got {other:?}"),
+        }
+        // The branch now exists upstream, rooted at the default-branch tip.
+        let at = ls_remote_branch(&upstream_url, "topic/x").unwrap();
+        assert_eq!(at.as_deref(), Some(base.as_str()));
+    }
+
+    #[test]
+    fn ensure_upstream_branch_is_idempotent_when_branch_exists() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+        let default = source_default_branch(&source);
+
+        // First call creates it.
+        assert!(matches!(
+            pool.ensure_upstream_branch("topic/x", &default).unwrap(),
+            EnsureBranchOutcome::Created { .. }
+        ));
+        // Second call is a no-op reporting the existing tip.
+        match pool.ensure_upstream_branch("topic/x", &default).unwrap() {
+            EnsureBranchOutcome::AlreadyExists { branch, at } => {
+                assert_eq!(branch, "topic/x");
+                assert_eq!(at, base);
+            }
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ensure_upstream_branch_errors_when_base_ref_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let _rd = setup_repo(tmp.path(), "repo", &source);
+        let pool = Pool::open(tmp.path()).repo("repo");
+
+        let err = pool
+            .ensure_upstream_branch("topic/x", "no-such-base-branch")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no-such-base-branch"),
+            "error should name the missing base ref: {err}"
+        );
+    }
+
+    #[test]
+    fn upstream_tip_reports_tip_and_none_for_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&template_dir(&rd));
+        let pool = Pool::open(tmp.path()).repo("repo");
+        let default = source_default_branch(&source);
+
+        assert_eq!(pool.upstream_tip(&default).unwrap(), Some(base));
+        assert_eq!(pool.upstream_tip("nope-not-here").unwrap(), None);
     }
 
     // ---
