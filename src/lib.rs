@@ -697,7 +697,13 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
     })
 }
 
-/// Reset a clone to a clean state at a specific commit, then clean untracked files.
+/// Reset a clone to a clean state at a specific commit, then remove untracked
+/// files — but deliberately **keep gitignored ones** (`git clean -fd`, *not*
+/// `-fdx`). The gitignored footprint is the project's build cache (`target/`,
+/// `node_modules/`, …); preserving it across recycle is the whole point of a
+/// warm clone pool, so a reused slot hands the next allocator an incremental
+/// build instead of a cold one. Disk is bounded by slot eviction
+/// ([`clean_clones`]), not by wiping the cache on every reset.
 fn reset_to(dir: &Path, commit: impl AsRef<str>) -> io::Result<()> {
     let commit = commit.as_ref();
     debug!(
@@ -726,12 +732,12 @@ fn reset_to(dir: &Path, commit: impl AsRef<str>) -> io::Result<()> {
         );
         return Err(e);
     }
-    if let Err(e) = run_git(dir, &["clean", "-fdx"]) {
+    if let Err(e) = run_git(dir, &["clean", "-fd"]) {
         warn!(
             target: "clone_pool::reset_to",
             dir = %dir.display(),
             error = %e,
-            "reset_to: clean -fdx failed"
+            "reset_to: clean -fd failed"
         );
         return Err(e);
     }
@@ -1974,7 +1980,7 @@ fn prepare_clone(dest: &Path, template: &Path, base_commit: &str) -> io::Result<
 /// dropped. Useful when abandoning an agent's in-progress work.
 fn discard_changes(dir: &Path) -> io::Result<()> {
     run_git(dir, &["reset", "--hard", "HEAD"])?;
-    run_git(dir, &["clean", "-fdx"])?;
+    run_git(dir, &["clean", "-fd"])?;
     Ok(())
 }
 
@@ -2143,13 +2149,13 @@ fn strip_retained_refs(clone_dir: &Path) -> io::Result<()> {
 /// Ordering contract (all under one pool-lock acquisition):
 /// 1. anchor check — reject misrouted clones before touching them
 /// 2. dirty-tree check — reject if tracked-file changes exist
-/// 3. sanitize — `git reset --hard HEAD` + `git clean -fdx`
+/// 3. sanitize — `git reset --hard HEAD` + `git clean -fd`
 /// 4. rename into the next free slot
 /// 5. drop the allocation record
 ///
 /// The anchor check must be under the lock to close a TOCTOU against a
 /// concurrent [`allocate`] that may be writing the anchor for a brand-new
-/// pool. Lock-hold is bounded by the cost of `git clean -fdx`, which
+/// pool. Lock-hold is bounded by the cost of `git clean -fd`, which
 /// scales with the *untracked* footprint of the clone (build artifacts,
 /// generated files) — not by tracked-file changes. For pools backed by
 /// repos with large build trees this can be seconds, not milliseconds.
@@ -2179,7 +2185,7 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
         ));
     }
     run_git(clone_dir, &["reset", "--hard", "HEAD"])?;
-    run_git(clone_dir, &["clean", "-fdx"])?;
+    run_git(clone_dir, &["clean", "-fd"])?;
     // Strip any `refs/retained/**` refs the clone accumulated (e.g. via
     // the wildcard fetch path that predated C6, or any future code that
     // writes such refs into a clone). Without this, a recycled slot
@@ -2743,7 +2749,7 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 /// dead-PID record:
 ///
 /// - If `dest_path` is a valid clone, it is force-cleaned
-///   (`git reset --hard HEAD` + `git clean -fdx`) and renamed into a
+///   (`git reset --hard HEAD` + `git clean -fd`) and renamed into a
 ///   fresh recycled slot under `<repo_dir>/clones/`.
 /// - If `dest_path` is half-materialized (crash mid-clone), it is
 ///   force-removed.
@@ -4154,7 +4160,7 @@ impl AllocatedClone {
     /// anchor check rejects it (misrouted clone).
     ///
     /// Holds the pool lock for the entire body — anchor check, dirty
-    /// check, `git clean -fdx`, and the slot rename. The `clean -fdx`
+    /// check, `git clean -fd`, and the slot rename. The `clean -fd`
     /// cost scales with the *untracked* footprint of the clone (build
     /// artifacts, generated files), not tracked changes; for pools
     /// backed by repos with large build trees this can be seconds.
@@ -4178,7 +4184,7 @@ impl AllocatedClone {
 ///   mid-fetch — `dest` exists but isn't a valid git tree. The
 ///   sanitization commands fail; we wipe the directory and drop the
 ///   record so the path is reusable.
-/// - **Valid clone.** Sanitize (`reset --hard HEAD` + `clean -fdx`)
+/// - **Valid clone.** Sanitize (`reset --hard HEAD` + `clean -fd`)
 ///   and rename into the next free slot.
 fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneError> {
     let dest = &record.dest_path;
@@ -4191,7 +4197,7 @@ fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneEr
     // the dest isn't a valid git tree (probably a crash during
     // `clone_local`); force-remove it and treat the record as purged.
     if run_git(dest, &["reset", "--hard", "HEAD"]).is_err()
-        || run_git(dest, &["clean", "-fdx"]).is_err()
+        || run_git(dest, &["clean", "-fd"]).is_err()
     {
         std::fs::remove_dir_all(dest)?;
         return Ok(());
@@ -6517,7 +6523,7 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
 
-        // Untracked file — release should still succeed (clean -fdx handles it)
+        // Untracked file — release should still succeed (clean -fd handles it)
         fs::write(clone.join("build_artifact.o"), "binary junk").unwrap();
 
         let rd = tmp.path().join("repo");
@@ -7117,7 +7123,7 @@ mod tests {
 
     /// Anchor check fires before `release` mutates the clone, so a
     /// misrouted clone's untracked files survive the rejection — proving
-    /// no `git clean -fdx` ran. Regression for the prior ordering that
+    /// no `git clean -fd` ran. Regression for the prior ordering that
     /// did reset+clean before checking the anchor.
     #[test]
     fn release_rejects_misrouted_clone_without_mutating_it() {
@@ -7139,14 +7145,14 @@ mod tests {
         release(&warmup, &rd_a).unwrap();
 
         // Misrouted clone from an unrelated repo, with an untracked file
-        // a clean -fdx would wipe.
+        // a clean -fd would wipe.
         let dir_b = tmp.path().join("b");
         fs::create_dir(&dir_b).unwrap();
         let source_b = create_source_repo(&dir_b);
         let unrelated = tmp.path().join("unrelated");
         clone_local(&source_b, &unrelated).unwrap();
         let untracked = unrelated.join("scratch.txt");
-        fs::write(&untracked, "would be wiped by clean -fdx").unwrap();
+        fs::write(&untracked, "would be wiped by clean -fd").unwrap();
 
         let err = release(&unrelated, &rd_a).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -7154,6 +7160,37 @@ mod tests {
             untracked.exists(),
             "untracked file must survive — anchor check should reject \
              before reset/clean runs",
+        );
+    }
+
+    /// `reset_to`/`release` use `git clean -fd` (not `-fdx`), so a slot's
+    /// gitignored build cache (e.g. `target/`) survives recycle: re-allocating
+    /// hands the next job the prior artifacts, not a cold tree — the whole
+    /// point of a warm clone pool. Regression for the `-fdx` that wiped it.
+    #[test]
+    fn recycled_slot_preserves_ignored_build_artifacts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&template_dir(&rd));
+
+        // Allocate; mark a build-output dir ignored via `.git/info/exclude`
+        // (it lives in `.git`, so it survives reset/clean and the slot
+        // rename), then drop a cached artifact in it.
+        let s1 = tmp.path().join("s1");
+        allocate(&rd, &s1, &commit).unwrap();
+        fs::write(s1.join(".git/info/exclude"), "/build-out/\n").unwrap();
+        fs::create_dir_all(s1.join("build-out")).unwrap();
+        fs::write(s1.join("build-out").join("cached.o"), "artifact").unwrap();
+        release(&s1, &rd).unwrap();
+
+        // Re-allocate at the same commit reuses the recycled slot, which must
+        // still carry the ignored artifact.
+        let s2 = tmp.path().join("s2");
+        allocate(&rd, &s2, &commit).unwrap();
+        assert!(
+            s2.join("build-out").join("cached.o").exists(),
+            "gitignored build artifact must survive recycle (clean -fd, not -fdx)",
         );
     }
 
