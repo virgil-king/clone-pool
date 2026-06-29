@@ -3166,6 +3166,37 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
         .map_err(CloneError::from)
 }
 
+/// Anchor an **already-present** `sha` under `namespace` by creating
+/// `refs/retained/<namespace>/<sha>` in the retain target — even when the
+/// object is already retained under a *different* namespace.
+///
+/// This is the G5 primitive: a dependent/stacked job building on a base a
+/// sibling produced must hold its **own** job-scoped retain ref on that
+/// base, so the producer's teardown (`drop_retained` of the producer's
+/// namespace) can't reclaim the borrowed base out from under it.
+///
+/// Distinct from [`retain_commits`], which **skips shas already present**
+/// in the retain repo (so it would never create the dependent's ref for a
+/// base the producer already retained) and pushes from a working clone.
+/// This is a pure `update-ref` against the retain target for a sha that
+/// must already be present:
+/// - `Ok(true)` — the ref was created (object present).
+/// - `Ok(false)` — the object isn't in the retain target; can't anchor a
+///   phantom. The caller borrowed a base that was never retained — treat
+///   as a precondition violation, not a transient error.
+fn retain_borrowed(repo_dir: &Path, namespace: &str, sha: &str) -> Result<bool, CloneError> {
+    let _lock = PoolLock::acquire_retain(repo_dir)?;
+    let target = retain_target(repo_dir);
+    if !target.exists() || !has_commit(&target, sha)? {
+        return Ok(false);
+    }
+    run_git(
+        &target,
+        &["update-ref", &format!("refs/retained/{namespace}/{sha}"), sha],
+    )?;
+    Ok(true)
+}
+
 fn next_slot_index(clones_dir: &Path) -> io::Result<u32> {
     if !clones_dir.exists() {
         return Ok(0);
@@ -4061,6 +4092,17 @@ impl RepoPool {
     /// loudly rather than leaving a dangling ledger ref.
     pub fn record_merged(&self, sha: &Sha) -> Result<(), CloneError> {
         record_merged(&self.root, sha.as_str())
+    }
+
+    /// Anchor an already-retained `sha` under `namespace` (G5): create
+    /// `refs/retained/<namespace>/<sha>` so a dependent job holds its own
+    /// ref on a base a sibling produced, surviving the producer's
+    /// teardown drop. `Ok(true)` if anchored, `Ok(false)` if the object
+    /// isn't present (a precondition violation — the base was never
+    /// retained). Unlike [`Self::retain_commits`], it does not skip
+    /// already-present shas and needs no working clone.
+    pub fn retain_borrowed(&self, namespace: &str, sha: &Sha) -> Result<bool, CloneError> {
+        retain_borrowed(&self.root, namespace, sha.as_str())
     }
 
     /// Classify whether `sha` is durably readable from this pool's read
