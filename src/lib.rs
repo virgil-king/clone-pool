@@ -3140,22 +3140,36 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
     // under the retain lock; git's object DB tolerates a concurrent
     // retain writer, and the ancestry-free sha-direct fetch can't perturb
     // another caller's refs.
-    if !has_commit(&target, sha)? {
+    // Probe with `unwrap_or(false)`: a probe error (e.g. `cat-file -e` on a
+    // malformed object name) is treated as "not confirmed present", so we
+    // fall through to the fetch attempt rather than propagating a retryable
+    // `Other`. The object's real presence is re-confirmed after the fetch;
+    // a genuinely unrecordable sha then surfaces as terminal below.
+    if !has_commit(&target, sha).unwrap_or(false) {
         let upstream = template_origin_url(repo_dir)?;
+        // A merged sha is one the caller *just* pushed to this same
+        // origin, so an inability to land it is effectively terminal
+        // (re-fetching the same missing sha can't conjure it) — surface
+        // it as `UnresolvableRef` so callers fail fast rather than
+        // retrying a doomed ledger write. (The merge itself already
+        // landed upstream; a ledger miss is non-fatal at the call site.)
         if let Err(e) = fetch_sha_into(&target, &upstream, sha) {
-            return Err(CloneError::from(io::Error::other(format!(
-                "record_merged: merged sha {sha} absent from pool and \
-                 sha-direct fetch from origin failed: {e}"
-            ))));
+            return Err(CloneError::UnresolvableRef {
+                refspec: sha.to_string(),
+                details: format!(
+                    "record_merged: merged sha {sha} absent from pool and \
+                     sha-direct fetch from origin failed: {e}"
+                ),
+            });
         }
-        if !has_commit(&target, sha)? {
-            return Err(CloneError::from(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
+        if !has_commit(&target, sha).unwrap_or(false) {
+            return Err(CloneError::UnresolvableRef {
+                refspec: sha.to_string(),
+                details: format!(
                     "record_merged: merged sha {sha} not present after \
                      sha-direct fetch from origin (not reachable upstream)"
                 ),
-            )));
+            });
         }
     }
 
