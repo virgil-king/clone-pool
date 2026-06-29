@@ -186,6 +186,49 @@ fn record_merged_errors_loudly_when_sha_unfetchable() {
     );
 }
 
+/// G5 — a dependent's `retain_borrowed` anchor on a base a sibling
+/// produced survives the producer's teardown drop. `retain_borrowed`
+/// creates the dependent's own ref even though `retain_commits` would
+/// have skipped the already-present object.
+#[test]
+fn retain_borrowed_anchors_base_across_producer_teardown() {
+    let (_tmp, upstream, _work, main_tip) = upstream_with_main();
+    let pool_dir = upstream.parent().unwrap().join("pool");
+    let repo = Pool::open(&pool_dir).repo("alpha");
+    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+
+    // Producer authors an in-flight base and retains it under its own ns.
+    let slot = pool_dir.join("alpha-slot");
+    let clone = repo.allocate(&slot, main_tip.as_str()).unwrap();
+    std::fs::write(slot.join("base.txt"), "stacked base\n").unwrap();
+    let base = Sha::new(common::add_and_commit(&slot, "producer: topic-branch base"));
+    repo.retain_commits(&clone, "alpha-proj/pr-1", std::slice::from_ref(&base)).unwrap();
+
+    // Dependent anchors the SAME base under its own ns. retain_commits
+    // would skip it (already present); retain_borrowed must still create
+    // the dependent's ref.
+    assert!(
+        repo.retain_borrowed("alpha-proj/pr-2", &base).unwrap(),
+        "retain_borrowed anchors an already-present base"
+    );
+
+    // Producer tears down, dropping ITS namespace.
+    repo.drop_retained("alpha-proj/pr-1").unwrap();
+
+    // The dependent's ref and the base object both survive.
+    let mirror = repo.source_path();
+    assert_eq!(
+        git(&mirror, &["rev-parse", "--verify", &format!("refs/retained/alpha-proj/pr-2/{base}")]),
+        base.as_str(),
+        "dependent's borrowed-base ref survives the producer drop"
+    );
+    assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
+
+    // Anchoring a sha the pool does not hold is a precondition violation.
+    let absent = Sha::new("1234567890123456789012345678901234567890");
+    assert!(!repo.retain_borrowed("alpha-proj/pr-2", &absent).unwrap());
+}
+
 /// G7 — a read view for a branch with no resolvable upstream tip still
 /// materializes (falling back to the mirror's last-known ref) so the
 /// manager keeps its by-sha reads of durably-held shas.
