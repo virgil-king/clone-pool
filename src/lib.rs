@@ -93,6 +93,57 @@ fn retain_repo_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("retained.git")
 }
 
+/// Unified non-shallow bare mirror: `<repo_dir>/pool.git/`.
+///
+/// Its presence on disk selects the **unified layout**: a single object
+/// store that holds the origin branch tips, the `refs/retained/wip/**`
+/// archive, **and** the durable `refs/retained/merged/**` ledger, plus
+/// it is the source fresh slots clone from and the repo the manager read
+/// view roots in. It collapses the legacy `template/` + `retained.git/`
+/// split and, being non-shallow, needs no shallow-graft synthesis for
+/// the read view.
+///
+/// When `pool.git/` is absent the pool uses the **legacy layout**
+/// (shallow `template/` + separate bare `retained.git/`), unchanged.
+/// Existing pools therefore keep working untouched; only pools created
+/// via [`RepoPool::init_unified`] adopt the unified layout.
+fn mirror_dir(repo_dir: &Path) -> PathBuf {
+    repo_dir.join("pool.git")
+}
+
+/// True iff this pool uses the unified layout — i.e. the mirror exists.
+/// A single disk probe drives layout selection everywhere; no flag is
+/// stored on [`RepoPool`] (which serializes transparently as its path).
+fn is_unified(repo_dir: &Path) -> bool {
+    mirror_dir(repo_dir).is_dir()
+}
+
+/// The object store fresh slots clone from, the read view roots in, and
+/// `origin` is resolved against: the unified mirror if present, else the
+/// legacy shallow template. (`source_repo` and [`retain_target`] return
+/// the *same* `pool.git` under the unified layout — that collapse is the
+/// whole point — and the *different* `template/` vs `retained.git/`
+/// under the legacy layout.)
+fn source_repo(repo_dir: &Path) -> PathBuf {
+    let mirror = mirror_dir(repo_dir);
+    if mirror.is_dir() {
+        mirror
+    } else {
+        template_dir(repo_dir)
+    }
+}
+
+/// The object store retained WIP refs and the merged ledger are written
+/// to: the unified mirror if present, else the legacy bare retained.git.
+fn retain_target(repo_dir: &Path) -> PathBuf {
+    let mirror = mirror_dir(repo_dir);
+    if mirror.is_dir() {
+        mirror
+    } else {
+        retain_repo_path(repo_dir)
+    }
+}
+
 /// Read-only tip worktree for `branch`: `<repo_dir>/tip-<branch>/`, where
 /// `<branch>` is sanitized into a single filesystem-safe path component.
 /// The worktree is a linked worktree of the template, so it shares the
@@ -117,6 +168,25 @@ fn sanitize_branch_component(branch: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Per-reader, collision-free read-view worktree path:
+/// `<repo_dir>/read-<digest>/`, where `<digest>` is a stable hash of
+/// `owner_key` and `branch`.
+///
+/// G9: keying on a caller-supplied `owner_key` (e.g.
+/// project+instance) rather than only the branch name keeps concurrent
+/// managers from racing a hard-reset on one shared branch-named
+/// worktree, and the digest sidesteps the lossy
+/// [`sanitize_branch_component`] mapping that could otherwise serve the
+/// wrong tree for two distinct branches that sanitize alike.
+fn read_worktree_path(repo_dir: &Path, owner_key: &str, branch: &str) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    owner_key.hash(&mut hasher);
+    // Domain separator so ("a", "bc") and ("ab", "c") never collide.
+    0u8.hash(&mut hasher);
+    branch.hash(&mut hasher);
+    repo_dir.join(format!("read-{:016x}", hasher.finish()))
 }
 
 /// Anchor commit file: `<repo_dir>/anchor`. Holds the commit every
@@ -393,14 +463,16 @@ fn git_output(dir: &Path, args: &[&str]) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Read the template's `origin` remote URL. Used by the push primitives
-/// so the pool knows where upstream lives without callers passing it.
+/// Read the pool source repo's `origin` remote URL. Used by the push
+/// primitives so the pool knows where upstream lives without callers
+/// passing it. Resolves against the unified mirror when present, else
+/// the legacy template (both carry the same `origin`).
 fn template_origin_url(repo_dir: &Path) -> io::Result<String> {
-    let template = template_dir(repo_dir);
-    git_output(&template, &["config", "--get", "remote.origin.url"]).map_err(|e| {
+    let source = source_repo(repo_dir);
+    git_output(&source, &["config", "--get", "remote.origin.url"]).map_err(|e| {
         io::Error::other(format!(
-            "template {} has no origin remote: {e}",
-            template.display()
+            "pool source {} has no origin remote: {e}",
+            source.display()
         ))
     })
 }
@@ -822,6 +894,23 @@ fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Result<
     Ok(())
 }
 
+/// `git init --bare <dest>`. Shared by the retain repo, the unified
+/// mirror, and the merged ledger's lazy creation.
+fn git_init_bare(dest: &Path) -> io::Result<()> {
+    let out = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(dest)
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "git init --bare {:?} failed: {}",
+            dest,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Ensure the template inside `repo_dir` contains `branch`, fetching from
 /// `origin` if missing. Returns the resolved commit SHA for the branch.
 ///
@@ -837,16 +926,24 @@ fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Result<
 /// resolution but is documented to update an existing template's branch
 /// pointer, or by issuing a `git fetch` themselves).
 fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
-    let template = template_dir(repo_dir);
+    let source = source_repo(repo_dir);
     let check = Command::new("git")
         .args(["rev-parse", "--verify", branch])
-        .current_dir(&template)
+        .current_dir(&source)
         .output()?;
     if !check.status.success() {
-        run_git(&template, &["fetch", "--depth", "1", "origin", branch])?;
-        run_git(&template, &["branch", branch, "FETCH_HEAD"])?;
+        // The unified mirror is non-shallow by design (it roots the
+        // manager read view, which must `git show` arbitrary shas without
+        // a shallow boundary), so a freshly-added topic branch is fetched
+        // at full depth there; the legacy template stays depth-1.
+        if is_unified(repo_dir) {
+            run_git(&source, &["fetch", "origin", branch])?;
+        } else {
+            run_git(&source, &["fetch", "--depth", "1", "origin", branch])?;
+        }
+        run_git(&source, &["branch", branch, "FETCH_HEAD"])?;
     }
-    resolve_commit(&template, branch)
+    resolve_commit(&source, branch)
 }
 
 /// Ensure the template inside `repo_dir` exists and has the given branch.
@@ -869,6 +966,63 @@ fn ensure_pool_branch(
     }
     let refspec = branch.unwrap_or("HEAD");
     resolve_commit(&template, refspec)
+}
+
+/// Build a unified mirror at `dest` (a bare `pool.git`): `git init --bare`,
+/// `gc.auto=0` (so a stray repack never prunes objects a live slot or read
+/// worktree borrows), an `origin` remote, a **non-shallow** fetch of
+/// `branch`, and the branch landed as both `refs/remotes/origin/<branch>`
+/// (the tracking ref the pool keeps present-but-not-current) and
+/// `refs/heads/<branch>` + `HEAD` (so a local `git clone` of this bare
+/// mirror copies the objects and checks out the tip, exactly like cloning
+/// the legacy template). `dest` must not already exist.
+fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), CloneError> {
+    git_init_bare(dest)?;
+    // Disable auto-gc up front — before any object lands — so the mirror is
+    // never repacked out from under a borrowing slot or read worktree.
+    run_git(dest, &["config", "gc.auto", "0"])?;
+    // Accept pushes of commits whose history is shallow in the source clone
+    // (a retain push from a shallow slot). Harmless for the non-shallow
+    // mirror; future-proofs retaining without a manual deepen.
+    run_git(dest, &["config", "receive.shallowUpdate", "true"])?;
+    run_git(dest, &["remote", "add", "origin", source_url])?;
+    // Non-shallow fetch: lands the objects + `refs/remotes/origin/<branch>`
+    // via origin's default tracking refspec, and FETCH_HEAD at the tip.
+    run_git(dest, &["fetch", "--no-tags", "origin", branch])?;
+    let tip = resolve_commit(dest, "FETCH_HEAD")?;
+    run_git(dest, &["update-ref", &format!("refs/heads/{branch}"), &tip])?;
+    run_git(dest, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])?;
+    Ok(())
+}
+
+/// Ensure the **unified mirror** inside `repo_dir` exists and tracks
+/// `branch`, non-shallow. The unified-layout counterpart of
+/// [`ensure_pool_branch`]: it builds `<repo_dir>/pool.git/` (see
+/// [`build_mirror`]) instead of a shallow `template/`. Idempotent — a
+/// present mirror just has `branch` ensured. Returns the branch's
+/// resolved SHA.
+///
+/// The mirror is built into a temp dir and atomically renamed into place,
+/// so a crash mid-build never leaves a half-formed `pool.git/` that the
+/// layout probe ([`is_unified`]) would mistake for a ready unified pool.
+fn ensure_pool_mirror(
+    repo_dir: &Path,
+    source_url: &str,
+    branch: &str,
+) -> Result<String, CloneError> {
+    let mirror = mirror_dir(repo_dir);
+    if !mirror.is_dir() {
+        std::fs::create_dir_all(repo_dir)?;
+        let tmp = repo_dir.join("pool.git.tmp");
+        if tmp.exists() {
+            std::fs::remove_dir_all(&tmp)?;
+        }
+        build_mirror(&tmp, source_url, branch)?;
+        std::fs::rename(&tmp, &mirror)?;
+    } else {
+        ensure_branch(repo_dir, branch)?;
+    }
+    resolve_commit(&mirror, branch)
 }
 
 /// Read the pool anchor — a commit that every clone allocated from this
@@ -979,7 +1133,11 @@ enum AllocationClaim {
 )]
 fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Result<(), CloneError> {
     let base_commit = base_commit.as_ref();
-    let template = template_dir(repo_dir);
+    // Slots clone/fetch/resolve from the pool source repo: the unified
+    // mirror when present, else the legacy shallow template. (The local
+    // variable keeps the name `template` since it threads through the
+    // materialize helpers' `template` parameter unchanged.)
+    let template = source_repo(repo_dir);
     info!(
         target: "clone_pool::allocate",
         repo_dir = %repo_dir.display(),
@@ -1161,6 +1319,100 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
         worktree = %worktree.display(),
         tip = %tip,
         "tip_worktree: ready"
+    );
+    Ok(worktree)
+}
+
+/// Build the manager **read view**: a native detached worktree off the
+/// pool **source repo** (the non-shallow unified mirror when present),
+/// returning its path. Because the mirror is non-shallow and holds the
+/// origin tips, the `refs/retained/wip/**` archive, and the
+/// `refs/retained/merged/**` ledger in one object store, this single
+/// worktree can `git show`/`diff` the branch tip **and** any retained or
+/// merged sha — with no advance knowledge of which sha and no
+/// shallow-graft synthesis.
+///
+/// `owner_key` scopes the worktree per reader (G9): two managers from
+/// different projects get distinct worktrees and never race a hard-reset
+/// on a shared one. See [`read_worktree_path`].
+///
+/// **G7 — tip-resolve is non-fatal.** The worktree is materialized
+/// *unconditionally*. If `branch`'s tip can't be resolved against origin
+/// (e.g. a topic branch merged + deleted upstream), we open at a
+/// fallback (the mirror's local label for `branch`, else `HEAD`) and emit
+/// a loud stale-tip warning rather than failing — the durably-held shas
+/// the manager came to read remain readable by sha regardless of whether
+/// the branch still exists. Only a mirror with *no* resolvable ref at all
+/// is a hard error.
+///
+/// Holds the pool lock for the duration (registers a linked worktree and
+/// creates a directory under `repo_dir`), like [`tip_worktree`].
+fn read_worktree(repo_dir: &Path, branch: &str, owner_key: &str) -> Result<PathBuf, CloneError> {
+    let source = source_repo(repo_dir);
+    let worktree = read_worktree_path(repo_dir, owner_key, branch);
+    info!(
+        target: "clone_pool::read_worktree",
+        repo_dir = %repo_dir.display(),
+        branch = %branch,
+        worktree = %worktree.display(),
+        "read_worktree: entry"
+    );
+
+    let _lock = PoolLock::acquire(repo_dir)?;
+
+    // Resolve the branch tip against origin so the view opens at the real
+    // upstream tip — but never let an unresolvable tip deny the manager
+    // its by-sha ledger reads (G7).
+    let checkout = match resolve_input_to_sha(&source, branch) {
+        Ok(tip) => tip,
+        Err(e) => {
+            // Fall back to a stored last-known tip: the mirror's local
+            // label for `branch` (kept present-but-not-current), else the
+            // mirror's HEAD. Either is a valid GC-rooted checkout point;
+            // the manager's actual targets are read by sha from the full
+            // ODB regardless of which commit is checked out.
+            let fallback = resolve_commit(&source, branch)
+                .or_else(|_| resolve_commit(&source, "HEAD"));
+            match fallback {
+                Ok(sha) => {
+                    warn!(
+                        target: "clone_pool::read_worktree",
+                        branch = %branch,
+                        fallback = %sha,
+                        error = %e,
+                        "read_worktree: branch tip unresolvable upstream \
+                         (merged+deleted?); opening read view at fallback. \
+                         By-sha ledger/retained reads are unaffected."
+                    );
+                    sha
+                }
+                Err(fe) => {
+                    return Err(CloneError::from(io::Error::other(format!(
+                        "read_worktree: cannot resolve {branch} tip \
+                         ({e}) and no fallback ref in pool source: {fe}"
+                    ))));
+                }
+            }
+        }
+    };
+
+    let worktree_str = worktree.to_string_lossy();
+    if worktree.exists() {
+        // Refresh this owner's existing read view to the current tip. A
+        // hard reset is safe — a read view holds nothing to preserve.
+        reset_to(&worktree, &checkout)?;
+    } else {
+        run_git(
+            &source,
+            &["worktree", "add", "--detach", &worktree_str, &checkout],
+        )?;
+    }
+
+    info!(
+        target: "clone_pool::read_worktree",
+        worktree = %worktree.display(),
+        checkout = %checkout,
+        "read_worktree: ready"
     );
     Ok(worktree)
 }
@@ -1595,7 +1847,7 @@ fn try_fetch_retain_only_commit_into(
         commit = %commit,
         "try_fetch_retain_only: entry"
     );
-    let retain_repo = retain_repo_path(repo_dir);
+    let retain_repo = retain_target(repo_dir);
     if !retain_repo.exists() {
         debug!(
             target: "clone_pool::retain_fetch",
@@ -1828,7 +2080,7 @@ fn materialize_allocation(
             // Without this check, allocate would fall through to
             // `clone_local + reset_to` which fails with "fatal: reference
             // is not a tree" for a SHA that doesn't exist in the template.
-            let retain_repo = retain_repo_path(repo_dir);
+            let retain_repo = retain_target(repo_dir);
             debug!(
                 target: "clone_pool::materialize",
                 "materialize: FreshClone - probing retain"
@@ -2283,7 +2535,7 @@ fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<(
     // a slow upstream here never stalls concurrent pool operations.
     // ----------------------------------------------------------------
     if !has_commit(clone_dir, new_commit)? {
-        let template = template_dir(repo_dir);
+        let template = source_repo(repo_dir);
         let template_str = template
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
@@ -2293,7 +2545,7 @@ fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<(
         // under FETCH_HEAD without creating any refs/retained ref in the
         // clone; reset_to pins it as reachable from HEAD).
         if !has_commit(clone_dir, new_commit)? {
-            let retain_repo = retain_repo_path(repo_dir);
+            let retain_repo = retain_target(repo_dir);
             if retain_repo.exists() && has_commit(&retain_repo, new_commit)? {
                 let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
@@ -2367,20 +2619,13 @@ fn retain_commits(
     // so the lock is never held across network I/O.
     let _lock = PoolLock::acquire_retain(repo_dir)?;
 
-    let retain_repo = retain_repo_path(repo_dir);
+    // Retained WIP refs land in the retain target: the unified mirror
+    // when present (it already exists, created at init), else the legacy
+    // bare retained.git (lazily `git init --bare`'d here on first use).
+    let retain_repo = retain_target(repo_dir);
     if !retain_repo.exists() {
         std::fs::create_dir_all(repo_dir)?;
-        let out = Command::new("git")
-            .args(["init", "--bare"])
-            .arg(&retain_repo)
-            .output()?;
-        if !out.status.success() {
-            return Err(io::Error::other(format!(
-                "git init --bare {:?} failed: {}",
-                retain_repo,
-                String::from_utf8_lossy(&out.stderr)
-            )));
-        }
+        git_init_bare(&retain_repo)?;
     }
 
     // Pool clones are shallow — the template fetches branch tips at
@@ -2474,7 +2719,7 @@ fn retain_commits(
 /// The function is idempotent: if no refs exist for the given namespace (or if
 /// `retained.git` doesn't exist at all), it returns `Ok(())` without error.
 fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
-    let retain_repo = retain_repo_path(repo_dir);
+    let retain_repo = retain_target(repo_dir);
     if !retain_repo.exists() {
         return Ok(());
     }
@@ -2519,6 +2764,71 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Record `sha` in the durable merged-sha ledger:
+/// `refs/retained/merged/<sha>` in the retain target (the unified mirror,
+/// or a legacy bare retained.git). The **write-through record** of a
+/// merge result — written on every successful merge and never
+/// auto-dropped, so a manager can read a merged sha long after the job
+/// that produced it is gone. (Job WIP namespaces are still dropped at
+/// teardown; only `merged/` persists.)
+///
+/// Idempotent: re-recording an already-ledgered sha is a no-op, so a
+/// kedge crash/replay between merge and ledger-write is harmless (INV-4,
+/// G3).
+///
+/// **Fetch-if-absent (G4).** A merge oid created by a backend the pool
+/// never saw — GitHub's merge commit being the motivating case — is not
+/// yet in the retain target. When `sha` is absent, this sha-direct
+/// fetches it from origin before writing the ref. If it still can't be
+/// landed (not reachable upstream, offline), the call fails **loudly**
+/// rather than writing a dangling ledger ref the read view would later
+/// surface as `bad object`.
+fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
+    let target = retain_target(repo_dir);
+
+    // Phase 1 (locked, brief): ensure the retain target exists. The
+    // unified mirror always does (init_unified built it); a legacy
+    // retained.git is lazily created here when a merge is recorded
+    // before any WIP was retained. The retain lock closes the
+    // double-`init --bare` race exactly as in `retain_commits`.
+    {
+        let _lock = PoolLock::acquire_retain(repo_dir)?;
+        if !target.exists() {
+            std::fs::create_dir_all(repo_dir)?;
+            git_init_bare(&target)?;
+        }
+    }
+
+    // Phase 2 (lock-free): G4 fetch-if-absent. Network I/O must never run
+    // under the retain lock; git's object DB tolerates a concurrent
+    // retain writer, and the ancestry-free sha-direct fetch can't perturb
+    // another caller's refs.
+    if !has_commit(&target, sha)? {
+        let upstream = template_origin_url(repo_dir)?;
+        if let Err(e) = fetch_sha_into(&target, &upstream, sha) {
+            return Err(CloneError::from(io::Error::other(format!(
+                "record_merged: merged sha {sha} absent from pool and \
+                 sha-direct fetch from origin failed: {e}"
+            ))));
+        }
+        if !has_commit(&target, sha)? {
+            return Err(CloneError::from(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "record_merged: merged sha {sha} not present after \
+                     sha-direct fetch from origin (not reachable upstream)"
+                ),
+            )));
+        }
+    }
+
+    // Phase 3 (locked): write the durable ledger ref. `update-ref` to the
+    // same value is a no-op, so the write is idempotent under replay.
+    let _lock = PoolLock::acquire_retain(repo_dir)?;
+    run_git(&target, &["update-ref", &format!("refs/retained/merged/{sha}"), sha])
+        .map_err(CloneError::from)
 }
 
 fn next_slot_index(clones_dir: &Path) -> io::Result<u32> {
@@ -3062,8 +3372,8 @@ impl Pool {
     }
 
     /// Enumerate the initialized repos in this pool. A directory is
-    /// considered a repo iff it has a `template/` subdirectory.
-    /// Returns repos sorted by name.
+    /// considered a repo iff it has a pool source repo — unified
+    /// `pool.git/` or legacy `template/`. Returns repos sorted by name.
     pub fn repos(&self) -> Result<Vec<RepoPool>, CloneError> {
         if !self.root.exists() {
             return Ok(Vec::new());
@@ -3071,7 +3381,7 @@ impl Pool {
         let mut entries: Vec<_> = std::fs::read_dir(&self.root)?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .filter(|e| template_dir(&e.path()).exists())
+            .filter(|e| source_repo(&e.path()).exists())
             .collect();
         entries.sort_by_key(|e| e.file_name());
         Ok(entries
@@ -3103,6 +3413,24 @@ impl Pool {
 #[serde(transparent)]
 pub struct RepoPool {
     root: PathBuf,
+}
+
+/// Result of [`RepoPool::reachable`] — whether a sha is durably readable
+/// from the pool's read view (G10). Typed so callers branch on a real
+/// distinction rather than parsing `git`'s `bad object` stderr; mirrors
+/// the spirit of curia's `dispatch_invariant::assert_shas_reachable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reachable {
+    /// The object is present in the pool source repo (mirror/template):
+    /// a current tip, a `refs/retained/merged/<sha>` ledger entry, or a
+    /// live retained WIP artifact. `git show <sha>` in a read worktree
+    /// succeeds.
+    Held,
+    /// The object is **not** held by the pool. A read view naming it
+    /// emits `fatal: bad object` — permanently unavailable, not
+    /// transient. Distinguishes "lost work / never recorded" from a
+    /// retryable transport error.
+    NotHeld,
 }
 
 /// Advisory result of [`RepoPool::preflight_push_retained`]. Models a
@@ -3267,9 +3595,11 @@ impl RepoPool {
         template_dir(&self.root)
     }
 
-    /// True iff the repo has been initialized (template exists).
+    /// True iff the repo has been initialized — the pool source repo
+    /// exists in either layout (unified `pool.git/` or legacy
+    /// `template/`).
     pub fn is_initialized(&self) -> bool {
-        template_dir(&self.root).exists()
+        source_repo(&self.root).exists()
     }
 
     /// Initialize the template by shallow-cloning `source_url` (URL or
@@ -3279,6 +3609,36 @@ impl RepoPool {
     /// Returns the resolved SHA of the requested ref.
     pub fn init(&self, source_url: &str, branch: Option<&str>) -> Result<Sha, CloneError> {
         ensure_pool_branch(&self.root, source_url, branch).map(Sha::new)
+    }
+
+    /// Initialize this repo in the **unified layout**: a single
+    /// non-shallow bare mirror (`<repo_dir>/pool.git/`) that holds the
+    /// origin tips, the `refs/retained/wip/**` archive, and the durable
+    /// `refs/retained/merged/**` ledger, and that fresh slots clone from
+    /// and the read view roots in. Unlike [`Self::init`] (legacy shallow
+    /// `template/` + separate `retained.git/`), `branch` is required —
+    /// unified pools are created per base branch. Idempotent. Returns the
+    /// branch's resolved SHA.
+    ///
+    /// Once `pool.git/` exists, every other pool operation
+    /// (`allocate`/`retain_commits`/`resolve`/`record_merged`/…) detects
+    /// the unified layout by disk probe ([`is_unified`]) and routes to
+    /// the mirror automatically — no layout flag is stored.
+    pub fn init_unified(&self, source_url: &str, branch: &str) -> Result<Sha, CloneError> {
+        ensure_pool_mirror(&self.root, source_url, branch).map(Sha::new)
+    }
+
+    /// True iff this repo uses the unified layout (the mirror exists).
+    pub fn is_unified(&self) -> bool {
+        is_unified(&self.root)
+    }
+
+    /// Path to this repo's pool **source repo** — the unified mirror
+    /// (`pool.git/`) when present, else the legacy `template/`. This is
+    /// the object store fresh slots clone from and the read view roots
+    /// in. Useful for diagnostics and test fixtures.
+    pub fn source_path(&self) -> PathBuf {
+        source_repo(&self.root)
     }
 
     /// Ensure the template has `branch` (fetches it if missing). Returns
@@ -3296,7 +3656,7 @@ impl RepoPool {
     /// [`Self::ensure_branch`] to explicitly refresh a branch before
     /// resolving if you need the current upstream tip.
     pub fn resolve(&self, refspec: impl AsRef<str>) -> Result<Sha, CloneError> {
-        resolve_commit(&template_dir(&self.root), refspec.as_ref()).map(Sha::new)
+        resolve_commit(&source_repo(&self.root), refspec.as_ref()).map(Sha::new)
     }
 
     /// Ensure a read-only worktree checked out at `branch`'s current tip
@@ -3315,6 +3675,54 @@ impl RepoPool {
     /// lock-free and race-safe against concurrent allocations.
     pub fn tip_worktree(&self, branch: &str) -> Result<PathBuf, CloneError> {
         tip_worktree(&self.root, branch)
+    }
+
+    /// Build (or refresh) the manager **read view** for `branch`, scoped
+    /// to `owner_key`, and return its worktree path. A native detached
+    /// worktree off the pool source repo — under the unified layout the
+    /// non-shallow mirror — so it can `git show`/`diff` the branch tip
+    /// **and** any retained or merged sha from one object store, with no
+    /// advance knowledge of which sha.
+    ///
+    /// `owner_key` should uniquely identify the reading manager instance
+    /// (e.g. `project+instance`) so concurrent readers get distinct
+    /// worktrees (G9). Tip-resolve is non-fatal (G7): a deleted topic
+    /// branch still yields a usable view for by-sha reads.
+    ///
+    /// Pair with [`Self::reachable`] to classify a specific sha as
+    /// durably held vs not before instructing an agent to read it.
+    pub fn read_worktree(&self, branch: &str, owner_key: &str) -> Result<PathBuf, CloneError> {
+        read_worktree(&self.root, branch, owner_key)
+    }
+
+    /// Record `sha` in the durable merged-sha ledger
+    /// (`refs/retained/merged/<sha>`). The write-through record of a
+    /// merge result: written on every successful merge, never
+    /// auto-dropped, and idempotent under replay (G3, INV-4). If `sha` is
+    /// not yet in the pool (a GitHub-created merge oid), it is sha-direct
+    /// fetched from origin first (G4); a sha that can't be landed fails
+    /// loudly rather than leaving a dangling ledger ref.
+    pub fn record_merged(&self, sha: &Sha) -> Result<(), CloneError> {
+        record_merged(&self.root, sha.as_str())
+    }
+
+    /// Classify whether `sha` is durably readable from this pool's read
+    /// view (G10): present in the pool source repo as a current tip, a
+    /// `refs/retained/merged/<sha>` ledger entry, or a live retained WIP
+    /// artifact. A pure object-presence probe — takes no locks, mutates
+    /// nothing. [`Reachable::NotHeld`] means a read view naming the sha
+    /// would emit `fatal: bad object`; treat it as permanently
+    /// unavailable (non-retryable), not transient.
+    pub fn reachable(&self, sha: &Sha) -> Result<Reachable, CloneError> {
+        let source = source_repo(&self.root);
+        if !source.exists() {
+            return Ok(Reachable::NotHeld);
+        }
+        Ok(if has_commit(&source, sha.as_str())? {
+            Reachable::Held
+        } else {
+            Reachable::NotHeld
+        })
     }
 
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
@@ -3472,7 +3880,7 @@ impl RepoPool {
     /// would do (e.g. council's `validate_starting_refs` checking that
     /// a manager-supplied sha is known before accepting it).
     pub fn retain_has_commit(&self, commit: &Sha) -> Result<bool, CloneError> {
-        let retain_repo = retain_repo_path(&self.root);
+        let retain_repo = retain_target(&self.root);
         if !retain_repo.exists() {
             return Ok(false);
         }
@@ -3504,7 +3912,7 @@ impl RepoPool {
         target_branch: &str,
     ) -> Result<PreflightResult, CloneError> {
         let upstream_url = template_origin_url(&self.root)?;
-        let retain_repo = retain_repo_path(&self.root);
+        let retain_repo = retain_target(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -3572,7 +3980,7 @@ impl RepoPool {
         expected_target_at: &Sha,
     ) -> Result<PushOutcome, CloneError> {
         let upstream_url = template_origin_url(&self.root)?;
-        let retain_repo = retain_repo_path(&self.root);
+        let retain_repo = retain_target(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -3822,7 +4230,7 @@ impl RepoPool {
         target_branch: &str,
         force: bool,
     ) -> Result<RemotePushOutcome, CloneError> {
-        let retain_repo = retain_repo_path(&self.root);
+        let retain_repo = retain_target(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
