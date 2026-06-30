@@ -1035,23 +1035,46 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
 /// The mirror is built into a temp dir and atomically renamed into place,
 /// so a crash mid-build never leaves a half-formed `pool.git/` that the
 /// layout probe ([`is_unified`]) would mistake for a ready unified pool.
+///
+/// **Never implicitly migrates a legacy pool.** If `pool.git/` is absent
+/// but a legacy `template/` already exists, the pool was initialized in
+/// the legacy layout and may hold in-flight retained refs in
+/// `retained.git/`; silently building a fresh mirror would orphan them.
+/// In that case this leaves the pool legacy (idempotently ensuring the
+/// branch in the template) so callers can flip uniformly to
+/// `init_unified` without risking existing pools. Migrating a legacy pool
+/// to unified is a deliberate, separate operation (drain-and-recreate, or
+/// an in-place transform) — once its directory is recreated empty, the
+/// next `init_unified` builds the mirror.
 fn ensure_pool_mirror(
     repo_dir: &Path,
     source_url: &str,
     branch: &str,
 ) -> Result<String, CloneError> {
     let mirror = mirror_dir(repo_dir);
-    if !mirror.is_dir() {
-        std::fs::create_dir_all(repo_dir)?;
-        let tmp = repo_dir.join("pool.git.tmp");
-        if tmp.exists() {
-            std::fs::remove_dir_all(&tmp)?;
-        }
-        build_mirror(&tmp, source_url, branch)?;
-        std::fs::rename(&tmp, &mirror)?;
-    } else {
+    if mirror.is_dir() {
         ensure_branch(repo_dir, branch)?;
+        return resolve_commit(&mirror, branch);
     }
+    if template_dir(repo_dir).exists() {
+        // Existing legacy pool — do not clobber. Stay legacy; ensure the
+        // branch in the template and resolve against it.
+        warn!(
+            target: "clone_pool::init",
+            repo_dir = %repo_dir.display(),
+            "init_unified on an existing legacy pool: leaving it legacy \
+             (migration to the unified mirror is a separate operation)"
+        );
+        return ensure_pool_branch(repo_dir, source_url, Some(branch));
+    }
+    // Brand-new pool: build the unified mirror.
+    std::fs::create_dir_all(repo_dir)?;
+    let tmp = repo_dir.join("pool.git.tmp");
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    build_mirror(&tmp, source_url, branch)?;
+    std::fs::rename(&tmp, &mirror)?;
     resolve_commit(&mirror, branch)
 }
 
