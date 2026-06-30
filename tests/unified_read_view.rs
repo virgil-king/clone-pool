@@ -55,6 +55,31 @@ fn upstream_with_main() -> (tempfile::TempDir, std::path::PathBuf, std::path::Pa
     (tmp, upstream, work, Sha::new(tip))
 }
 
+/// init_unified must never implicitly migrate an already-initialized
+/// legacy pool — that would orphan its retained.git in-flight refs. It
+/// stays legacy until the directory is deliberately recreated.
+#[test]
+fn init_unified_does_not_clobber_existing_legacy_pool() {
+    let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
+    let pool_dir = upstream.parent().unwrap().join("pool");
+    let repo = Pool::open(&pool_dir).repo("alpha");
+
+    // Initialize LEGACY first.
+    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
+    assert!(!repo.is_unified(), "legacy init must not select the unified layout");
+
+    // init_unified on the existing legacy pool is a no-op (stays legacy).
+    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+    assert!(
+        !repo.is_unified(),
+        "init_unified must leave an existing legacy pool legacy (no clobber)"
+    );
+    assert!(
+        !pool_dir.join("alpha").join("pool.git").exists(),
+        "no mirror may be created over a legacy pool"
+    );
+}
+
 /// M1 — the core gate: one read worktree off the unified mirror shows the
 /// tip, a retained WIP artifact, and a merged-ledger sha.
 #[test]
