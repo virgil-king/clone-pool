@@ -79,6 +79,49 @@ Pool-level names (the `<name>` directory) carry no naming convention —
 any identifier works. Internal subdirectories (`template/`, `clones/`,
 `allocated/`, `retained.git/`) and files (`anchor`, `lock`) are
 fixed-named; the umbrella keeps them from colliding with sibling repos.
+The layout above is the **legacy** one; a repo can instead be initialized
+in the unified layout below.
+
+### Unified layout (write-through ledger + full-ODB read view)
+
+The unified layout replaces the shallow `template/` and the separate
+`retained.git/` with a single non-shallow bare mirror:
+
+```
+<pool-dir>/
+└── <name>/
+    ├── pool.git/          # non-shallow bare mirror:
+    │                      #   origin tips,
+    │                      #   refs/retained/<namespace>/**  (in-flight WIP),
+    │                      #   refs/retained/merged/<sha>     (durable ledger)
+    ├── clones/            # recycled slots (as above)
+    ├── allocated/
+    ├── read-<digest>/     # detached read-view worktrees, one per (owner, branch)
+    ├── anchor
+    └── lock
+```
+
+The layout is selected by disk probe — `pool.git/` present means unified —
+so no flag is stored and every operation routes automatically
+(`is_unified`). The two never mix in one repo: `init_unified` refuses an
+existing legacy pool rather than migrate it in place.
+
+The full-depth mirror lets an engine inspect **any** commit a session
+produced by sha, with no advance knowledge of which and no fetch. The
+public surface (see rustdoc for contracts):
+
+- `init_unified(source_url, branch)` — build the mirror for a base branch.
+- `record_merged(sha)` — write the durable `refs/retained/merged/<sha>`
+  ledger entry on a merge (fetching a not-yet-present merge oid first); the
+  write-through record of a merge result.
+- `retain_borrowed(namespace, sha)` — anchor an already-retained sha under a
+  new namespace, so a dependent job holds its own ref on a base a sibling
+  produced and survives the producer's teardown drop.
+- `read_worktree(branch, owner_key)` — build/refresh a detached read-view
+  worktree off the mirror; `remove_read_view` / `prune_read_views` release
+  one and reclaim stale ones.
+- `reachable(sha)` — classify a sha as durably held (reachable from some
+  ref) vs not, so a reader can tell recorded work from a permanent miss.
 
 ## Quickstart
 
