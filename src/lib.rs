@@ -1118,15 +1118,23 @@ fn ensure_pool_mirror(
         return resolve_commit(&mirror, branch);
     }
     if template_dir(repo_dir).exists() {
-        // Existing legacy pool — do not clobber. Stay legacy; ensure the
-        // branch in the template and resolve against it.
-        warn!(
-            target: "clone_pool::init",
-            repo_dir = %repo_dir.display(),
-            "init_unified on an existing legacy pool: leaving it legacy \
-             (migration to the unified mirror is a separate operation)"
-        );
-        return ensure_pool_branch(repo_dir, source_url, Some(branch));
+        // Existing legacy pool. Do NOT clobber it (rebuilding a mirror over
+        // it would orphan any in-flight retained refs in retained.git), and
+        // do NOT silently succeed as legacy: a caller that asked for
+        // `init_unified` and got `Ok` would assume the full-ODB read view it
+        // does not actually have. Refuse loudly so the postcondition holds
+        // (`Ok` ⟹ `is_unified()`). Migrating a legacy pool to the unified
+        // mirror is a deliberate, separate operation (drain-and-recreate).
+        return Err(CloneError::Other(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "init_unified: {} is already initialized in the legacy layout \
+                 and was left untouched. Migrate it to the unified mirror \
+                 (drain-and-recreate) before calling init_unified, or keep \
+                 using the legacy init/allocate API.",
+                repo_dir.display()
+            ),
+        )));
     }
     // Brand-new pool: build the unified mirror.
     let tmp = repo_dir.join("pool.git.tmp");
@@ -4104,12 +4112,19 @@ impl RepoPool {
 
     /// Initialize this repo in the **unified layout**: a single
     /// non-shallow bare mirror (`<repo_dir>/pool.git/`) that holds the
-    /// origin tips, the `refs/retained/wip/**` archive, and the durable
-    /// `refs/retained/merged/**` ledger, and that fresh slots clone from
-    /// and the read view roots in. Unlike [`Self::init`] (legacy shallow
-    /// `template/` + separate `retained.git/`), `branch` is required —
-    /// unified pools are created per base branch. Idempotent. Returns the
+    /// origin tips, the retained-WIP archive (`refs/retained/<namespace>/**`),
+    /// and the durable `refs/retained/merged/**` ledger, and that fresh
+    /// slots clone from and the read view roots in. Unlike [`Self::init`]
+    /// (legacy shallow `template/` + separate `retained.git/`), `branch` is
+    /// required — unified pools are created per base branch. Returns the
     /// branch's resolved SHA.
+    ///
+    /// Idempotent on an already-unified pool (it just ensures `branch`).
+    /// **Refuses an existing *legacy* pool** with an error rather than
+    /// clobber it (which would orphan in-flight `retained.git` refs) or
+    /// silently succeed while leaving it legacy — so `Ok` implies
+    /// [`Self::is_unified`]. Migrate a legacy pool (drain-and-recreate)
+    /// before calling this.
     ///
     /// Once `pool.git/` exists, every other pool operation
     /// (`allocate`/`retain_commits`/`resolve`/`record_merged`/…) detects
@@ -4184,6 +4199,45 @@ impl RepoPool {
     /// durably held vs not before instructing an agent to read it.
     pub fn read_worktree(&self, branch: &str, owner_key: &str) -> Result<PathBuf, CloneError> {
         read_worktree(&self.root, branch, owner_key)
+    }
+
+    /// Release the read view for `(branch, owner_key)` created by
+    /// [`Self::read_worktree`]: deregister it from the pool source repo and
+    /// delete the checkout. A no-op if that view was never created (or was
+    /// already released), so it is idempotent.
+    ///
+    /// Read views are otherwise retained per `(owner_key, branch)` for the
+    /// life of the pool; call this when a reader (e.g. a completed project)
+    /// is done so their checkouts don't accumulate. Serialized under the
+    /// pool lock — safe against a concurrent `read_worktree` for a
+    /// *different* owner, but must not run while this owner is still reading
+    /// its own view.
+    pub fn remove_read_view(&self, branch: &str, owner_key: &str) -> Result<(), CloneError> {
+        let source = source_repo(&self.root);
+        let worktree = read_worktree_path(&self.root, owner_key, branch);
+        let _lock = PoolLock::acquire(&self.root)?;
+        if source.exists() && worktree.exists() {
+            run_git(
+                &source,
+                &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Reclaim read-view worktrees whose checkout directories vanished
+    /// out-of-band (crash cleanup): runs `git worktree prune` on the pool
+    /// source repo, dropping the stale administrative registrations so they
+    /// don't leak. Live read views (dir still present) are untouched.
+    /// Serialized under the pool lock.
+    pub fn prune_read_views(&self) -> Result<(), CloneError> {
+        let source = source_repo(&self.root);
+        if !source.exists() {
+            return Ok(());
+        }
+        let _lock = PoolLock::acquire(&self.root)?;
+        run_git(&source, &["worktree", "prune"])?;
+        Ok(())
     }
 
     /// Record `sha` in the durable merged-sha ledger
