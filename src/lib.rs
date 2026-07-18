@@ -181,12 +181,26 @@ fn sanitize_branch_component(branch: &str) -> String {
 /// [`sanitize_branch_component`] mapping that could otherwise serve the
 /// wrong tree for two distinct branches that sanitize alike.
 fn read_worktree_path(repo_dir: &Path, owner_key: &str, branch: &str) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    owner_key.hash(&mut hasher);
-    // Domain separator so ("a", "bc") and ("ab", "c") never collide.
-    0u8.hash(&mut hasher);
-    branch.hash(&mut hasher);
-    repo_dir.join(format!("read-{:016x}", hasher.finish()))
+    // FNV-1a/64 over owner_key, a domain-separator byte, and branch. A fixed
+    // algorithm — *not* std's `DefaultHasher`, whose output is explicitly not
+    // stable across toolchains — so a given (owner_key, branch) maps to the
+    // same `read-<digest>` path across rebuilds. Otherwise a compiler bump
+    // would re-key every read view and orphan the existing worktrees.
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    // Domain separator (0u8) so ("a", "bc") and ("ab", "c") never collide.
+    let sep = [0u8];
+    for &b in owner_key
+        .as_bytes()
+        .iter()
+        .chain(sep.iter())
+        .chain(branch.as_bytes())
+    {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    repo_dir.join(format!("read-{h:016x}"))
 }
 
 /// Anchor commit file: `<repo_dir>/anchor`. Holds the commit every
@@ -617,7 +631,16 @@ fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
     // arbitrary SHAs (uploadpack.allowAnySHA1InWant or allowReachable).
     // For local-path remotes (the common test fixture) it always works;
     // for remote servers, allowReachableSHA1InWant=true is the default.
-    run_git(dir, &["fetch", "--no-tags", upstream_url, sha])
+    //
+    // `--no-write-fetch-head`: a by-explicit-sha object-materialization fetch.
+    // Callers resolve the object by its known sha, never via FETCH_HEAD, so
+    // suppressing the FETCH_HEAD write keeps this (often lock-free) fetch from
+    // racing a concurrent `ensure_branch`/allocator that reads FETCH_HEAD in
+    // the same repo.
+    run_git(
+        dir,
+        &["fetch", "--no-tags", "--no-write-fetch-head", upstream_url, sha],
+    )
 }
 
 /// `git merge-base --is-ancestor` in `dir`. Returns `true` if `ancestor`
@@ -1052,6 +1075,18 @@ fn ensure_pool_mirror(
     branch: &str,
 ) -> Result<String, CloneError> {
     let mirror = mirror_dir(repo_dir);
+    // Fast path: an already-published mirror is observable without the lock.
+    if mirror.is_dir() {
+        ensure_branch(repo_dir, branch)?;
+        return resolve_commit(&mirror, branch);
+    }
+    // Otherwise serialize under the pool lock: the build-into-tmp + publish
+    // rename (and the legacy-vs-brand-new decision) must not race a
+    // concurrent initializer sharing the same `pool.git.tmp`.
+    std::fs::create_dir_all(repo_dir)?;
+    let _lock = PoolLock::acquire(repo_dir)?;
+    // Re-probe under the lock — a racer may have published the mirror while
+    // we waited for it.
     if mirror.is_dir() {
         ensure_branch(repo_dir, branch)?;
         return resolve_commit(&mirror, branch);
@@ -1068,7 +1103,6 @@ fn ensure_pool_mirror(
         return ensure_pool_branch(repo_dir, source_url, Some(branch));
     }
     // Brand-new pool: build the unified mirror.
-    std::fs::create_dir_all(repo_dir)?;
     let tmp = repo_dir.join("pool.git.tmp");
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp)?;
@@ -3170,20 +3204,25 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
     // a genuinely unrecordable sha then surfaces as terminal below.
     if !has_commit(&target, sha).unwrap_or(false) {
         let upstream = template_origin_url(repo_dir)?;
-        // A merged sha is one the caller *just* pushed to this same
-        // origin, so an inability to land it is effectively terminal
-        // (re-fetching the same missing sha can't conjure it) — surface
-        // it as `UnresolvableRef` so callers fail fast rather than
-        // retrying a doomed ledger write. (The merge itself already
-        // landed upstream; a ledger miss is non-fatal at the call site.)
+        // Two failure modes, classified differently so a transient blip
+        // never permanently loses a ledger entry:
+        //   * fetch *errors* (transport, auth, disk-full, offline). A
+        //     just-merged sha was pushed to this same origin, so it is
+        //     reachable there by construction — a fetch failure is thus
+        //     almost always operational, not proof the sha is gone. Return
+        //     a *retryable* `Other` so the write-through ledger entry can be
+        //     retried/reconciled instead of being permanently dropped. (For
+        //     a sha-direct fetch a genuinely-absent object also surfaces as
+        //     a fetch error rather than a success-with-absence, so this arm
+        //     deliberately errs toward retryable.)
+        //   * fetch *succeeds* yet the sha is still absent (below): origin
+        //     really does not have it — terminal (`UnresolvableRef`);
+        //     retrying cannot conjure it.
         if let Err(e) = fetch_sha_into(&target, &upstream, sha) {
-            return Err(CloneError::UnresolvableRef {
-                refspec: sha.to_string(),
-                details: format!(
-                    "record_merged: merged sha {sha} absent from pool and \
-                     sha-direct fetch from origin failed: {e}"
-                ),
-            });
+            return Err(CloneError::Other(io::Error::other(format!(
+                "record_merged: sha-direct fetch of merged sha {sha} from \
+                 origin failed (retryable): {e}"
+            ))));
         }
         if !has_commit(&target, sha).unwrap_or(false) {
             return Err(CloneError::UnresolvableRef {
@@ -4365,13 +4404,12 @@ impl RepoPool {
             Some(t) => {
                 // Ancestry check needs both `t` and `sha` in a single
                 // git repo. The retain repo already has `sha`; we fetch
-                // `t` into it temporarily. This writes FETCH_HEAD and
-                // transient objects to the retain repo without taking
-                // the retain lock — git's per-repo file locking keeps
-                // this safe against concurrent retain_commits, but the
-                // side-effect on FETCH_HEAD is part of the contract
-                // (consumers reading FETCH_HEAD on the retain repo
-                // should not assume it reflects anything meaningful).
+                // `t` into it temporarily. This lands transient objects
+                // in the retain repo without taking the retain lock —
+                // git's per-repo file locking keeps this safe against a
+                // concurrent retain_commits, and `fetch_sha_into`
+                // suppresses FETCH_HEAD so it leaves no shared-pseudo-ref
+                // side effect.
                 fetch_sha_into(&retain_repo, &upstream_url, t.as_str())?;
                 let is_anc = is_ancestor_in(&retain_repo, t.as_str(), sha.as_str())?;
                 (Some(is_anc), false)
