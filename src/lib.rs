@@ -709,6 +709,32 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
     Err(err)
 }
 
+/// Whether any ref in `dir` reaches `commit` — i.e. `commit` is contained in
+/// some ref's history (a branch/tracking tip, a `refs/retained/**` anchor, or
+/// the merged ledger). Unlike [`has_commit`] (bare object presence), a `true`
+/// result proves the object is durably held: a GC would preserve it and a read
+/// view rooted in `dir` can `git show` it. A dangling object reachable from no
+/// ref returns `false`.
+///
+/// `git for-each-ref --contains` exits non-zero on an object that is entirely
+/// absent; that is reported as `false` (not held), not an error.
+fn ref_reachable(dir: &Path, commit: &str) -> io::Result<bool> {
+    let output = Command::new("git")
+        .args([
+            "for-each-ref",
+            "--contains",
+            commit,
+            "--count=1",
+            "--format=%(refname)",
+        ])
+        .current_dir(dir)
+        .output()?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(!output.stdout.is_empty())
+}
+
 /// Resolve a ref (branch name, tag, `HEAD`, full or abbreviated SHA,
 /// etc.) to a commit SHA in `dir`.
 ///
@@ -3528,15 +3554,16 @@ pub struct RepoPool {
 /// the spirit of curia's `dispatch_invariant::assert_shas_reachable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reachable {
-    /// The object is present in the pool source repo (mirror/template):
-    /// a current tip, a `refs/retained/merged/<sha>` ledger entry, or a
-    /// live retained WIP artifact. `git show <sha>` in a read worktree
-    /// succeeds.
+    /// Some ref in the pool anchors the object — a branch/tracking tip, a
+    /// `refs/retained/merged/<sha>` ledger entry, or a live retained WIP
+    /// artifact — so it is durably held: `git show <sha>` in a read
+    /// worktree succeeds and a GC preserves it.
     Held,
-    /// The object is **not** held by the pool. A read view naming it
-    /// emits `fatal: bad object` — permanently unavailable, not
-    /// transient. Distinguishes "lost work / never recorded" from a
-    /// retryable transport error.
+    /// No ref in the pool reaches the object: it is absent, or a dangling
+    /// object a GC could prune (e.g. its only retained namespace was
+    /// dropped). A read view naming it is not guaranteed to resolve it —
+    /// treat it as permanently unavailable, not a retryable transport
+    /// error.
     NotHeld,
 }
 
@@ -3825,22 +3852,31 @@ impl RepoPool {
     }
 
     /// Classify whether `sha` is durably readable from this pool's read
-    /// view (G10): present in the pool source repo as a current tip, a
-    /// `refs/retained/merged/<sha>` ledger entry, or a live retained WIP
-    /// artifact. A pure object-presence probe — takes no locks, mutates
-    /// nothing. [`Reachable::NotHeld`] means a read view naming the sha
-    /// would emit `fatal: bad object`; treat it as permanently
-    /// unavailable (non-retryable), not transient.
+    /// view (G10). [`Reachable::Held`] means some ref in the pool anchors
+    /// the object — a branch/tracking tip, a `refs/retained/merged/<sha>`
+    /// ledger entry, or a live retained WIP artifact — so a read worktree
+    /// can `git show` it and a GC preserves it. It checks durable
+    /// *ref-reachability*, not bare object presence: a dangling object no
+    /// ref anchors (e.g. one whose only retained namespace was dropped, or
+    /// one fetched before its ledger ref was written) is
+    /// [`Reachable::NotHeld`] because a GC could prune it. Takes no locks
+    /// and mutates nothing. `NotHeld` means a read view naming the sha is
+    /// not guaranteed to resolve it; treat it as permanently unavailable
+    /// (non-retryable), not a transient transport error.
     pub fn reachable(&self, sha: &Sha) -> Result<Reachable, CloneError> {
         let source = source_repo(&self.root);
-        if !source.exists() {
-            return Ok(Reachable::NotHeld);
+        if source.exists() && ref_reachable(&source, sha.as_str())? {
+            return Ok(Reachable::Held);
         }
-        Ok(if has_commit(&source, sha.as_str())? {
-            Reachable::Held
-        } else {
-            Reachable::NotHeld
-        })
+        // On the legacy layout the ledger/retained refs live in a separate
+        // retain repo; consult it too so a merged/retained sha is still
+        // reported Held. (Under the unified layout retain == source, so this
+        // is a cheap second look at the same repo.)
+        let retain = retain_target(&self.root);
+        if retain != source && retain.exists() && ref_reachable(&retain, sha.as_str())? {
+            return Ok(Reachable::Held);
+        }
+        Ok(Reachable::NotHeld)
     }
 
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
