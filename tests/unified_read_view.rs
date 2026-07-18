@@ -278,3 +278,47 @@ fn read_worktree_is_nonfatal_on_unresolvable_branch() {
     assert!(can_show(&view, &merged_sha), "by-sha read works despite missing branch");
     assert!(can_show(&view, &main_tip));
 }
+
+/// Finding 1 — `reachable()` reflects durable *ref-reachability*, not bare
+/// object presence. A retained WIP artifact reads `Held` while a namespace
+/// anchors it, and `NotHeld` once the last ref is dropped — even though the
+/// loose object may linger until GC. (A presence-only probe would wrongly
+/// keep reporting `Held`, so a manager could treat prunable work as durable.)
+#[test]
+fn reachable_tracks_ref_anchoring_not_object_presence() {
+    let (_tmp, upstream, _work, main_tip) = upstream_with_main();
+    let pool_dir = upstream.parent().unwrap().join("pool");
+    let repo = Pool::open(&pool_dir).repo("alpha");
+    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+
+    // A WIP artifact (child of the tip, reachable from no branch) retained
+    // under a single job namespace.
+    let slot = pool_dir.join("alpha-slot");
+    let clone = repo.allocate(&slot, main_tip.as_str()).unwrap();
+    std::fs::write(slot.join("wip.txt"), "wip\n").unwrap();
+    let wip_sha = Sha::new(common::add_and_commit(&slot, "wip: only-namespace-anchored"));
+    repo.retain_commits(&clone, "alpha-proj/pr-9", std::slice::from_ref(&wip_sha)).unwrap();
+
+    // Anchored by its namespace ref → Held.
+    assert_eq!(repo.reachable(&wip_sha).unwrap(), Reachable::Held);
+
+    // Drop the only namespace that anchors it. gc.auto=0, so the loose
+    // object survives — but no ref reaches it any longer.
+    repo.drop_retained("alpha-proj/pr-9").unwrap();
+    let mirror = repo.source_path();
+    let object_still_present = Command::new("git")
+        .args(["cat-file", "-e", wip_sha.as_str()])
+        .current_dir(&mirror)
+        .output()
+        .unwrap()
+        .status
+        .success();
+
+    // Presence-only would still say Held; ref-reachability says NotHeld.
+    assert_eq!(
+        repo.reachable(&wip_sha).unwrap(),
+        Reachable::NotHeld,
+        "a sha anchored by no ref is NotHeld even when its loose object lingers \
+         (object_still_present={object_still_present})"
+    );
+}
