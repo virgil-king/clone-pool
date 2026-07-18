@@ -59,7 +59,7 @@ fn upstream_with_main() -> (tempfile::TempDir, std::path::PathBuf, std::path::Pa
 /// legacy pool — that would orphan its retained.git in-flight refs. It
 /// stays legacy until the directory is deliberately recreated.
 #[test]
-fn init_unified_does_not_clobber_existing_legacy_pool() {
+fn init_unified_refuses_and_does_not_clobber_existing_legacy_pool() {
     let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
@@ -68,15 +68,24 @@ fn init_unified_does_not_clobber_existing_legacy_pool() {
     repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
     assert!(!repo.is_unified(), "legacy init must not select the unified layout");
 
-    // init_unified on the existing legacy pool is a no-op (stays legacy).
-    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+    // init_unified on an existing legacy pool refuses loudly — an honest
+    // postcondition (Ok would imply is_unified()) — and does not clobber it.
+    let err = repo.init_unified(upstream.to_str().unwrap(), "main");
+    assert!(
+        err.is_err(),
+        "init_unified must refuse a legacy pool, not silently return Ok while staying legacy"
+    );
     assert!(
         !repo.is_unified(),
-        "init_unified must leave an existing legacy pool legacy (no clobber)"
+        "the legacy pool is left legacy (untouched)"
     );
     assert!(
         !pool_dir.join("alpha").join("pool.git").exists(),
         "no mirror may be created over a legacy pool"
+    );
+    assert!(
+        pool_dir.join("alpha").join("template").exists(),
+        "the legacy template survives the refused init_unified"
     );
 }
 
@@ -321,4 +330,42 @@ fn reachable_tracks_ref_anchoring_not_object_presence() {
         "a sha anchored by no ref is NotHeld even when its loose object lingers \
          (object_still_present={object_still_present})"
     );
+}
+
+/// Finding 2 — read views have an explicit release and crash reclamation so
+/// they don't grow unbounded. `remove_read_view` deregisters and deletes one
+/// owner's checkout (idempotently); `prune_read_views` clears a stale
+/// registration whose directory vanished out-of-band.
+#[test]
+fn read_views_can_be_released_and_pruned() {
+    let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
+    let pool_dir = upstream.parent().unwrap().join("pool");
+    let repo = Pool::open(&pool_dir).repo("alpha");
+    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+    let mirror = repo.source_path();
+    let registered = |wt: &Path| {
+        String::from_utf8(git(&mirror, &["worktree", "list"]).into_bytes())
+            .unwrap()
+            .contains(wt.to_str().unwrap())
+    };
+
+    // Create a read view and confirm it is a registered worktree.
+    let view = repo.read_worktree("main", "alpha-proj/inst-1").unwrap();
+    assert!(view.is_dir(), "read view materialized");
+    assert!(registered(&view), "view is a registered worktree");
+
+    // Explicit release deletes the checkout and deregisters it...
+    repo.remove_read_view("main", "alpha-proj/inst-1").unwrap();
+    assert!(!view.exists(), "remove_read_view deleted the checkout");
+    assert!(!registered(&view), "remove_read_view deregistered it");
+    // ...and is idempotent.
+    repo.remove_read_view("main", "alpha-proj/inst-1").unwrap();
+
+    // Crash reclamation: a view whose directory vanishes out-of-band leaves a
+    // stale registration that prune_read_views clears.
+    let view2 = repo.read_worktree("main", "alpha-proj/inst-2").unwrap();
+    std::fs::remove_dir_all(&view2).unwrap();
+    assert!(registered(&view2), "stale registration lingers after a manual delete");
+    repo.prune_read_views().unwrap();
+    assert!(!registered(&view2), "prune_read_views cleared the stale registration");
 }
