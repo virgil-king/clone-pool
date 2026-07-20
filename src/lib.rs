@@ -735,6 +735,33 @@ fn ref_reachable(dir: &Path, commit: &str) -> io::Result<bool> {
     Ok(!output.stdout.is_empty())
 }
 
+/// Whether any ref under `prefix` in `dir` reaches `commit`. Like
+/// [`ref_reachable`], but restricted to a single ref namespace (e.g.
+/// `refs/retained/<ns>/`) rather than every ref in the repo — a caller can
+/// thus ask "is this object held *by that namespace specifically*" instead of
+/// "is it held anywhere". `prefix` is matched by `for-each-ref` as a literal
+/// ref-path prefix (a trailing slash means "everything under this namespace").
+///
+/// `git for-each-ref --contains` exits non-zero on an object entirely absent
+/// from the repo; that is reported as `false` (not held), not an error.
+fn ref_reachable_under(dir: &Path, commit: &str, prefix: &str) -> io::Result<bool> {
+    let output = Command::new("git")
+        .args([
+            "for-each-ref",
+            "--contains",
+            commit,
+            "--count=1",
+            "--format=%(refname)",
+            prefix,
+        ])
+        .current_dir(dir)
+        .output()?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(!output.stdout.is_empty())
+}
+
 /// Resolve a ref (branch name, tag, `HEAD`, full or abbreviated SHA,
 /// etc.) to a commit SHA in `dir`.
 ///
@@ -4452,6 +4479,31 @@ impl RepoPool {
         has_commit(&retain_repo, commit.as_str()).map_err(CloneError::from)
     }
 
+    /// Whether `sha` is reachable from some retained ref under
+    /// `refs/retained/<namespace>/` in this pool's retain target. Pure read;
+    /// takes no locks; creates no refs; mutates nothing. Returns `Ok(false)`
+    /// if the retain target does not exist, or if no ref in that namespace
+    /// contains `sha`.
+    ///
+    /// Distinct from [`Self::retain_has_commit`], which reports bare object
+    /// presence anywhere in the retain target regardless of which namespace
+    /// (if any) anchors it. This restricts the question to one namespace, so a
+    /// caller can confirm a sha is held *by that namespace specifically* — for
+    /// instance, that a proposed base belongs to the retaining scope it claims,
+    /// rather than merely lingering as an object some other scope retained.
+    pub fn retain_reachable_in_namespace(
+        &self,
+        namespace: &str,
+        sha: &Sha,
+    ) -> Result<bool, CloneError> {
+        let retain_repo = retain_target(&self.root);
+        if !retain_repo.exists() {
+            return Ok(false);
+        }
+        let prefix = format!("refs/retained/{namespace}/");
+        ref_reachable_under(&retain_repo, sha.as_str(), &prefix).map_err(CloneError::from)
+    }
+
     /// GitHub-style pre-merge check: snapshot upstream's current SHA for
     /// `target_branch` and report whether `sha` would land as a fast-
     /// forward. `sha` must be reachable from the retain repo (typically
@@ -7120,6 +7172,56 @@ mod tests {
             has_commit(&retain_repo, &sha).unwrap(),
             "retain repo should contain the SHA after retain_commits"
         );
+    }
+
+    /// `ref_reachable_under` (the primitive behind
+    /// `RepoPool::retain_reachable_in_namespace`) answers "held *by this
+    /// namespace*", not "present anywhere": a sha retained under `proj` is
+    /// reachable under `refs/retained/proj/` but not under a sibling
+    /// namespace, the trailing-slash prefix does not leak across the
+    /// `proj`/`proj2` boundary, and an object absent from the repo is `false`.
+    #[test]
+    fn ref_reachable_under_is_namespace_scoped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
+
+        // Two distinct in-flight commits, retained under two namespaces.
+        let clone_a = tmp.path().join("clone-a");
+        clone_local(&source, &clone_a).unwrap();
+        run_git(&clone_a, &["config", "user.email", "t@t.com"]).unwrap();
+        run_git(&clone_a, &["config", "user.name", "T"]).unwrap();
+        fs::write(clone_a.join("a"), "a").unwrap();
+        run_git(&clone_a, &["add", "."]).unwrap();
+        run_git(&clone_a, &["commit", "-m", "a"]).unwrap();
+        let sha_a = head_commit(&clone_a);
+
+        let clone_b = tmp.path().join("clone-b");
+        clone_local(&source, &clone_b).unwrap();
+        run_git(&clone_b, &["config", "user.email", "t@t.com"]).unwrap();
+        run_git(&clone_b, &["config", "user.name", "T"]).unwrap();
+        fs::write(clone_b.join("b"), "b").unwrap();
+        run_git(&clone_b, &["add", "."]).unwrap();
+        run_git(&clone_b, &["commit", "-m", "b"]).unwrap();
+        let sha_b = head_commit(&clone_b);
+
+        retain_commits(&clone_a, &rd, "proj", std::slice::from_ref(&sha_a)).unwrap();
+        retain_commits(&clone_b, &rd, "proj2", std::slice::from_ref(&sha_b)).unwrap();
+
+        let retain = retain_target(&rd);
+
+        // Held by its own namespace.
+        assert!(ref_reachable_under(&retain, sha_a.as_str(), "refs/retained/proj/").unwrap());
+        // Present in the repo, but not under a sibling namespace.
+        assert!(!ref_reachable_under(&retain, sha_a.as_str(), "refs/retained/other/").unwrap());
+        // The trailing-slash prefix must not let `proj/` match a `proj2/` ref:
+        // sha_b lives only under proj2 and must read as unheld by proj.
+        assert!(ref_reachable_under(&retain, sha_b.as_str(), "refs/retained/proj2/").unwrap());
+        assert!(!ref_reachable_under(&retain, sha_b.as_str(), "refs/retained/proj/").unwrap());
+        // An object entirely absent from the repo is `false`, not an error.
+        let absent = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        assert!(!ref_reachable_under(&retain, absent, "refs/retained/proj/").unwrap());
     }
 
     #[test]
