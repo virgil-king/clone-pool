@@ -6,6 +6,12 @@
 set -euo pipefail
 
 echo "→ cargo test --no-fail-fast (this can take a few minutes)"
-cargo test --no-fail-fast --quiet
+# git exports its repo context (GIT_DIR and friends) to hooks. Tests spawn
+# `git` inside their own temp repos and must not inherit that context: from
+# a linked worktree GIT_DIR is an absolute path, so the inherited value
+# points every test's git invocation at this repo — failing the suite and
+# committing fixture content onto the repo's own branches. Scrub it.
+env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_PREFIX \
+    cargo test --no-fail-fast --quiet
 
 echo "✓ pre-push checks passed"
