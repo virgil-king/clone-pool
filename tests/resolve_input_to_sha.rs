@@ -656,3 +656,228 @@ fn unresolvable_input_is_terminal_not_retryable() {
         "expected UnresolvableRef, got {err:?}",
     );
 }
+
+// ---- abbreviated shas ------------------------------------------------
+
+/// Build a bare upstream carrying two branches:
+///
+/// - `master` at one commit — the branch the pool seeds its template from;
+/// - `research/world-categorical-likelihood` at a second commit whose
+///   *parent* is the commit under test, so the target is reachable from a
+///   ref but is not that ref's tip.
+///
+/// Returns `(bare, target_sha)`. Built entirely with plumbing
+/// (`hash-object` / `mktree` / `commit-tree` / `update-ref`) so no working
+/// tree, no config, and no commit hook is involved.
+fn make_bare_with_commit_on_a_side_branch(root: &Path) -> (PathBuf, String) {
+    let (bare, master_sha) = make_bare_with_initial_commit(root);
+    // The commit under test: reachable from the side branch, not its tip.
+    let target = advance_bare_one_commit_on(&bare, &master_sha, "target\n", None);
+    // The side branch's tip, one commit past the target.
+    let tip = advance_bare_one_commit_on(&bare, &target, "tip\n", None);
+    run_git(
+        &bare,
+        &[
+            "update-ref",
+            "refs/heads/research/world-categorical-likelihood",
+            &tip,
+        ],
+    );
+    (bare, target)
+}
+
+/// Author one commit in `bare` on top of `parent_sha` with plumbing and
+/// return its sha, optionally moving `branch` to it. Nothing is checked
+/// out and no ref moves unless `branch` says so, so the commit is
+/// reachable only from whatever the caller points at it.
+fn advance_bare_one_commit_on(
+    bare: &Path,
+    parent_sha: &str,
+    blob_contents: &str,
+    branch: Option<&str>,
+) -> String {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["hash-object", "-w", "--stdin"])
+        .current_dir(bare)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(blob_contents.as_bytes())
+        .unwrap();
+    let blob_out = child.wait_with_output().unwrap();
+    assert!(blob_out.status.success());
+    let blob_sha = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+
+    let mut tree_child = Command::new("git")
+        .args(["mktree"])
+        .current_dir(bare)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let entry = format!("100644 blob {blob_sha}\tSIDE.txt\n");
+        tree_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(entry.as_bytes())
+            .unwrap();
+    }
+    let tree_out = tree_child.wait_with_output().unwrap();
+    assert!(tree_out.status.success());
+    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    let commit_out = Command::new("git")
+        .args(["commit-tree", &tree_sha, "-p", parent_sha, "-m", "side"])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .current_dir(bare)
+        .output()
+        .unwrap();
+    assert!(
+        commit_out.status.success(),
+        "commit-tree failed: {}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+    let new_sha = String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_string();
+    if let Some(branch) = branch {
+        run_git(
+            bare,
+            &["update-ref", &format!("refs/heads/{branch}"), &new_sha],
+        );
+    }
+    new_sha
+}
+
+/// Seed a pool whose template genuinely lacks everything but `master`.
+///
+/// The seed URL is a `file://` URL, not a bare path: git's local-clone
+/// optimization hard-links the *entire* object store and silently ignores
+/// `--depth`, which would hand the template every commit in the upstream
+/// and make any "the template does not have this object" test vacuous.
+fn pool_seeded_from(bare: &Path, pool_root: &Path) -> clone_pool::RepoPool {
+    let pool = Pool::open(pool_root).repo("myrepo");
+    pool.init(&format!("file://{}", bare.display()), Some("master"))
+        .unwrap();
+    pool
+}
+
+/// The production defect, end to end: a manager copies an abbreviated
+/// commit id out of a document and uses it as a job's base. The commit is
+/// live — reachable from a branch on origin — but it is on neither the
+/// default branch nor any branch tip, and the pool's template was seeded
+/// from `master` alone, so its object store has never seen it.
+///
+/// It must allocate, and the clone must sit on exactly that commit.
+///
+/// An abbreviation cannot be requested over the wire — git matches a
+/// prefix against a local object store — so a resolver whose last resort
+/// is `git fetch origin <abbrev>` reports `couldn't find remote ref`,
+/// which is indistinguishable from the commit not existing at all.
+#[test]
+fn abbreviated_sha_reachable_from_a_non_default_branch_allocates() {
+    let tmp = tempdir().unwrap();
+    let (bare, target_sha) = make_bare_with_commit_on_a_side_branch(tmp.path());
+    let pool = pool_seeded_from(&bare, &tmp.path().join("pool"));
+
+    // The template must genuinely lack the commit, or the test proves
+    // nothing about resolution.
+    let template = pool.template_path();
+    assert!(
+        Command::new("git")
+            .args(["cat-file", "-e", &target_sha])
+            .current_dir(&template)
+            .output()
+            .unwrap()
+            .status
+            .code()
+            != Some(0),
+        "fixture is vacuous: the template already has {target_sha}",
+    );
+
+    let abbrev = &target_sha[..7];
+    let dest = tmp.path().join("clone-abbrev");
+    let clone = pool
+        .allocate(&dest, abbrev)
+        .unwrap_or_else(|e| panic!("allocating at abbreviated sha {abbrev} failed: {e}"));
+
+    assert_eq!(
+        git_stdout(&dest, &["rev-parse", "HEAD"]),
+        target_sha,
+        "the clone must sit on the commit the abbreviation names",
+    );
+    drop(clone);
+}
+
+/// `RepoPool::resolve` — the read-only resolver a caller uses to turn a
+/// human-supplied refspec into a stable sha *before* it spends a clone
+/// slot — must resolve the same abbreviation. A caller that validates a
+/// job's base up front and allocates later needs both surfaces to agree,
+/// or an abbreviation the pool can allocate is still rejected at the
+/// boundary and never reaches `allocate` at all.
+#[test]
+fn resolve_reports_the_full_sha_for_an_abbreviated_sha_on_a_side_branch() {
+    let tmp = tempdir().unwrap();
+    let (bare, target_sha) = make_bare_with_commit_on_a_side_branch(tmp.path());
+    let pool = pool_seeded_from(&bare, &tmp.path().join("pool"));
+
+    let abbrev = &target_sha[..7];
+    let resolved = pool
+        .resolve(abbrev)
+        .unwrap_or_else(|e| panic!("resolving abbreviated sha {abbrev} failed: {e}"));
+
+    assert_eq!(
+        resolved.as_str(),
+        target_sha,
+        "resolve must return the full sha the abbreviation names",
+    );
+}
+
+/// The other half of the contract: an input that genuinely resolves
+/// nowhere must fail with a message a manager can act on without a human.
+/// It has to name the offending input (so the manager knows which field to
+/// change), say what was already tried (so it does not retry the same
+/// thing), and say what to supply instead.
+#[test]
+fn an_input_that_resolves_nowhere_says_what_to_supply_instead() {
+    let tmp = tempdir().unwrap();
+    let (bare, _target) = make_bare_with_commit_on_a_side_branch(tmp.path());
+    let pool = pool_seeded_from(&bare, &tmp.path().join("pool"));
+
+    let dest = tmp.path().join("clone-bad");
+    let err = pool
+        .allocate(&dest, "8f2e0f2")
+        .expect_err("an unresolvable commit-ish must not allocate");
+
+    assert!(
+        !err.is_retryable(),
+        "unresolvable input must be terminal, got retryable: {err:?}",
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("8f2e0f2"),
+        "the message must name the offending input; got: {msg}",
+    );
+    assert!(
+        msg.contains("branches and tags origin"),
+        "the message must say origin's refs were swept, so a manager knows a \
+         plain retry is pointless; got: {msg}",
+    );
+    assert!(
+        msg.contains("Supply a branch name, a tag, or a full commit SHA"),
+        "the message must state the correction to make; got: {msg}",
+    );
+}

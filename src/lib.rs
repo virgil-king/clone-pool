@@ -627,9 +627,16 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
 ///    `FETCH_HEAD`, but individual branch refs may or may not be advanced
 ///    depending on the fetch refspec. We rely on a second local rev-parse
 ///    rather than `FETCH_HEAD` so that the logic is uniform.
-/// 4. If both attempts fail, returns `Err` with a message that mentions the
-///    ref name, the repo path, and whether the fetch was attempted and what
-///    happened.
+/// 4. Still unresolved, and `refspec` is not something `git fetch` can name:
+///    the objects are swept in from every branch and tag origin advertises
+///    ([`deepen_template_from_origin_refs`]) and local rev-parse is retried
+///    once more. This is the step that resolves an **abbreviated** commit id,
+///    which is a prefix git can only match against a local object store and
+///    can never be sent over the wire — step 2's fetch of one necessarily
+///    fails with `couldn't find remote ref`, whether or not the commit exists.
+/// 5. If everything fails, returns a terminal [`CloneError::UnresolvableRef`]
+///    naming the ref, listing what was tried, and stating what to supply
+///    instead.
 ///
 /// **Staleness note:** for repos with an origin, local refs may be behind the
 /// upstream tip. If freshness is required, callers should pre-fetch or use
@@ -666,10 +673,7 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
     // original refspec and FETCH_HEAD so that branch refs that only exist
     // upstream are also resolved correctly after a successful fetch.
     if fetch_attempted {
-        if let Ok(sha) = git_output(
-            dir,
-            &["rev-parse", "--verify", &format!("{refspec}^{{commit}}")],
-        ) {
+        if let Ok(sha) = canonicalize_commit(dir, refspec) {
             return Ok(sha);
         }
         // Fallback: resolve through FETCH_HEAD — the exact SHA the upstream
@@ -679,22 +683,48 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
         }
     }
 
-    // Both attempts failed.  Emit a diagnostic that names the ref, the repo,
-    // and which steps were tried so the caller can diagnose the root cause.
-    Err(CloneError::UnresolvableRef {
-        refspec: refspec.to_string(),
-        details: format!(
-            "cannot resolve ref '{refspec}' in {} (tried local rev-parse; \
-             fetch from origin {}). Make sure the ref exists locally or on the \
-             configured origin remote.",
-            dir.display(),
+    let mut tried = vec![
+        "canonicalized against the local object store (no match)".to_string(),
+        format!(
+            "fetched {refspec:?} from origin as a ref ({})",
             if fetch_attempted {
-                "succeeded but ref still not found"
+                "succeeded, but the ref still does not resolve"
             } else {
-                "failed (no origin remote, or origin is unreachable)"
+                "failed: no such ref, no origin remote, or origin unreachable"
             },
         ),
-    })
+    ];
+
+    // Step 4: sweep origin's branches and tags into the local object store
+    // and canonicalize once more. An abbreviated commit id lands here every
+    // time: step 2 asked origin for a *ref* by that name, which an
+    // abbreviation never is, so its failure says nothing about whether the
+    // commit exists. With the objects local, `rev-parse` can match the
+    // prefix.
+    match deepen_template_from_origin_refs(dir) {
+        Ok(0) => tried.push(
+            "swept origin's branches and tags (origin advertises none, or no origin \
+             remote is configured)"
+                .to_string(),
+        ),
+        Ok(n) => {
+            if let Ok(sha) = canonicalize_commit(dir, refspec) {
+                return Ok(sha);
+            }
+            tried.push(format!(
+                "fetched the history behind all {n} branches and tags origin \
+                 advertises, then re-canonicalized (still no match)"
+            ));
+        }
+        Err(e) => tried.push(format!(
+            "swept origin's branches and tags (failed: {})",
+            stderr_summary(&e.to_string())
+        )),
+    }
+
+    // Everything failed. The diagnostic names the ref, the repo, every step
+    // that was tried, and the correction to make.
+    Err(unresolvable(dir, refspec, &tried))
 }
 
 /// Reset a clone to a clean state at a specific commit, then remove untracked
@@ -1187,10 +1217,31 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
 ///    origin reports the authoritative sha for that name. Then ensure
 ///    the template has that sha — if not, sha-direct fetch from origin
 ///    lands it. Returns the resolved sha.
-/// 2. Otherwise treat `input` as a sha. If the template already has it,
-///    nothing to do. If not, sha-direct fetch from origin. If the fetch
-///    succeeds and the template now has it, return it. If not, the
-///    input doesn't resolve and we return a clear error.
+/// 2. Otherwise treat `input` as a commit-ish and canonicalize it
+///    against the template's own object store
+///    (`rev-parse --verify <input>^{commit}`). This is what resolves a
+///    full or abbreviated sha whose objects the template already holds.
+/// 3. Still unresolved: the template's object store is missing the
+///    commit, so deepen it from origin and retry step 2.
+///    - **Full object id** → sha-direct fetch of exactly that id. The
+///      wire protocol names one complete object id per `want` line, so
+///      this is the only input shape a sha-direct fetch can carry, and
+///      it works only where the server opts in
+///      (`uploadpack.allowAnySHA1InWant` / `allowReachableSHA1InWant`,
+///      neither of them a git default) or over the always-permissive
+///      local transport.
+///    - **Any other input, including an abbreviated sha** →
+///      [`deepen_template_from_origin_refs`], which lands the objects
+///      behind every branch and tag origin advertises. An abbreviation
+///      is a prefix, matched by git against a local object store; it can
+///      never be sent over the wire, so the only way to resolve one is
+///      to have the objects locally first. A full id that the server
+///      refuses to serve directly also lands here, since a commit
+///      reachable from a ref arrives with that ref's history.
+///
+/// Anything that survives all three steps resolves nowhere, and is
+/// reported as a terminal [`CloneError::UnresolvableRef`] naming the
+/// input, listing what was tried, and saying what to supply instead.
 ///
 /// # Refname vs sha precedence
 ///
@@ -1277,10 +1328,7 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
     // input string would break `reset_to(dest, refname)` because the
     // dest clone (cloned from the local template) does not carry
     // `refs/heads/*` from the source.
-    if let Ok(sha) = git_output(
-        template,
-        &["rev-parse", "--verify", &format!("{input}^{{commit}}")],
-    ) {
+    if let Ok(sha) = canonicalize_commit(template, input) {
         debug!(
             target: "clone_pool::resolve",
             input = %input,
@@ -1298,76 +1346,295 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
         return Ok(sha);
     }
 
-    // Sha not in template ODB. Try sha-direct fetch from origin.
-    // Local-path remotes always permit this; for HTTP/SSH origins,
-    // `uploadpack.allowReachableSHA1InWant=true` (git default) is
-    // sufficient.
-    debug!(
-        target: "clone_pool::resolve",
-        input = %input,
-        "input is not an advertised refname; fetching as sha (--no-write-fetch-head)"
-    );
-    if let Err(e) = run_git(
-        template,
-        &[
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "origin",
-            input,
-        ],
-    ) {
-        warn!(
-            target: "clone_pool::resolve",
-            input = %input,
-            error = %e,
-            elapsed_ms = start.elapsed().as_millis() as u64,
-            "sha-direct fetch failed; input is neither an advertised refname nor a reachable sha"
-        );
-        return Err(CloneError::UnresolvableRef {
-            refspec: input.to_string(),
-            details: format!(
-                "cannot resolve {input}: not advertised by origin and \
-                 not present in template ODB; sha-direct fetch failed: {e}"
-            ),
-        });
-    }
-    // Canonicalize again after the fetch. Same rationale as step 2:
-    // return the resolved commit sha, not the input string.
-    if let Ok(sha) = git_output(
-        template,
-        &["rev-parse", "--verify", &format!("{input}^{{commit}}")],
-    ) {
+    // Step 3: the commit is not in the template's object store, so
+    // deepen the store from origin and retry step 2. `tried` accumulates
+    // one human-readable clause per attempt; if every attempt misses it
+    // becomes the body of the terminal error, so a manager reading the
+    // failure knows what was already ruled out.
+    let mut tried = vec![
+        "asked origin for an advertised ref of that name (no match)".to_string(),
+        "canonicalized against the template's object store (commit absent)".to_string(),
+    ];
+
+    // A sha-direct fetch names one COMPLETE object id per `want` line, so
+    // it is attempted only for a full object id. Sending an abbreviation
+    // is not a slower way to get the same answer, it is a guaranteed
+    // `fatal: couldn't find remote ref <abbrev>` — a message that reads
+    // like a missing commit whether or not the commit exists, which is
+    // exactly how a live commit copied out of a document in short form
+    // gets reported as unresolvable.
+    if is_full_object_id(input) {
         debug!(
             target: "clone_pool::resolve",
             input = %input,
-            sha = %sha,
-            "resolve_input_to_sha: canonicalized after sha-direct fetch"
+            "input is a full object id; fetching it directly (--no-write-fetch-head)"
         );
-        info!(
-            target: "clone_pool::resolve",
-            input = %input,
-            sha = %sha,
-            resolution_path = "fetch",
-            elapsed_ms = start.elapsed().as_millis() as u64,
-            "resolve_input_to_sha: resolved"
-        );
-        Ok(sha)
-    } else {
-        warn!(
-            target: "clone_pool::resolve",
-            input = %input,
-            elapsed_ms = start.elapsed().as_millis() as u64,
-            "sha-direct fetch reported success but commit still absent in template ODB"
-        );
-        Err(CloneError::UnresolvableRef {
-            refspec: input.to_string(),
-            details: format!(
-                "cannot resolve {input}: not advertised by origin and \
-                 not present in template ODB even after sha-direct fetch"
-            ),
-        })
+        match run_git(
+            template,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "origin",
+                input,
+            ],
+        ) {
+            Ok(()) => {
+                if let Ok(sha) = canonicalize_commit(template, input) {
+                    info!(
+                        target: "clone_pool::resolve",
+                        input = %input,
+                        sha = %sha,
+                        resolution_path = "sha_direct_fetch",
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        "resolve_input_to_sha: resolved"
+                    );
+                    return Ok(sha);
+                }
+                tried.push(
+                    "fetched that object id directly from origin (fetch reported \
+                     success but the commit is still absent)"
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                // Not fatal on its own: a server that has not opted into
+                // serving arbitrary object ids refuses every such request,
+                // including for commits it happily serves via a ref. The
+                // ref sweep below is the answer for those.
+                debug!(
+                    target: "clone_pool::resolve",
+                    input = %input,
+                    error = %e,
+                    "sha-direct fetch refused; falling through to the ref sweep"
+                );
+                tried.push(format!(
+                    "fetched that object id directly from origin (refused: {})",
+                    stderr_summary(&e.to_string())
+                ));
+            }
+        }
     }
+
+    // Land every object behind every branch and tag origin advertises,
+    // then retry the canonicalization. This is what resolves an
+    // abbreviated sha: an abbreviation is a prefix matched against a
+    // local object store, so the objects have to be here first.
+    let swept = match deepen_template_from_origin_refs(template) {
+        Ok(0) => {
+            tried.push(
+                "swept origin's branches and tags (origin advertises none, or the \
+                 template has no origin remote)"
+                    .to_string(),
+            );
+            0
+        }
+        Ok(n) => {
+            if let Ok(sha) = canonicalize_commit(template, input) {
+                info!(
+                    target: "clone_pool::resolve",
+                    input = %input,
+                    sha = %sha,
+                    refs_swept = n,
+                    resolution_path = "origin_ref_sweep",
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    "resolve_input_to_sha: resolved"
+                );
+                return Ok(sha);
+            }
+            tried.push(format!(
+                "fetched the history behind all {n} branches and tags origin \
+                 advertises, then re-canonicalized (still no match)"
+            ));
+            n
+        }
+        Err(e) => {
+            warn!(
+                target: "clone_pool::resolve",
+                input = %input,
+                error = %e,
+                "origin ref sweep failed"
+            );
+            tried.push(format!(
+                "swept origin's branches and tags (failed: {})",
+                stderr_summary(&e.to_string())
+            ));
+            0
+        }
+    };
+
+    warn!(
+        target: "clone_pool::resolve",
+        input = %input,
+        refs_swept = swept,
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        "resolve_input_to_sha: input resolves nowhere"
+    );
+    Err(unresolvable(template, input, &tried))
+}
+
+/// Build the terminal [`CloneError::UnresolvableRef`] for an input that
+/// resolved nowhere.
+///
+/// The message is written for whoever has to act on it — typically an
+/// orchestrator's manager agent reading a job's failure reason with no
+/// human in the loop. It therefore names the offending input, lists what
+/// was already tried so a retry of the same thing is visibly pointless,
+/// and ends with the concrete correction: supply a branch, a tag, or a
+/// complete object id. Abbreviations get one extra sentence, because
+/// theirs is the one case where the input can be *almost* right — a
+/// prefix that is too short to be unique, or one of a commit that is on
+/// no branch or tag at origin (unpushed, or only ever in a local clone).
+fn unresolvable(template: &Path, input: &str, tried: &[String]) -> CloneError {
+    let mut details = format!(
+        "cannot resolve {input:?} in {}: {}.",
+        template.display(),
+        tried.join("; "),
+    );
+    if is_abbreviated_object_id(input) {
+        details.push_str(
+            " An abbreviated commit id resolves only against commits origin \
+             actually publishes: check that it is long enough to be unique and \
+             that the commit has been pushed to a branch or tag.",
+        );
+    }
+    details.push_str(" Supply a branch name, a tag, or a full commit SHA that exists on origin.");
+    CloneError::UnresolvableRef {
+        refspec: input.to_string(),
+        details,
+    }
+}
+
+/// `git rev-parse --verify <input>^{commit}` in `dir` — resolve any
+/// commit-ish git can match against `dir`'s object store (a full or
+/// abbreviated sha, a local refname, `HEAD~2`, …) to the full sha of the
+/// **commit** it names, dereferencing annotated tags on the way.
+///
+/// Always returns the resolved sha, never the input string: a caller that
+/// echoed the input back would hand a refname to `reset_to` in a clone
+/// that does not carry the template's `refs/heads/*`.
+fn canonicalize_commit(dir: &Path, input: &str) -> io::Result<String> {
+    git_output(
+        dir,
+        &["rev-parse", "--verify", &format!("{input}^{{commit}}")],
+    )
+}
+
+/// Whether `input` is a complete git object id: 40 hex characters under
+/// SHA-1, 64 under SHA-256. Only this shape can ride a `want` line to a
+/// server, so only this shape is worth a sha-direct fetch.
+fn is_full_object_id(input: &str) -> bool {
+    matches!(input.len(), 40 | 64) && input.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `input` looks like an *abbreviation* of an object id: hex, and
+/// long enough for git to accept as a prefix (4 characters), but shorter
+/// than a complete id. Used only to sharpen the wording of a failure —
+/// resolution itself never branches on it, since a hex string this short
+/// can equally be a branch name, and the refname lookup runs first.
+fn is_abbreviated_object_id(input: &str) -> bool {
+    (4..40).contains(&input.len()) && input.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Collapse a multi-line git error into one line for embedding in a
+/// message a manager reads.
+fn stderr_summary(text: &str) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() > 200 {
+        one_line.chars().take(200).collect::<String>() + "…"
+    } else {
+        one_line
+    }
+}
+
+/// Land the objects behind every branch and tag `origin` advertises into
+/// `template`'s object store, creating **no ref and no `FETCH_HEAD`**.
+/// Returns how many refs were swept; `Ok(0)` means origin advertised
+/// nothing (or the template has no origin), and no fetch ran.
+///
+/// # Why a sweep at all
+///
+/// An abbreviated commit id is a *prefix*, and git matches prefixes only
+/// against a local object store — there is no wire request for "the
+/// commit starting with these characters". The same is true of a full id
+/// whose server has not opted into `uploadpack.allowAnySHA1InWant`. In
+/// both cases the only way to resolve the input is to have the objects
+/// locally, and the objects for anything origin publishes arrive with the
+/// history of the refs that reach it.
+///
+/// # Why it is invisible to concurrent allocators
+///
+/// Each refname is fetched as a **source-only** refspec — `origin
+/// <refname>` with no `:<destination>` — so git updates no local ref, and
+/// `--no-write-fetch-head` suppresses the one file such a fetch would
+/// otherwise write. That keeps the two invariants clone-pool's lock-free
+/// Phase 2 rests on: `refs/heads/*` is never moved (a concurrent
+/// allocator resolving a different branch would race it) and `FETCH_HEAD`
+/// is never written (a concurrent resolve of a different input would race
+/// that). Objects land unreferenced, which is the shape the rest of the
+/// pool already expects — see [`prepare_clone`], which sha-direct fetches
+/// out of the template precisely because a resolved commit is routinely
+/// in the template's object store and at none of its refs.
+///
+/// # Cost
+///
+/// This is the last resort in [`resolve_input_to_sha`], reached only
+/// after a refname lookup and a local canonicalization have both missed.
+/// It transfers whatever history of origin's branches and tags the
+/// template lacks — bounded, but not small on a repository the template
+/// was seeded shallowly from. `refs/heads/*` and `refs/tags/*` only:
+/// hidden namespaces some hosts advertise (a forge's per-pull-request
+/// refs, say) can outnumber the branches by orders of magnitude and hold
+/// nothing a caller names.
+fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
+    let refnames = ls_remote_all_refnames(template)?;
+    if refnames.is_empty() {
+        return Ok(0);
+    }
+    debug!(
+        target: "clone_pool::resolve",
+        refs = refnames.len(),
+        "deepen_template_from_origin_refs: sweeping origin's branches and tags"
+    );
+    // Chunked so a repository with a very large ref count cannot overflow
+    // the argument list. Ordinary repositories sweep in a single fetch.
+    for chunk in refnames.chunks(256) {
+        let mut args: Vec<&str> = vec!["fetch", "--no-tags", "--no-write-fetch-head", "origin"];
+        args.extend(chunk.iter().map(String::as_str));
+        run_git(template, &args)?;
+    }
+    Ok(refnames.len())
+}
+
+/// Every branch and tag refname `origin` advertises, via
+/// `git ls-remote --refs --heads --tags origin` (a pure read that writes
+/// nothing locally). An unconfigured or unreachable origin yields an
+/// empty list rather than an error, matching [`ls_remote_first_match`]'s
+/// no-origin handling: a template with no upstream can still serve
+/// commits its own object store already holds.
+fn ls_remote_all_refnames(template: &Path) -> io::Result<Vec<String>> {
+    if git_output(template, &["config", "--get", "remote.origin.url"]).is_err() {
+        return Ok(Vec::new());
+    }
+    let stdout = match git_output(
+        template,
+        &["ls-remote", "--refs", "--heads", "--tags", "origin"],
+    ) {
+        Ok(out) => out,
+        Err(e) => {
+            debug!(
+                target: "clone_pool::resolve",
+                error = %e,
+                "ls_remote_all_refnames: origin unreachable; sweeping nothing"
+            );
+            return Ok(Vec::new());
+        }
+    };
+    Ok(stdout
+        .lines()
+        .filter_map(parse_ls_remote_line)
+        .map(|(_sha, refname)| refname)
+        .collect())
 }
 
 /// `git ls-remote --exit-code origin <input>` — ask origin whether
@@ -1905,14 +2172,23 @@ fn materialize_allocation(
             debug!(
                 target: "clone_pool::materialize",
                 resolved_sha = %resolved,
-                "materialize: reset_to (FreshClone)"
+                "materialize: prepare_clone (FreshClone)"
             );
-            let res = reset_to(dest, &resolved);
+            // `prepare_clone`, not a bare `reset_to`: the resolved commit
+            // is in the template's object store but routinely at none of
+            // its refs, because resolution deliberately fetches objects
+            // without moving `refs/heads/*`. `git clone` of the template
+            // carries refs, and carries unreferenced objects only via the
+            // local hard-link optimization — which git declines for a
+            // shallow source, exactly the shape `RepoPool::init` creates.
+            // Probing and sha-direct fetching from the template covers
+            // both, and is what the recycled-slot arm already does.
+            let res = prepare_clone(dest, template, &resolved);
             if res.is_ok() {
                 debug!(
                     target: "clone_pool::materialize",
                     resolved_sha = %resolved,
-                    "materialize: reset_to completed"
+                    "materialize: prepare_clone completed"
                 );
             }
             res.map_err(Into::into)
@@ -7116,8 +7392,8 @@ mod tests {
         assert_eq!(resolved, original_sha);
 
         // The new SHA from upstream is not in the clone and origin is broken,
-        // so both local rev-parse and fetch fail.  The error message should
-        // identify the ref and mention both attempts.
+        // so every resolution attempt fails. The error must name the ref, say
+        // what was tried, and state the correction.
         let err = resolve_commit(&clone, &new_sha).unwrap_err();
         let msg = format!("{err}");
         assert!(
@@ -7125,8 +7401,12 @@ mod tests {
             "error should name the missing SHA; got: {msg}"
         );
         assert!(
-            msg.contains("cannot resolve ref"),
-            "error should use the standard prefix; got: {msg}"
+            msg.contains("cannot resolve"),
+            "error should say what it could not do; got: {msg}"
+        );
+        assert!(
+            msg.contains("Supply a branch name, a tag, or a full commit SHA"),
+            "error should state the correction to make; got: {msg}"
         );
     }
 
@@ -7146,8 +7426,12 @@ mod tests {
             "error should name the bad ref; got: {msg}"
         );
         assert!(
-            msg.contains("cannot resolve ref"),
-            "error should use the standard 'cannot resolve ref' prefix; got: {msg}"
+            msg.contains(&clone.display().to_string()),
+            "error should name the repo it looked in; got: {msg}"
+        );
+        assert!(
+            msg.contains("Supply a branch name, a tag, or a full commit SHA"),
+            "error should state the correction to make; got: {msg}"
         );
     }
 

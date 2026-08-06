@@ -107,7 +107,11 @@ fn resolve_fails_clearly_on_unresolvable_ref() {
         "error must name the bad ref; got: {msg}"
     );
     assert!(
-        msg.contains("cannot resolve ref"),
-        "error must use the standard 'cannot resolve ref' prefix; got: {msg}"
+        msg.contains("cannot resolve"),
+        "error must say what it could not do; got: {msg}"
+    );
+    assert!(
+        msg.contains("Supply a branch name, a tag, or a full commit SHA"),
+        "error must state the correction to make; got: {msg}"
     );
 }

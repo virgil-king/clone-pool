@@ -212,8 +212,14 @@ it had at last fetch, not upstream's current tip. Call
 `RepoPool::ensure_branch(branch)` first if you need a fresh tip
 (`ensure_branch` is "fetch-on-miss" — it still doesn't force-refresh a
 known branch; for that, allocate a clone and use `git fetch origin`
-inside it). For commit SHAs the staleness question doesn't apply —
-SHAs resolve immediately if present in any pool repo.
+inside it). For commit SHAs the staleness question doesn't apply — a
+SHA names one commit whatever any branch has since done. A SHA the pool
+has not seen, **including an abbreviated one**, resolves by fetching the
+history behind origin's branches and tags into the template and matching
+against that, so any commit origin publishes resolves whether or not it
+sits at a branch tip. A refspec that resolves nowhere is reported as the
+terminal `CloneError::UnresolvableRef`, whose message names what was
+tried and what to supply instead.
 
 **Retained refs accumulate.** `RepoPool::retain_commits` writes refs
 under `refs/retained/<namespace>/` in the bare retain repo; the
