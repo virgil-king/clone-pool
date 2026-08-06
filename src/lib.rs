@@ -1084,7 +1084,7 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
         );
         let _ = std::fs::remove_dir_all(dest);
         remove_allocation_record(repo_dir, dest);
-        return Err(e.into());
+        return Err(e);
     }
     info!(
         target: "clone_pool::allocate",
@@ -1200,7 +1200,7 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
 /// to match a refname *and* is structurally a sha, the refname wins
 /// (step 1 returns first) — this is the expected behavior for
 /// commit-addressed APIs that occasionally see branch names.
-fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
+fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneError> {
     info!(target: "clone_pool::resolve", input = %input, "resolve_input_to_sha entry");
     let start = std::time::Instant::now();
 
@@ -1247,7 +1247,7 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
                     elapsed_ms = start.elapsed().as_millis() as u64,
                     "sha-direct fetch for ls-remote-resolved refname failed"
                 );
-                return Err(e);
+                return Err(e.into());
             }
         } else {
             debug!(
@@ -1324,10 +1324,13 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
             elapsed_ms = start.elapsed().as_millis() as u64,
             "sha-direct fetch failed; input is neither an advertised refname nor a reachable sha"
         );
-        return Err(io::Error::other(format!(
-            "cannot resolve {input}: not advertised by origin and \
-             not present in template ODB; sha-direct fetch failed: {e}"
-        )));
+        return Err(CloneError::UnresolvableRef {
+            refspec: input.to_string(),
+            details: format!(
+                "cannot resolve {input}: not advertised by origin and \
+                 not present in template ODB; sha-direct fetch failed: {e}"
+            ),
+        });
     }
     // Canonicalize again after the fetch. Same rationale as step 2:
     // return the resolved commit sha, not the input string.
@@ -1357,10 +1360,13 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> io::Result<String> {
             elapsed_ms = start.elapsed().as_millis() as u64,
             "sha-direct fetch reported success but commit still absent in template ODB"
         );
-        Err(io::Error::other(format!(
-            "cannot resolve {input}: not advertised by origin and \
-             not present in template ODB even after sha-direct fetch"
-        )))
+        Err(CloneError::UnresolvableRef {
+            refspec: input.to_string(),
+            details: format!(
+                "cannot resolve {input}: not advertised by origin and \
+                 not present in template ODB even after sha-direct fetch"
+            ),
+        })
     }
 }
 
@@ -1705,7 +1711,7 @@ fn materialize_allocation(
     dest: &Path,
     base_commit: &str,
     claim: &AllocationClaim,
-) -> io::Result<()> {
+) -> Result<(), CloneError> {
     let claim_kind: &str = match claim {
         AllocationClaim::RecycledSlot => "RecycledSlot",
         AllocationClaim::FreshClone => "FreshClone",
@@ -1811,12 +1817,12 @@ fn materialize_allocation(
                         rename_error = %rename_err,
                         "materialize: slot restoration rename also failed"
                     );
-                    return Err(io::Error::other(format!(
+                    return Err(CloneError::from(io::Error::other(format!(
                         "{e}; additionally failed to restore slot to {}: {rename_err}",
                         restored.display()
-                    )));
+                    ))));
                 }
-                return Err(e);
+                return Err(e.into());
             }
             Ok(())
         }
@@ -1880,7 +1886,7 @@ fn materialize_allocation(
                 // always work (no `uploadpack.allowAnySHA1InWant`
                 // needed for local-path remotes).
                 run_git(dest, &["fetch", "--no-tags", retain_repo_str, base_commit])?;
-                return reset_to(dest, base_commit);
+                return reset_to(dest, base_commit).map_err(Into::into);
             }
             // No recycled clones and no retain repo hit — clone fresh
             // from template. Resolve the caller's input (refname or
@@ -1909,7 +1915,7 @@ fn materialize_allocation(
                     "materialize: reset_to completed"
                 );
             }
-            res
+            res.map_err(Into::into)
         }
     }
 }
@@ -3850,13 +3856,7 @@ impl RepoPool {
         let force_prefix = if force { "+" } else { "" };
         let refspec = format!("{force_prefix}{}:refs/heads/{target_branch}", sha.as_str());
         let out = Command::new("git")
-            .args([
-                "push",
-                "--porcelain",
-                "--no-verify",
-                remote_url,
-                &refspec,
-            ])
+            .args(["push", "--porcelain", "--no-verify", remote_url, &refspec])
             .current_dir(&retain_repo)
             .output()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -3873,9 +3873,9 @@ impl RepoPool {
                 Some(PushSuccessClass::NewRef | PushSuccessClass::Updated) => {
                     RemotePushOutcome::Pushed { sha: sha.clone() }
                 }
-                Some(PushSuccessClass::UpToDate) => RemotePushOutcome::AlreadyAtTarget {
-                    sha: sha.clone(),
-                },
+                Some(PushSuccessClass::UpToDate) => {
+                    RemotePushOutcome::AlreadyAtTarget { sha: sha.clone() }
+                }
                 None => match ls_remote_branch(remote_url, target_branch)? {
                     Some(remote_sha) if remote_sha == sha.as_str() => {
                         RemotePushOutcome::Pushed { sha: sha.clone() }
@@ -3911,9 +3911,7 @@ impl RepoPool {
                         // non-FF but the remote is already at our
                         // SHA. A prior attempt landed before the
                         // server's reject reached us.
-                        Ok(RemotePushOutcome::AlreadyAtTarget {
-                            sha: sha.clone(),
-                        })
+                        Ok(RemotePushOutcome::AlreadyAtTarget { sha: sha.clone() })
                     }
                     Some(current) => Ok(RemotePushOutcome::RefAlreadyExists {
                         current_sha: Sha::new(current),
@@ -3942,9 +3940,7 @@ impl RepoPool {
                 // our SHA. Check before falling through to error.
                 if let Some(current) = ls_remote_branch(remote_url, target_branch)? {
                     if current == sha.as_str() {
-                        return Ok(RemotePushOutcome::AlreadyAtTarget {
-                            sha: sha.clone(),
-                        });
+                        return Ok(RemotePushOutcome::AlreadyAtTarget { sha: sha.clone() });
                     }
                 }
                 let reason = match class {
@@ -4021,9 +4017,13 @@ impl RepoPool {
         fetch_sha_into(&template, &upstream_url, &base_sha)?;
         let refspec = format!("{base_sha}:refs/heads/{branch}");
         let out = run_git_logged(
-            Command::new("git")
-                .current_dir(&template)
-                .args(["push", "--porcelain", "--no-verify", &upstream_url, &refspec]),
+            Command::new("git").current_dir(&template).args([
+                "push",
+                "--porcelain",
+                "--no-verify",
+                &upstream_url,
+                &refspec,
+            ]),
             "ensure_upstream_branch",
             Some(&template),
         )?;
@@ -5603,7 +5603,10 @@ mod tests {
         // commit), so pushing one over the other is a non-FF.
         let artifact1 = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
         let artifact2 = build_and_retain_artifact(tmp.path(), &pool, &base, "v2");
-        assert_ne!(artifact1, artifact2, "test setup must produce distinct shas");
+        assert_ne!(
+            artifact1, artifact2,
+            "test setup must produce distinct shas"
+        );
 
         let remote = tmp.path().join("pr-head.git");
         let remote_url = make_empty_bare(&remote);
@@ -5759,7 +5762,10 @@ mod tests {
         // must instead advance the branch.
         let artifact1 = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
         let artifact2 = build_and_retain_artifact(tmp.path(), &pool, &base, "v2");
-        assert_ne!(artifact1, artifact2, "test setup must produce distinct shas");
+        assert_ne!(
+            artifact1, artifact2,
+            "test setup must produce distinct shas"
+        );
 
         let remote = tmp.path().join("job-head.git");
         let remote_url = make_empty_bare(&remote);
@@ -8216,10 +8222,7 @@ mod tests {
         let global_cfg = tmp.path().join("global.gitconfig");
         fs::write(
             &global_cfg,
-            format!(
-                "[uploadpack]\n\tpackObjectsHook = {}\n",
-                hook.display()
-            ),
+            format!("[uploadpack]\n\tpackObjectsHook = {}\n", hook.display()),
         )
         .unwrap();
         // Arm the hook for *this* template only. A non-bare clone keeps

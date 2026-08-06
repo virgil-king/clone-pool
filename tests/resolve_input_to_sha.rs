@@ -136,7 +136,10 @@ fn advance_bare_one_commit(bare: &Path, parent_sha: &str, blob_contents: &str) -
         .trim()
         .to_string();
 
-    run_git(bare, &["update-ref", "refs/heads/master", &new_sha, parent_sha]);
+    run_git(
+        bare,
+        &["update-ref", "refs/heads/master", &new_sha, parent_sha],
+    );
     new_sha
 }
 
@@ -185,10 +188,7 @@ fn sha_input_already_in_template_no_fetch() {
     // exist after init; either way, capture the baseline).
     let template = pool.template_path();
     let fetch_head = template.join("FETCH_HEAD");
-    let baseline_mtime = fetch_head
-        .metadata()
-        .ok()
-        .and_then(|m| m.modified().ok());
+    let baseline_mtime = fetch_head.metadata().ok().and_then(|m| m.modified().ok());
     let baseline_size = fetch_head.metadata().ok().map(|m| m.len());
 
     let dest = tmp.path().join("clone-a");
@@ -201,10 +201,7 @@ fn sha_input_already_in_template_no_fetch() {
     // since sha-A is already in template ODB, no fetch should fire at
     // all. If either mtime or size changed (or the file appeared where
     // it wasn't before), that's evidence of a stray fetch.
-    let post_mtime = fetch_head
-        .metadata()
-        .ok()
-        .and_then(|m| m.modified().ok());
+    let post_mtime = fetch_head.metadata().ok().and_then(|m| m.modified().ok());
     let post_size = fetch_head.metadata().ok().map(|m| m.len());
     assert_eq!(
         baseline_mtime, post_mtime,
@@ -287,7 +284,10 @@ fn refname_matching_annotated_tag_resolves_to_target_commit_sha() {
 
     // Build an annotated tag in a working clone of the bare, then push.
     let work = tmp.path().join("tag-author");
-    run_git(Path::new(tmp.path()), &["clone", bare.to_str().unwrap(), work.to_str().unwrap()]);
+    run_git(
+        Path::new(tmp.path()),
+        &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
+    );
     run_git(&work, &["config", "user.email", "test@example.com"]);
     run_git(&work, &["config", "user.name", "Test"]);
     run_git(&work, &["tag", "-a", "v1.1", "-m", "annotated"]);
@@ -460,14 +460,18 @@ fn concurrent_resolve_different_inputs_no_interference() {
 
     let h_master = thread::spawn(move || {
         barrier_for_master.wait();
-        let c = pool_for_master.allocate(&dest_master_clone, "master").unwrap();
+        let c = pool_for_master
+            .allocate(&dest_master_clone, "master")
+            .unwrap();
         let head = git_stdout(&dest_master_clone, &["rev-parse", "HEAD"]);
         (c, head)
     });
     let sha_a_for_thread = sha_a.clone();
     let h_sha = thread::spawn(move || {
         barrier_for_sha.wait();
-        let c = pool_for_sha.allocate(&dest_sha_a_clone, &sha_a_for_thread).unwrap();
+        let c = pool_for_sha
+            .allocate(&dest_sha_a_clone, &sha_a_for_thread)
+            .unwrap();
         let head = git_stdout(&dest_sha_a_clone, &["rev-parse", "HEAD"]);
         (c, head)
     });
@@ -617,4 +621,38 @@ fn fetch_does_not_write_FETCH_HEAD() {
     }
 
     drop(clone);
+}
+
+// ---- unresolvable input is terminal, not retryable -------------------
+
+/// A commit-ish that resolves nowhere — no advertised ref, not in the
+/// template ODB, and not fetchable by sha (an abbreviated sha never is) —
+/// is terminal. Retrying cannot conjure it, so it must surface as
+/// `CloneError::UnresolvableRef` and report `is_retryable() == false`.
+///
+/// Classifying it as retryable makes a caller burn its retry budget and
+/// then fail the activity *terminally*, which in a durable-execution host
+/// poisons the whole scope instead of failing the one job that named a bad
+/// ref.
+#[test]
+fn unresolvable_input_is_terminal_not_retryable() {
+    let tmp = tempdir().unwrap();
+    let (bare, _sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    let dest = tmp.path().join("clone-bad");
+    let err = pool
+        .allocate(&dest, "8f2e0f2")
+        .expect_err("an unresolvable commit-ish must not allocate");
+
+    assert!(
+        !err.is_retryable(),
+        "unresolvable input must be terminal, got retryable: {err:?}",
+    );
+    assert!(
+        matches!(err, clone_pool::CloneError::UnresolvableRef { .. }),
+        "expected UnresolvableRef, got {err:?}",
+    );
 }
