@@ -2077,33 +2077,58 @@ fn materialize_allocation(
                     error = ?e,
                     "materialize: RecycledSlot finishing failed; restoring slot"
                 );
-                // Re-acquire the pool lock briefly: the slot index
-                // assignment must be race-free against concurrent
-                // allocators' `take_free_slot` / `next_slot_index`.
-                let _lock = PoolLock::acquire(repo_dir)?;
-                let cd = clones_dir(repo_dir);
-                std::fs::create_dir_all(&cd)?;
-                let slot = next_slot_index(&cd)?;
-                let restored = cd.join(slot.to_string());
-                if let Err(rename_err) = std::fs::rename(dest, &restored) {
+                // Restoration is four fallible steps, and every one of
+                // them is a *second, independent* fault: it says
+                // nothing about whether the ref that started this is
+                // resolvable. So none of them may return in its own
+                // right — a bare `?` here discards `e` entirely and
+                // hands the caller a retryable `Other`, silently
+                // downgrading a terminal `UnresolvableRef` and costing
+                // it a full retry budget on a ref that resolves
+                // nowhere. Each step instead yields an annotation
+                // appended to `e`, which keeps its variant.
+                //
+                // The closure also scopes the pool lock: it is
+                // re-acquired only for the restore, because the slot
+                // index assignment must be race-free against
+                // concurrent allocators' `take_free_slot` /
+                // `next_slot_index`, and it is dropped as soon as the
+                // rename lands.
+                let restore = (|| -> Result<(), String> {
+                    let _lock = PoolLock::acquire(repo_dir).map_err(|lock_err| {
+                        format!("; additionally failed to re-acquire the pool lock: {lock_err}")
+                    })?;
+                    let cd = clones_dir(repo_dir);
+                    std::fs::create_dir_all(&cd).map_err(|mkdir_err| {
+                        format!(
+                            "; additionally failed to create {}: {mkdir_err}",
+                            cd.display()
+                        )
+                    })?;
+                    let slot = next_slot_index(&cd).map_err(|slot_err| {
+                        format!(
+                            "; additionally failed to pick a free slot in {}: {slot_err}",
+                            cd.display()
+                        )
+                    })?;
+                    let restored = cd.join(slot.to_string());
+                    std::fs::rename(dest, &restored).map_err(|rename_err| {
+                        format!(
+                            "; additionally failed to restore slot to {}: {rename_err}",
+                            restored.display()
+                        )
+                    })
+                })();
+                if let Err(annotation) = restore {
                     // Restoration failed — fall through to the
                     // wrapper's `remove_dir_all` to avoid leaking a
                     // half-prepared dest. Annotate the original error
                     // so the operator sees both causes, *keeping its
-                    // variant*: a failed restoration is a second,
-                    // independent fault and says nothing about whether
-                    // the ref that started this is resolvable, so it
-                    // must not downgrade a terminal `UnresolvableRef`
-                    // into a retryable `Other`.
+                    // variant*.
                     warn!(
                         target: "clone_pool::materialize",
-                        restored = %restored.display(),
-                        rename_error = %rename_err,
-                        "materialize: slot restoration rename also failed"
-                    );
-                    let annotation = format!(
-                        "; additionally failed to restore slot to {}: {rename_err}",
-                        restored.display()
+                        restore_error = %annotation,
+                        "materialize: slot restoration also failed"
                     );
                     return Err(match e {
                         CloneError::UnresolvableRef { refspec, details } => {
@@ -8654,6 +8679,68 @@ mod tests {
         assert!(
             clone_dir.exists(),
             "reuse_at must not rename the clone directory",
+        );
+    }
+
+    /// A fault on the slot-restore path must annotate the finishing
+    /// error, never replace it.
+    ///
+    /// `materialize_allocation`'s RecycledSlot arm restores the
+    /// half-claimed slot when finishing fails. Restoration is four
+    /// fallible steps — lock, `create_dir_all`, `next_slot_index`,
+    /// `rename` — and each one is a *second, independent* fault that
+    /// says nothing about whether the refspec that started this
+    /// resolves. Any of them erasing the finishing verdict turns a
+    /// terminal `UnresolvableRef` into a retryable `Other`, and the
+    /// caller burns its whole retry budget on a ref that resolves
+    /// nowhere.
+    ///
+    /// This exercises the pre-rename steps by making `clones/` a
+    /// regular file, so `create_dir_all` fails with `NotADirectory`
+    /// before the rename is reached. The integration test
+    /// `unresolvable_input_is_terminal_through_a_recycled_slot` covers
+    /// the same arm end-to-end through `allocate`; the second fault
+    /// has to be injected mid-call, which only a direct call to
+    /// `materialize_allocation` can stage.
+    #[test]
+    fn restore_failure_before_the_rename_preserves_the_terminal_verdict() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let repo_dir = setup_repo(tmp.path(), "myrepo", &source);
+
+        // What a RecycledSlot claim means on disk: `take_free_slot`
+        // has already renamed a slot out of `clones/` into `dest`.
+        let dest = tmp.path().join("dest");
+        clone_local(&template_dir(&repo_dir), &dest).unwrap();
+
+        // The second fault. `clones/` is where the slot must be put
+        // back; a regular file there fails the restore's
+        // `create_dir_all`.
+        std::fs::write(clones_dir(&repo_dir), b"not a directory").unwrap();
+
+        let err = materialize_allocation(
+            &template_dir(&repo_dir),
+            &repo_dir,
+            &dest,
+            "8f2e0f2",
+            &AllocationClaim::RecycledSlot,
+        )
+        .expect_err("an unresolvable commit-ish must not materialize");
+
+        assert!(
+            matches!(err, CloneError::UnresolvableRef { .. }),
+            "a failed slot restore must not replace the finishing \
+             verdict; expected UnresolvableRef, got {err:?}",
+        );
+        assert!(
+            !err.is_retryable(),
+            "a failed slot restore must not make an unresolvable ref \
+             look retryable, got {err:?}",
+        );
+        assert!(
+            format!("{err}").contains("clones"),
+            "the restore failure must still be reported to the \
+             operator alongside the finishing error, got {err}",
         );
     }
 }
