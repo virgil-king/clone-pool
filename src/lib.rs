@@ -2009,7 +2009,19 @@ fn materialize_allocation(
             // error doesn't permanently shrink the pool: the
             // half-claimed slot is restored to `clones/` exactly the
             // same way `prepare_clone` failures are.
-            let finish = (|| -> io::Result<()> {
+            // The closure is typed `Result<(), CloneError>`, not
+            // `io::Result<()>`: `resolve_input_to_sha` classifies an
+            // unresolvable commit-ish as the terminal
+            // `CloneError::UnresolvableRef`, and an `io::Result`
+            // boundary here would round-trip it through
+            // `impl From<CloneError> for io::Error` and back, landing
+            // it in `CloneError::Other`. The message would survive but
+            // `is_retryable()` would flip to `true`, so a caller would
+            // spend its whole retry budget on a ref that resolves
+            // nowhere. Steps that genuinely produce `io::Error`
+            // (`reset_to`, `prepare_clone`) widen into `CloneError`
+            // instead, which loses nothing.
+            let finish = (|| -> Result<(), CloneError> {
                 debug!(
                     target: "clone_pool::materialize",
                     "materialize: RecycledSlot - probing retain"
@@ -2030,7 +2042,7 @@ fn materialize_allocation(
                             sha = %base_commit,
                             "materialize: retain-fast-path hit; staging from retain"
                         );
-                        return reset_to(dest, base_commit);
+                        return reset_to(dest, base_commit).map_err(Into::into);
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -2057,7 +2069,7 @@ fn materialize_allocation(
                     resolved_sha = %resolved,
                     "materialize: prepare_clone"
                 );
-                prepare_clone(dest, template, &resolved)
+                prepare_clone(dest, template, &resolved).map_err(Into::into)
             })();
             if let Err(e) = finish {
                 warn!(
@@ -2077,19 +2089,35 @@ fn materialize_allocation(
                     // Restoration failed — fall through to the
                     // wrapper's `remove_dir_all` to avoid leaking a
                     // half-prepared dest. Annotate the original error
-                    // so the operator sees both causes.
+                    // so the operator sees both causes, *keeping its
+                    // variant*: a failed restoration is a second,
+                    // independent fault and says nothing about whether
+                    // the ref that started this is resolvable, so it
+                    // must not downgrade a terminal `UnresolvableRef`
+                    // into a retryable `Other`.
                     warn!(
                         target: "clone_pool::materialize",
                         restored = %restored.display(),
                         rename_error = %rename_err,
                         "materialize: slot restoration rename also failed"
                     );
-                    return Err(CloneError::from(io::Error::other(format!(
-                        "{e}; additionally failed to restore slot to {}: {rename_err}",
+                    let annotation = format!(
+                        "; additionally failed to restore slot to {}: {rename_err}",
                         restored.display()
-                    ))));
+                    );
+                    return Err(match e {
+                        CloneError::UnresolvableRef { refspec, details } => {
+                            CloneError::UnresolvableRef {
+                                refspec,
+                                details: format!("{details}{annotation}"),
+                            }
+                        }
+                        other => {
+                            CloneError::Other(io::Error::other(format!("{other}{annotation}")))
+                        }
+                    });
                 }
-                return Err(e.into());
+                return Err(e);
             }
             Ok(())
         }
@@ -3055,13 +3083,20 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 ///
 /// Safe to call multiple times; holds the same exclusive `flock` as
 /// [`allocate`] and [`release`] so it never races them.
+///
+/// Returns `CloneError`, not `io::Error`, because it propagates
+/// [`reclaim_one`]'s errors verbatim. An `io::Result` here would
+/// funnel those through `impl From<CloneError> for io::Error`, which
+/// flattens every non-`Other` variant to its message text — silently
+/// converting a terminal classification into a retryable one for the
+/// public wrapper that re-wraps the result.
 #[tracing::instrument(
     level = "info",
     name = "reclaim_orphans",
     skip(repo_dir, scope),
     fields(repo_dir = %repo_dir.display(), scope = %scope.display())
 )]
-fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> io::Result<usize> {
+fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> Result<usize, CloneError> {
     let scope = normalize_path(scope);
     info!(
         target: "clone_pool::reclaim_orphans",
@@ -3102,7 +3137,7 @@ fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> io::Result<usize> {
                     error = %e,
                     "reclaim_orphans_in: corrupt allocation record"
                 );
-                return Err(e);
+                return Err(e.into());
             }
         };
         scanned += 1;
@@ -4344,7 +4379,7 @@ impl RepoPool {
     /// you want — that is the unscoped behavior this API exists to
     /// avoid).
     pub fn reclaim_orphans_in(&self, scope: &Path) -> Result<usize, CloneError> {
-        reclaim_orphans_in(&self.root, scope).map_err(CloneError::from)
+        reclaim_orphans_in(&self.root, scope)
     }
 
     /// Remove this repo's recycled slots. Template, anchor, retain repo,

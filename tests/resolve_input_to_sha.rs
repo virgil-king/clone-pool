@@ -657,6 +657,58 @@ fn unresolvable_input_is_terminal_not_retryable() {
     );
 }
 
+/// The same contract, reached through the *recycled slot* arm of
+/// `materialize_allocation` rather than the fresh-clone arm.
+///
+/// A pool in steady state almost never fresh-clones: the first
+/// allocation's slot is returned to `clones/` on release and every
+/// later allocation claims it. So the recycled arm — not the fresh one
+/// — is the path a long-running consumer actually takes, and the
+/// terminal verdict has to survive it. The control test above only
+/// covers the fresh arm, which is why it stayed green while callers
+/// were burning full retry budgets on refs that resolve nowhere.
+#[test]
+fn unresolvable_input_is_terminal_through_a_recycled_slot() {
+    let tmp = tempdir().unwrap();
+    let (bare, _sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    // Allocate and release once so `clones/` holds a recycled slot; the
+    // next allocate then takes the RecycledSlot claim rather than
+    // FreshClone.
+    let first = tmp.path().join("clone-first");
+    pool.allocate(&first, "master")
+        .expect("first allocate must succeed")
+        .release()
+        .expect("release must return the slot to the pool");
+    let recycled: Vec<_> = std::fs::read_dir(pool_root.join("myrepo").join("clones"))
+        .expect("clones dir must exist after a release")
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        recycled.len(),
+        1,
+        "expected exactly one recycled slot to be available, got {recycled:?}"
+    );
+
+    let dest = tmp.path().join("clone-bad");
+    let err = pool
+        .allocate(&dest, "8f2e0f2")
+        .expect_err("an unresolvable commit-ish must not allocate");
+
+    assert!(
+        !err.is_retryable(),
+        "unresolvable input must stay terminal through the recycled-slot \
+         path, got retryable: {err:?}",
+    );
+    assert!(
+        matches!(err, clone_pool::CloneError::UnresolvableRef { .. }),
+        "expected UnresolvableRef through the recycled-slot path, got {err:?}",
+    );
+}
+
 // ---- abbreviated shas ------------------------------------------------
 
 /// Build a bare upstream carrying two branches:
