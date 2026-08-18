@@ -3112,8 +3112,23 @@ fn retain_commits(
 
     for sha in retain_shas {
         let sha_str = sha.as_str();
-        // Skip if already present in the retain repo.
+        // Anchor the sha under THIS namespace whenever the object is already
+        // in the retain target. Presence proves only that the object exists —
+        // it may be dangling, or anchored solely by a *different* namespace
+        // whose owner is free to drop it — so returning without creating the
+        // caller's own ref would leave the caller believing it holds a commit
+        // that another owner's teardown can reclaim. Only the object transfer
+        // is skippable; the caller's anchor is not. `update-ref` to the same
+        // value is a no-op, so this stays idempotent.
         if has_commit(&retain_repo, sha_str).unwrap_or(false) {
+            run_git(
+                &retain_repo,
+                &[
+                    "update-ref",
+                    &format!("refs/retained/{namespace}/{sha_str}"),
+                    sha_str,
+                ],
+            )?;
             continue;
         }
         // Skip if the SHA doesn't exist in the source clone — don't fail the
@@ -3162,6 +3177,13 @@ fn retain_commits(
     Ok(())
 }
 
+/// The reserved ledger namespace. `record_merged` writes the durable merge
+/// ledger at `refs/retained/<MERGED_NAMESPACE>/<sha>`, which is never
+/// auto-dropped. It shares the `refs/retained/**` space with caller-supplied
+/// WIP namespaces, so it is reserved: [`drop_retained_refs`] refuses it rather
+/// than let a prefix delete erase the ledger.
+pub const MERGED_NAMESPACE: &str = "merged";
+
 /// Remove all retained refs under `refs/retained/<namespace>/` from the pool's
 /// bare retain repository.
 ///
@@ -3172,6 +3194,31 @@ fn retain_commits(
 /// The function is idempotent: if no refs exist for the given namespace (or if
 /// `retained.git` doesn't exist at all), it returns `Ok(())` without error.
 fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
+    // The ledger lives at `refs/retained/merged/<sha>` in the same ref space
+    // as caller-supplied WIP namespaces, so a namespace of exactly `merged`
+    // would make the prefix delete below erase the durable merge ledger. A
+    // caller that scopes its namespace to a user-supplied name (a project
+    // name, say) can reach this by accident, so refuse it here — in the layer
+    // that owns the ledger invariant — rather than trust every consumer.
+    // Nested namespaces (`merged/pr-1`) are fine: their prefix cannot match a
+    // ledger entry, which is a sha directly under `merged/`.
+    if namespace == MERGED_NAMESPACE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "drop_retained_refs: {MERGED_NAMESPACE:?} is the reserved merged-ledger \
+                 namespace; dropping it would delete the durable merge ledger"
+            ),
+        ));
+    }
+    // An empty namespace yields the prefix `refs/retained//`, which is not a
+    // namespace at all — refuse it rather than issue a malformed ref query.
+    if namespace.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "drop_retained_refs: namespace must not be empty",
+        ));
+    }
     let retain_repo = retain_target(repo_dir);
     if !retain_repo.exists() {
         return Ok(());
@@ -3299,7 +3346,14 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
     // Phase 3 (locked): write the durable ledger ref. `update-ref` to the
     // same value is a no-op, so the write is idempotent under replay.
     let _lock = PoolLock::acquire_retain(repo_dir)?;
-    run_git(&target, &["update-ref", &format!("refs/retained/merged/{sha}"), sha])
+    run_git(
+        &target,
+        &[
+            "update-ref",
+            &format!("refs/retained/{MERGED_NAMESPACE}/{sha}"),
+            sha,
+        ],
+    )
         .map_err(CloneError::from)
 }
 
@@ -7222,6 +7276,107 @@ mod tests {
         // An object entirely absent from the repo is `false`, not an error.
         let absent = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         assert!(!ref_reachable_under(&retain, absent, "refs/retained/proj/").unwrap());
+    }
+
+    /// `retain_commits` must mean "ensure THIS namespace anchors the sha", not
+    /// "make sure the object exists somewhere". An object already present under
+    /// another owner's namespace must still get the caller's own anchor —
+    /// otherwise the other owner's drop reclaims a commit this caller was told
+    /// it had retained.
+    #[test]
+    fn retain_commits_anchors_own_namespace_for_already_present_sha() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        run_git(&clone, &["config", "user.email", "t@t.com"]).unwrap();
+        run_git(&clone, &["config", "user.name", "T"]).unwrap();
+        fs::write(clone.join("f"), "c").unwrap();
+        run_git(&clone, &["add", "."]).unwrap();
+        run_git(&clone, &["commit", "-m", "c"]).unwrap();
+        let sha = head_commit(&clone);
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
+
+        // Owner A retains it; the object is now present in the retain repo.
+        retain_commits(&clone, &rd, "proj-a", std::slice::from_ref(&sha)).unwrap();
+        // Owner B retains the same sha: the object is present, but B must still
+        // get its own anchor.
+        retain_commits(&clone, &rd, "proj-b", std::slice::from_ref(&sha)).unwrap();
+
+        let retain = retain_target(&rd);
+        assert!(
+            ref_reachable_under(&retain, sha.as_str(), "refs/retained/proj-b/").unwrap(),
+            "the second owner must hold its own anchor for an already-present sha"
+        );
+
+        // A's teardown must not reclaim B's commit.
+        drop_retained_refs(&rd, "proj-a").unwrap();
+        assert!(
+            ref_reachable_under(&retain, sha.as_str(), "refs/retained/proj-b/").unwrap(),
+            "dropping the first owner's namespace must leave the second owner's anchor"
+        );
+    }
+
+    /// The merge ledger shares `refs/retained/**` with caller namespaces, so
+    /// dropping the reserved `merged` namespace would erase it. That must be
+    /// refused, and the ledger left intact.
+    #[test]
+    fn drop_retained_refs_refuses_the_reserved_merged_namespace() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let sha = head_commit(&clone);
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
+
+        // Put a real entry in the durable ledger.
+        retain_commits(&clone, &rd, "proj", std::slice::from_ref(&sha)).unwrap();
+        let retain = retain_target(&rd);
+        run_git(
+            &retain,
+            &[
+                "update-ref",
+                &format!("refs/retained/{MERGED_NAMESPACE}/{sha}"),
+                sha.as_str(),
+            ],
+        )
+        .unwrap();
+
+        let err = drop_retained_refs(&rd, MERGED_NAMESPACE)
+            .expect_err("dropping the reserved ledger namespace must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        assert!(
+            ref_reachable_under(
+                &retain,
+                sha.as_str(),
+                &format!("refs/retained/{MERGED_NAMESPACE}/")
+            )
+            .unwrap(),
+            "the refused drop must leave the merge ledger intact"
+        );
+
+        // An empty namespace is likewise not a namespace.
+        assert_eq!(
+            drop_retained_refs(&rd, "").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // A namespace NESTED under the ledger prefix is still legal: its prefix
+        // cannot match a ledger entry (a sha directly under `merged/`).
+        retain_commits(&clone, &rd, "merged/pr-1", std::slice::from_ref(&sha)).unwrap();
+        drop_retained_refs(&rd, "merged/pr-1").unwrap();
+        assert!(
+            ref_reachable_under(
+                &retain,
+                sha.as_str(),
+                &format!("refs/retained/{MERGED_NAMESPACE}/")
+            )
+            .unwrap(),
+            "dropping a namespace nested under `merged/` must not touch the ledger"
+        );
     }
 
     #[test]
