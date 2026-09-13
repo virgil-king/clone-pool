@@ -106,12 +106,13 @@ clone-pool status /tmp/mypool
 |---|---|
 | `add <pool-dir> <name> <url> [--branch <b>]` | Create the template for a new repo in the pool. |
 | `ensure <pool-dir> <name> --branch <b>` | Ensure the template has branch `<b>` (fetches if missing). Prints the SHA. |
-| `acquire <pool-dir> <name> <dest> --commit <sha>` | Allocate a clone at `<dest>`, checked out to `<sha>`. |
-| `release <clone-dir> <pool-dir> <name>` | Return a clone to the pool's recycled slots. Fails on dirty tracked files. |
+| `acquire <pool-dir> <name> <dest> --commit <sha> [--session <id>]` | Allocate a clone at `<dest>`, checked out to `<sha>`. With `--session`, records durable ownership (canonicalized to an absolute path) so `sessions`/a `Stop` hook can find it later. |
+| `release <clone-dir> <pool-dir> <name> [--session <id>]` | Return a clone to the pool's recycled slots. Fails on dirty tracked files. With `--session`, clears the ownership record from `acquire --session` (must match). |
 | `discard <clone-dir> <pool-dir> <name>` | Hard-reset and clean to throw away in-progress work. |
 | `validate <clone-dir> <pool-dir> <name> --commit <sha>` | Check the clone is clean and contains `<sha>`. Exits 1 on problems. |
 | `status <pool-dir>` | Show each template's HEAD and recycled slot count. |
 | `clean <pool-dir> [<name>]` | Remove recycled slots for one repo or all repos. Templates are kept. |
+| `sessions <session-id> [--json]` | List clones a session still owns (acquired but not released). Empty output means nothing outstanding. |
 
 Exit codes: `0` success, `1` operation failure, `2` bad arguments.
 
@@ -219,6 +220,24 @@ covering its destination will sanitize the clone and recycle it.
 Auto-release on Drop is intentionally not used because release can fail
 (anchor mismatch, dirty tracked files) and callers should not ignore
 those errors.
+
+## Session ownership & the agent plugin
+
+`acquire --session <id>` / `release --session <id>` record and clear a
+durable ownership entry (one JSON file per session under
+`$CLONE_POOL_STATE_DIR`, default `~/.clone-pool/sessions`), so a later
+process can ask `clone-pool sessions <id>` what that session still owns.
+This is unrelated to `RepoPool::reclaim_orphans_in`'s process-PID-based
+crash recovery — a session id doesn't correspond to one OS process.
+
+`plugin/` bundles this into a Claude Code plugin (also loadable by the
+ChatGPT Codex app) that teaches an agent this workflow via a skill, and
+enforces it with a `Stop` hook that blocks the agent from ending its
+current turn while it still owns an unreleased clone. Install it locally
+with `/plugin marketplace add <path-to-this-repo>` then `/plugin install
+clone-pool@clone-pool` in Claude Code, or `--plugin-dir
+<path-to-this-repo>/plugin` for ad-hoc local testing. See
+`plugin/skills/using-clone-pool/SKILL.md`.
 
 ## Caveats
 
