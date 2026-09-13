@@ -1,0 +1,19 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "clone-pool",
+  "description": "Pool of reusable git clones with commit-addressed allocation and release",
+  "owner": {
+    "name": "virgil"
+  },
+  "plugins": [
+    {
+      "name": "clone-pool",
+      "description": "Acquire and release pooled git clones as an agent session, with a Stop hook that enforces commit + release before ending your turn.",
+      "version": "0.1.0",
+      "author": {
+        "name": "virgil"
+      },
+      "source": "./plugin"
+    }
+  ]
+}
