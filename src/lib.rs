@@ -47,7 +47,7 @@
 //! process-PID-based crash recovery: a session id doesn't correspond to
 //! one OS process, so PID liveness can't answer "does this session still
 //! own this clone." One JSON file per session under a caller-chosen state
-//! directory, guarded by a third [`PoolLock`] variant that never nests
+//! directory, guarded by a third `PoolLock` variant that never nests
 //! with the pool or retain locks.
 //!
 //! # Example
@@ -4688,10 +4688,20 @@ fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneEr
 /// A single acquired-but-not-yet-released clone, owned by one session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OwnershipRecord {
+    /// Root of the pool directory the clone was allocated from.
     pub pool_dir: PathBuf,
+    /// Name of the repo within the pool.
     pub name: String,
+    /// Absolute path to the allocated clone. Must be absolute: this is
+    /// what lets `list_ownership`'s self-heal recognize the clone as
+    /// gone (and prune the record) once it's released — a relative
+    /// path resolved against the wrong working directory would never
+    /// be recognized as stale, so it would linger forever instead of
+    /// self-healing.
     pub dest: PathBuf,
+    /// Commit SHA the clone was checked out to at acquisition time.
     pub commit: String,
+    /// Unix timestamp (seconds) when the record was created.
     pub acquired_at: u64,
 }
 

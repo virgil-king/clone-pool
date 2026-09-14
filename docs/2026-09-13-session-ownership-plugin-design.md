@@ -342,7 +342,11 @@ Teaches the full lifecycle:
 - Releasing: `clone-pool release <dest> <pool-dir> <name> --session
   "$CLONE_POOL_SESSION_ID"` — the same `--session` flag is required on
   release, symmetrically with acquire, for the ownership record to be
-  cleared; omitting it leaves a stale entry that keeps blocking stop.
+  cleared. `release` moves the clone's directory away regardless of
+  whether `--session` is passed, so omitting it doesn't leave a
+  persistent block: if the acquisition was tracked, the record simply
+  goes stale and self-heals (gets pruned) the next time the session's
+  registry is read, rather than blocking stop indefinitely.
 - Abandoning work instead: `clone-pool discard <dest> <pool-dir> <name>`
   then `release` (same `--session` flag) — `discard`'s signature also
   takes `<pool-dir> <name>`.
