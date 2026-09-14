@@ -231,7 +231,14 @@ fn cmd_acquire(
             absolute_dest,
             commit.to_string(),
         );
-        record_ownership(&state_dir(), session_id, record)?;
+        let record_dest = record.dest.clone();
+        record_ownership(&state_dir(), session_id, record).map_err(|e| {
+            CliError::Operation(format!(
+                "clone allocated at {} but ownership could not be recorded \
+                 (it will NOT be tracked for release): {e}",
+                record_dest.display()
+            ))
+        })?;
     }
     Ok(())
 }
