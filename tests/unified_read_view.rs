@@ -38,14 +38,25 @@ fn can_show(dir: &Path, sha: &Sha) -> bool {
 /// Build a bare upstream with a couple of commits on `main`, plus a
 /// working clone to author further commits in. Returns
 /// `(tmp, upstream_path, work_path, main_tip_sha)`.
-fn upstream_with_main() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, Sha) {
+fn upstream_with_main() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Sha,
+) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let base = tmp.path().to_path_buf();
     let upstream = base.join("upstream.git");
     let work = base.join("work");
 
-    git(&base, &["init", "--bare", "-b", "main", upstream.to_str().unwrap()]);
-    git(&base, &["clone", upstream.to_str().unwrap(), work.to_str().unwrap()]);
+    git(
+        &base,
+        &["init", "--bare", "-b", "main", upstream.to_str().unwrap()],
+    );
+    git(
+        &base,
+        &["clone", upstream.to_str().unwrap(), work.to_str().unwrap()],
+    );
     std::fs::write(work.join("README"), "unified fixture\n").unwrap();
     common::add_and_commit(&work, "c0: initial");
     std::fs::write(work.join("file0"), "0\n").unwrap();
@@ -66,7 +77,10 @@ fn init_unified_refuses_and_does_not_clobber_existing_legacy_pool() {
 
     // Initialize LEGACY first.
     repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
-    assert!(!repo.is_unified(), "legacy init must not select the unified layout");
+    assert!(
+        !repo.is_unified(),
+        "legacy init must not select the unified layout"
+    );
 
     // init_unified on an existing legacy pool refuses loudly — an honest
     // postcondition (Ok would imply is_unified()) — and does not clobber it.
@@ -101,13 +115,18 @@ fn read_worktree_shows_tip_retained_and_merged() {
     // Unified layout: one non-shallow bare mirror.
     repo.init_unified(upstream.to_str().unwrap(), "main")
         .expect("init_unified");
-    assert!(repo.is_unified(), "pool.git should select the unified layout");
+    assert!(
+        repo.is_unified(),
+        "pool.git should select the unified layout"
+    );
 
     // 1) A retained WIP artifact: author a commit in an allocated slot
     //    and retain it WITHOUT pushing to origin, so it lives only in the
     //    pool — exactly the AskManager-yield case.
     let slot = pool_dir.join("alpha-slot");
-    let clone = repo.allocate(&slot, main_tip.as_str()).expect("allocate from mirror");
+    let clone = repo
+        .allocate(&slot, main_tip.as_str())
+        .expect("allocate from mirror");
     std::fs::write(slot.join("wip.txt"), "work in progress\n").unwrap();
     let wip_sha = Sha::new(common::add_and_commit(&slot, "wip: implementer artifact"));
     repo.retain_commits(&clone, "alpha-proj/pr-1", std::slice::from_ref(&wip_sha))
@@ -119,23 +138,38 @@ fn read_worktree_shows_tip_retained_and_merged() {
     std::fs::write(work.join("file1"), "1\n").unwrap();
     let merged_sha = Sha::new(common::add_and_commit(&work, "c2: merged result"));
     git(&work, &["push", "origin", "main"]);
-    repo.record_merged(&merged_sha).expect("record_merged with fetch-if-absent");
+    repo.record_merged(&merged_sha)
+        .expect("record_merged with fetch-if-absent");
 
     // The durable ledger ref exists in the mirror.
     let mirror = repo.source_path();
     let ledger = git(
         &mirror,
-        &["rev-parse", "--verify", &format!("refs/retained/merged/{merged_sha}")],
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/retained/merged/{merged_sha}"),
+        ],
     );
-    assert_eq!(ledger, merged_sha.as_str(), "merged ledger ref points at the sha");
+    assert_eq!(
+        ledger,
+        merged_sha.as_str(),
+        "merged ledger ref points at the sha"
+    );
 
     // 3) The read view — one worktree, all three classes show.
     let view = repo
         .read_worktree("main", "alpha-proj/inst-1")
         .expect("read_worktree off mirror");
     assert!(can_show(&view, &main_tip), "read view shows the branch tip");
-    assert!(can_show(&view, &wip_sha), "read view shows the retained WIP artifact");
-    assert!(can_show(&view, &merged_sha), "read view shows the merged-ledger sha");
+    assert!(
+        can_show(&view, &wip_sha),
+        "read view shows the retained WIP artifact"
+    );
+    assert!(
+        can_show(&view, &merged_sha),
+        "read view shows the merged-ledger sha"
+    );
 
     // 4) Typed reachability gate (G10).
     assert_eq!(repo.reachable(&wip_sha).unwrap(), Reachable::Held);
@@ -146,7 +180,10 @@ fn read_worktree_shows_tip_retained_and_merged() {
         Reachable::NotHeld,
         "a sha the pool does not hold is NotHeld, not a transport error"
     );
-    assert!(!can_show(&view, &absent), "absent sha genuinely not showable");
+    assert!(
+        !can_show(&view, &absent),
+        "absent sha genuinely not showable"
+    );
 }
 
 /// record_merged is idempotent (G3: replay-safe) and the merged ledger
@@ -156,21 +193,24 @@ fn merged_ledger_is_idempotent_and_survives_namespace_drop() {
     let (_tmp, upstream, work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init_unified(upstream.to_str().unwrap(), "main")
+        .unwrap();
 
     // Retain a WIP artifact under a job namespace.
     let slot = pool_dir.join("alpha-slot");
     let clone = repo.allocate(&slot, main_tip.as_str()).unwrap();
     std::fs::write(slot.join("wip.txt"), "wip\n").unwrap();
     let wip_sha = Sha::new(common::add_and_commit(&slot, "wip"));
-    repo.retain_commits(&clone, "alpha-proj/pr-7", std::slice::from_ref(&wip_sha)).unwrap();
+    repo.retain_commits(&clone, "alpha-proj/pr-7", std::slice::from_ref(&wip_sha))
+        .unwrap();
 
     // Merge result, recorded twice (idempotent).
     std::fs::write(work.join("file1"), "1\n").unwrap();
     let merged_sha = Sha::new(common::add_and_commit(&work, "merged"));
     git(&work, &["push", "origin", "main"]);
     repo.record_merged(&merged_sha).unwrap();
-    repo.record_merged(&merged_sha).expect("second record_merged is a no-op");
+    repo.record_merged(&merged_sha)
+        .expect("second record_merged is a no-op");
 
     // Teardown drops the WIP namespace; the merged ledger must persist.
     repo.drop_retained("alpha-proj/pr-7").unwrap();
@@ -178,7 +218,11 @@ fn merged_ledger_is_idempotent_and_survives_namespace_drop() {
     let mirror = repo.source_path();
     assert!(
         Command::new("git")
-            .args(["rev-parse", "--verify", &format!("refs/retained/merged/{merged_sha}")])
+            .args([
+                "rev-parse",
+                "--verify",
+                &format!("refs/retained/merged/{merged_sha}")
+            ])
             .current_dir(&mirror)
             .output()
             .unwrap()
@@ -200,17 +244,25 @@ fn record_merged_errors_loudly_when_sha_unfetchable() {
     let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init_unified(upstream.to_str().unwrap(), "main")
+        .unwrap();
 
     let bogus = Sha::new("1234567890123456789012345678901234567890");
     let err = repo.record_merged(&bogus);
-    assert!(err.is_err(), "unfetchable merged sha must fail, not write a dangling ledger ref");
+    assert!(
+        err.is_err(),
+        "unfetchable merged sha must fail, not write a dangling ledger ref"
+    );
 
     // No ledger ref was written.
     let mirror = repo.source_path();
     assert!(
         !Command::new("git")
-            .args(["rev-parse", "--verify", &format!("refs/retained/merged/{bogus}")])
+            .args([
+                "rev-parse",
+                "--verify",
+                &format!("refs/retained/merged/{bogus}")
+            ])
             .current_dir(&mirror)
             .output()
             .unwrap()
@@ -229,14 +281,16 @@ fn retain_borrowed_anchors_base_across_producer_teardown() {
     let (_tmp, upstream, _work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init_unified(upstream.to_str().unwrap(), "main")
+        .unwrap();
 
     // Producer authors an in-flight base and retains it under its own ns.
     let slot = pool_dir.join("alpha-slot");
     let clone = repo.allocate(&slot, main_tip.as_str()).unwrap();
     std::fs::write(slot.join("base.txt"), "stacked base\n").unwrap();
     let base = Sha::new(common::add_and_commit(&slot, "producer: topic-branch base"));
-    repo.retain_commits(&clone, "alpha-proj/pr-1", std::slice::from_ref(&base)).unwrap();
+    repo.retain_commits(&clone, "alpha-proj/pr-1", std::slice::from_ref(&base))
+        .unwrap();
 
     // Dependent anchors the SAME base under its own ns. retain_commits
     // would skip it (already present); retain_borrowed must still create
@@ -252,7 +306,14 @@ fn retain_borrowed_anchors_base_across_producer_teardown() {
     // The dependent's ref and the base object both survive.
     let mirror = repo.source_path();
     assert_eq!(
-        git(&mirror, &["rev-parse", "--verify", &format!("refs/retained/alpha-proj/pr-2/{base}")]),
+        git(
+            &mirror,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/retained/alpha-proj/pr-2/{base}")
+            ]
+        ),
         base.as_str(),
         "dependent's borrowed-base ref survives the producer drop"
     );
@@ -271,7 +332,8 @@ fn read_worktree_is_nonfatal_on_unresolvable_branch() {
     let (_tmp, upstream, work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init_unified(upstream.to_str().unwrap(), "main")
+        .unwrap();
 
     // Record a merged sha so there is durably-held work to read.
     std::fs::write(work.join("file1"), "1\n").unwrap();
@@ -284,7 +346,10 @@ fn read_worktree_is_nonfatal_on_unresolvable_branch() {
     let view = repo
         .read_worktree("topic/long-gone", "alpha-proj/inst-2")
         .expect("read_worktree must not fail on an unresolvable branch tip");
-    assert!(can_show(&view, &merged_sha), "by-sha read works despite missing branch");
+    assert!(
+        can_show(&view, &merged_sha),
+        "by-sha read works despite missing branch"
+    );
     assert!(can_show(&view, &main_tip));
 }
 
@@ -298,15 +363,20 @@ fn reachable_tracks_ref_anchoring_not_object_presence() {
     let (_tmp, upstream, _work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init_unified(upstream.to_str().unwrap(), "main")
+        .unwrap();
 
     // A WIP artifact (child of the tip, reachable from no branch) retained
     // under a single job namespace.
     let slot = pool_dir.join("alpha-slot");
     let clone = repo.allocate(&slot, main_tip.as_str()).unwrap();
     std::fs::write(slot.join("wip.txt"), "wip\n").unwrap();
-    let wip_sha = Sha::new(common::add_and_commit(&slot, "wip: only-namespace-anchored"));
-    repo.retain_commits(&clone, "alpha-proj/pr-9", std::slice::from_ref(&wip_sha)).unwrap();
+    let wip_sha = Sha::new(common::add_and_commit(
+        &slot,
+        "wip: only-namespace-anchored",
+    ));
+    repo.retain_commits(&clone, "alpha-proj/pr-9", std::slice::from_ref(&wip_sha))
+        .unwrap();
 
     // Anchored by its namespace ref → Held.
     assert_eq!(repo.reachable(&wip_sha).unwrap(), Reachable::Held);
@@ -341,7 +411,8 @@ fn read_views_can_be_released_and_pruned() {
     let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init_unified(upstream.to_str().unwrap(), "main")
+        .unwrap();
     let mirror = repo.source_path();
     let registered = |wt: &Path| {
         String::from_utf8(git(&mirror, &["worktree", "list"]).into_bytes())
@@ -365,7 +436,13 @@ fn read_views_can_be_released_and_pruned() {
     // stale registration that prune_read_views clears.
     let view2 = repo.read_worktree("main", "alpha-proj/inst-2").unwrap();
     std::fs::remove_dir_all(&view2).unwrap();
-    assert!(registered(&view2), "stale registration lingers after a manual delete");
+    assert!(
+        registered(&view2),
+        "stale registration lingers after a manual delete"
+    );
     repo.prune_read_views().unwrap();
-    assert!(!registered(&view2), "prune_read_views cleared the stale registration");
+    assert!(
+        !registered(&view2),
+        "prune_read_views cleared the stale registration"
+    );
 }

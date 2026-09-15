@@ -639,7 +639,13 @@ fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
     // the same repo.
     run_git(
         dir,
-        &["fetch", "--no-tags", "--no-write-fetch-head", upstream_url, sha],
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            upstream_url,
+            sha,
+        ],
     )
 }
 
@@ -1097,7 +1103,10 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
     run_git(dest, &["fetch", "--no-tags", "origin", branch])?;
     let tip = resolve_commit(dest, "FETCH_HEAD")?;
     run_git(dest, &["update-ref", &format!("refs/heads/{branch}"), &tip])?;
-    run_git(dest, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])?;
+    run_git(
+        dest,
+        &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+    )?;
     Ok(())
 }
 
@@ -1519,8 +1528,8 @@ fn read_worktree(repo_dir: &Path, branch: &str, owner_key: &str) -> Result<PathB
             // mirror's HEAD. Either is a valid GC-rooted checkout point;
             // the manager's actual targets are read by sha from the full
             // ODB regardless of which commit is checked out.
-            let fallback = resolve_commit(&source, branch)
-                .or_else(|_| resolve_commit(&source, "HEAD"));
+            let fallback =
+                resolve_commit(&source, branch).or_else(|_| resolve_commit(&source, "HEAD"));
             match fallback {
                 Ok(sha) => {
                     warn!(
@@ -3354,7 +3363,7 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
             sha,
         ],
     )
-        .map_err(CloneError::from)
+    .map_err(CloneError::from)
 }
 
 /// Anchor an **already-present** `sha` under `namespace` by creating
@@ -3383,7 +3392,11 @@ fn retain_borrowed(repo_dir: &Path, namespace: &str, sha: &str) -> Result<bool, 
     }
     run_git(
         &target,
-        &["update-ref", &format!("refs/retained/{namespace}/{sha}"), sha],
+        &[
+            "update-ref",
+            &format!("refs/retained/{namespace}/{sha}"),
+            sha,
+        ],
     )?;
     Ok(true)
 }
