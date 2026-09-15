@@ -17,6 +17,30 @@ cargo install --path .
 This builds and installs the `clone-pool` binary into your Cargo bin
 directory (usually `~/.cargo/bin/`).
 
+## Development
+
+```
+cargo build
+cargo test
+```
+
+`rust-toolchain.toml` pins the Rust version. `rustup` reads it
+automatically, so `cargo` in this directory uses the pinned `rustc`,
+`rustfmt` and `clippy` whatever your default toolchain is. Because the
+repository sets no `rustfmt.toml` or `clippy.toml`, each tool's built-in
+defaults are the style and lint rules, and those defaults shift between
+releases — the pin is what keeps `cargo fmt --check` and `cargo clippy`
+agreeing from one machine to the next.
+
+Git hooks live in `.githooks/` and are opt-in per clone:
+
+```
+git config core.hooksPath .githooks
+```
+
+`pre-commit` then runs formatting, build and lint checks, and `pre-push`
+runs the full test suite.
+
 ## Pool layout
 
 A pool directory holds one or more named repos. Each repo's state lives
