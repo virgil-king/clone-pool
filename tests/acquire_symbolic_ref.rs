@@ -169,7 +169,10 @@ fn advance_bare_one_commit(bare: &Path, parent_sha: &str, blob_contents: &str) -
         .to_string();
 
     // Fast-forward master.
-    run_git(bare, &["update-ref", "refs/heads/master", &new_sha, parent_sha]);
+    run_git(
+        bare,
+        &["update-ref", "refs/heads/master", &new_sha, parent_sha],
+    );
     new_sha
 }
 
@@ -220,9 +223,8 @@ fn allocate_with_refname_follows_advanced_bare_upstream() {
 
     // 5) Must succeed and check out the *current* bare master (sha-B),
     //    not the stale local master (sha-A).
-    let clone = result.expect(
-        "allocate(dest, \"master\") must succeed against an advanced bare upstream",
-    );
+    let clone =
+        result.expect("allocate(dest, \"master\") must succeed against an advanced bare upstream");
     let head_on_dest = git_stdout(&dest, &["rev-parse", "HEAD"]);
     assert_eq!(
         head_on_dest, sha_b,

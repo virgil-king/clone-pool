@@ -18,6 +18,7 @@
 //!   * a seeded PRNG keeps the *operation choices* reproducible (print the
 //!     seed, re-run with `CLONE_POOL_FUZZ_SEED`); thread *timing* still
 //!     varies, which is the point — that is where the race coverage lives.
+//!
 //! The companion `fuzz_sequential` test provides the precise,
 //! exact-oracle, shrinkable layer this one trades away for concurrency.
 //!
@@ -52,9 +53,7 @@ use std::sync::{Arc, Mutex};
 
 use clone_pool::{AllocatedClone, CloneError, Pool, PushOutcome, RemotePushOutcome, Sha};
 
-use common::{
-    env_seed, env_usize, git, Harness, Rng, FEATURE_BRANCHES, MERGE_TARGET, REPO_NAMES,
-};
+use common::{env_seed, env_usize, git, Harness, Rng, FEATURE_BRANCHES, MERGE_TARGET, REPO_NAMES};
 
 const DEFAULT_SEED: u64 = 0x5EED_C0FF_EE15_600D;
 const MAX_HELD: usize = 4;
@@ -165,7 +164,7 @@ fn worker(worker_id: usize, seed: u64, iters: usize, shared: Arc<Shared>) {
         if held.len() >= MAX_HELD && op == 0 {
             op = 1; // full: release instead of allocate
         }
-        if held.is_empty() && matches!(op, 1 | 2 | 3 | 4 | 5 | 6) {
+        if held.is_empty() && matches!(op, 1..=6) {
             op = 0; // empty: must allocate before clone-scoped ops
         }
 
@@ -198,7 +197,11 @@ fn worker(worker_id: usize, seed: u64, iters: usize, shared: Arc<Shared>) {
                     "clone contains anchor"
                 );
                 shared.alloc_counts[repo_idx].fetch_add(1, Ordering::Relaxed);
-                held.push(Held { clone, sha, repo_idx });
+                held.push(Held {
+                    clone,
+                    sha,
+                    repo_idx,
+                });
             }
             1 => {
                 // release
@@ -289,31 +292,38 @@ fn worker(worker_id: usize, seed: u64, iters: usize, shared: Arc<Shared>) {
 
                 // retain + reachability checks
                 owner
-                    .retain_commits(&held[i].clone, SHARED_NS, &[newsha.clone()])
+                    .retain_commits(&held[i].clone, SHARED_NS, std::slice::from_ref(&newsha))
                     .unwrap_or_else(|e| panic!("retain_commits failed: {}", classify(&e)));
                 assert!(
                     owner.retain_has_commit(&newsha).unwrap(),
                     "retain repo holds the retained sha"
                 );
-                assert_eq!(
+                assert!(
                     held[i].clone.stage_retained_commit(&newsha).unwrap(),
-                    true,
                     "AllocatedClone::stage_retained_commit reaches retained sha"
                 );
-                assert_eq!(
-                    owner.stage_retained_commit(&held[i].clone, &newsha).unwrap(),
-                    true,
+                assert!(
+                    owner
+                        .stage_retained_commit(&held[i].clone, &newsha)
+                        .unwrap(),
                     "RepoPool::stage_retained_commit reaches retained sha"
                 );
                 // Publish for other workers to allocate at (retain-fallback).
-                shared.retained[owner_idx].lock().unwrap().push(newsha.clone());
+                shared.retained[owner_idx]
+                    .lock()
+                    .unwrap()
+                    .push(newsha.clone());
 
                 // FF-merge push onto the shared target (CAS under contention)
                 let pf = owner
                     .preflight_push_retained(&newsha, MERGE_TARGET)
                     .unwrap_or_else(|e| panic!("preflight failed: {}", classify(&e)));
                 if pf.already_at_tip {
-                    assert_eq!(pf.fast_forward_ok, Some(true), "already-at-tip implies FF-ok");
+                    assert_eq!(
+                        pf.fast_forward_ok,
+                        Some(true),
+                        "already-at-tip implies FF-ok"
+                    );
                 }
                 if let Some(target_at) = pf.target_at.clone() {
                     let outcome = owner
@@ -424,7 +434,11 @@ fn worker(worker_id: usize, seed: u64, iters: usize, shared: Arc<Shared>) {
         // ---- periodic (per-op) local verification of everything held ----
         for h in &held {
             assert!(h.clone.path().exists(), "held clone dir still exists");
-            assert_eq!(h.clone.head().unwrap(), h.sha, "held clone still at its SHA");
+            assert_eq!(
+                h.clone.head().unwrap(),
+                h.sha,
+                "held clone still at its SHA"
+            );
             assert!(h.clone.is_clean().unwrap(), "held clone still clean");
             assert!(h.clone.has_commit(&h.sha).unwrap());
             assert!(

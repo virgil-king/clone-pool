@@ -158,7 +158,10 @@ fn advance_bare_one_commit(bare: &Path, parent_sha: &str, blob_contents: &str) -
         .to_string();
 
     // Fast-forward master.
-    run_git(bare, &["update-ref", "refs/heads/master", &new_sha, parent_sha]);
+    run_git(
+        bare,
+        &["update-ref", "refs/heads/master", &new_sha, parent_sha],
+    );
     new_sha
 }
 

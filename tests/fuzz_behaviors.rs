@@ -32,9 +32,15 @@ use common::{add_and_commit, git, Harness, MERGE_TARGET, REPO_NAMES};
 /// to `name`, so two such upstreams share no commits (divergent anchors).
 fn build_divergent_upstream(base: &Path, name: &str) -> PathBuf {
     let up = base.join(format!("{name}.git"));
-    git(base, &["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()]);
+    git(
+        base,
+        &["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()],
+    );
     let work = base.join(format!("{name}-work"));
-    git(base, &["clone", "-q", up.to_str().unwrap(), work.to_str().unwrap()]);
+    git(
+        base,
+        &["clone", "-q", up.to_str().unwrap(), work.to_str().unwrap()],
+    );
     std::fs::write(work.join("ROOT"), format!("root for {name}\n")).unwrap();
     add_and_commit(&work, &format!("{name} root commit"));
     git(&work, &["push", "-q", "origin", "main"]);
@@ -57,11 +63,17 @@ fn anchor_rejects_release_into_wrong_pool() {
     rb.init(up_b.to_str().unwrap(), Some("main")).unwrap();
     let anchor_a = ra.resolve("main").unwrap();
     let anchor_b = rb.resolve("main").unwrap();
-    assert_ne!(anchor_a, anchor_b, "divergent upstreams must yield different anchors");
+    assert_ne!(
+        anchor_a, anchor_b,
+        "divergent upstreams must yield different anchors"
+    );
 
     // Establish pool B's anchor (it's set on the first allocate) so the
     // release-time anchor guard is active for pool B.
-    rb.allocate(&work.join("b0"), &anchor_b).unwrap().release().unwrap();
+    rb.allocate(&work.join("b0"), &anchor_b)
+        .unwrap()
+        .release()
+        .unwrap();
 
     // Allocate a clone from pool A (establishes A's anchor too).
     let ca = ra.allocate(&work.join("a0"), &anchor_a).unwrap();
@@ -85,10 +97,14 @@ fn anchor_rejects_release_into_wrong_pool() {
         "rejection should cite the anchor guard; got: {err}"
     );
     // The rejected release must not have moved/destroyed the clone.
-    assert!(ca.path().exists(), "rejected misroute left the clone in place");
+    assert!(
+        ca.path().exists(),
+        "rejected misroute left the clone in place"
+    );
 
     // Positive control: releasing into the owning pool succeeds.
-    ca.release().expect("release into the owning pool must succeed");
+    ca.release()
+        .expect("release into the owning pool must succeed");
 }
 
 // ---------------------------------------------------------------------------
@@ -125,7 +141,8 @@ fn push_cas_exact_outcomes() {
 
     // Pushed: FF X1 over anchor with a matching lease.
     assert_eq!(
-        repo.push_retained_to_upstream(&x1, MERGE_TARGET, &anchor).unwrap(),
+        repo.push_retained_to_upstream(&x1, MERGE_TARGET, &anchor)
+            .unwrap(),
         PushOutcome::Pushed {
             merged_sha: x1.clone(),
             previous_tip: anchor.clone(),
@@ -133,15 +150,21 @@ fn push_cas_exact_outcomes() {
     );
 
     // AlreadyAtTip: the tip is now X1; re-pushing X1 is a no-op.
-    assert!(repo.preflight_push_retained(&x1, MERGE_TARGET).unwrap().already_at_tip);
+    assert!(
+        repo.preflight_push_retained(&x1, MERGE_TARGET)
+            .unwrap()
+            .already_at_tip
+    );
     assert_eq!(
-        repo.push_retained_to_upstream(&x1, MERGE_TARGET, &anchor).unwrap(),
+        repo.push_retained_to_upstream(&x1, MERGE_TARGET, &anchor)
+            .unwrap(),
         PushOutcome::AlreadyAtTip { tip: x1.clone() }
     );
 
     // LeaseStale: push X2 with a stale expected (anchor) while tip is X1.
     assert_eq!(
-        repo.push_retained_to_upstream(&x2, MERGE_TARGET, &anchor).unwrap(),
+        repo.push_retained_to_upstream(&x2, MERGE_TARGET, &anchor)
+            .unwrap(),
         PushOutcome::LeaseStale {
             current_tip: x1.clone(),
             expected: anchor.clone(),
@@ -150,7 +173,8 @@ fn push_cas_exact_outcomes() {
 
     // Pushed: X2 FF over X1 with the correct lease.
     assert_eq!(
-        repo.push_retained_to_upstream(&x2, MERGE_TARGET, &x1).unwrap(),
+        repo.push_retained_to_upstream(&x2, MERGE_TARGET, &x1)
+            .unwrap(),
         PushOutcome::Pushed {
             merged_sha: x2.clone(),
             previous_tip: x1.clone(),
@@ -166,7 +190,8 @@ fn push_cas_exact_outcomes() {
     assert_eq!(pf3.target_at.as_ref(), Some(&x2));
     assert_eq!(pf3.fast_forward_ok, Some(false));
     assert_eq!(
-        repo.push_retained_to_upstream(&y, MERGE_TARGET, &x2).unwrap(),
+        repo.push_retained_to_upstream(&y, MERGE_TARGET, &x2)
+            .unwrap(),
         PushOutcome::NotFastForward {
             current_tip: x2.clone(),
         }
@@ -177,7 +202,8 @@ fn push_cas_exact_outcomes() {
     assert_eq!(pf4.target_at, None);
     assert_eq!(pf4.fast_forward_ok, None);
     assert_eq!(
-        repo.push_retained_to_upstream(&x1, "no-such-target", &anchor).unwrap(),
+        repo.push_retained_to_upstream(&x1, "no-such-target", &anchor)
+            .unwrap(),
         PushOutcome::TargetBranchMissing
     );
 
@@ -187,16 +213,21 @@ fn push_cas_exact_outcomes() {
     // over `x1`, so a plain push would be accepted as `Pushed`. Only a
     // non-descendant (`y`) is rejected non-FF as `RefAlreadyExists`.
     assert_eq!(
-        repo.push_retained_branch_to_remote(&x1, h.fork_str(), "pr-1").unwrap(),
+        repo.push_retained_branch_to_remote(&x1, h.fork_str(), "pr-1")
+            .unwrap(),
         RemotePushOutcome::Pushed { sha: x1.clone() }
     );
     assert_eq!(
-        repo.push_retained_branch_to_remote(&x1, h.fork_str(), "pr-1").unwrap(),
+        repo.push_retained_branch_to_remote(&x1, h.fork_str(), "pr-1")
+            .unwrap(),
         RemotePushOutcome::AlreadyAtTarget { sha: x1.clone() }
     );
     assert_eq!(
-        repo.push_retained_branch_to_remote(&y, h.fork_str(), "pr-1").unwrap(),
-        RemotePushOutcome::RefAlreadyExists { current_sha: x1.clone() }
+        repo.push_retained_branch_to_remote(&y, h.fork_str(), "pr-1")
+            .unwrap(),
+        RemotePushOutcome::RefAlreadyExists {
+            current_sha: x1.clone()
+        }
     );
 
     c.release().unwrap();
@@ -217,7 +248,8 @@ fn retain_survives_release_and_reallocation() {
     std::fs::write(c.path().join("inflight"), "wip\n").unwrap();
     add_and_commit(c.path(), "in-flight work");
     let x = c.head().unwrap();
-    repo.retain_commits(&c, "recover", &[x.clone()]).unwrap();
+    repo.retain_commits(&c, "recover", std::slice::from_ref(&x))
+        .unwrap();
     assert!(repo.retain_has_commit(&x).unwrap());
 
     // Release, then clean: X now lives ONLY in the retain repo — not in any
@@ -232,7 +264,11 @@ fn retain_survives_release_and_reallocation() {
 
     // Allocate at X: the only possible source is the retain repo.
     let c2 = repo.allocate(&h.work_dir.join("r1"), &x).unwrap();
-    assert_eq!(c2.head().unwrap(), x, "reallocated clone is at the retained commit");
+    assert_eq!(
+        c2.head().unwrap(),
+        x,
+        "reallocated clone is at the retained commit"
+    );
     assert!(c2.has_commit(&x).unwrap());
     assert!(c2.has_commit(&anchor).unwrap(), "still contains the anchor");
     assert!(c2.is_clean().unwrap());

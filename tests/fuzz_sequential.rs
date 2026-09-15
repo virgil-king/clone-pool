@@ -11,12 +11,15 @@
 //! `CLONE_POOL_FUZZ_SEED`).
 //!
 //! Slot accounting model (single-threaded, so exact):
-//!   * allocate with a free recycled slot  -> recycled -= 1
-//!   * allocate with no free slot (fresh / retain-repo materialization)
-//!                                          -> recycled unchanged
-//!   * release                              -> recycled += 1
-//!   * clean / clean_all                    -> recycled  = 0
-//!   * everything else                      -> recycled unchanged
+//!
+//! ```text
+//! allocate with a free recycled slot   -> recycled -= 1
+//! allocate with no free slot           -> recycled unchanged
+//!   (fresh / retain-repo materialization)
+//! release                              -> recycled += 1
+//! clean / clean_all                    -> recycled  = 0
+//! everything else                      -> recycled unchanged
+//! ```
 //!
 //! Public APIs exercised here that the concurrent test leaves to
 //! verification include `testing::allocated_clone_for_tests` and the
@@ -76,7 +79,7 @@ fn model_loop(harness: &Harness, pool: &Pool, seed: u64, iters: usize) {
         if live.len() >= MAX_LIVE && op == 0 {
             op = 1;
         }
-        if live.is_empty() && matches!(op, 1 | 2 | 3 | 4 | 5) {
+        if live.is_empty() && matches!(op, 1..=5) {
             op = 0;
         }
 
@@ -88,7 +91,8 @@ fn model_loop(harness: &Harness, pool: &Pool, seed: u64, iters: usize) {
                 let sha = {
                     let mut chosen = None;
                     if rng.chance(1, 3) && !retained[repo_idx].is_empty() {
-                        chosen = Some(retained[repo_idx][rng.below(retained[repo_idx].len())].clone());
+                        chosen =
+                            Some(retained[repo_idx][rng.below(retained[repo_idx].len())].clone());
                     }
                     chosen.unwrap_or_else(|| harness.shas[rng.below(harness.shas.len())].clone())
                 };
@@ -103,7 +107,11 @@ fn model_loop(harness: &Harness, pool: &Pool, seed: u64, iters: usize) {
                 assert!(clone.is_clean().unwrap());
                 assert!(clone.has_commit(&sha).unwrap());
                 assert!(clone.has_commit(harness.anchor()).unwrap());
-                live.push(Live { clone, sha, repo_idx });
+                live.push(Live {
+                    clone,
+                    sha,
+                    repo_idx,
+                });
             }
             1 => {
                 let i = rng.below(live.len());
@@ -151,7 +159,7 @@ fn model_loop(harness: &Harness, pool: &Pool, seed: u64, iters: usize) {
                 common::add_and_commit(&p, &format!("art {dest_n}"));
                 let newsha = live[i].clone.head().unwrap();
                 live[i].sha = newsha.clone();
-                repo.retain_commits(&live[i].clone, ns, &[newsha.clone()])
+                repo.retain_commits(&live[i].clone, ns, std::slice::from_ref(&newsha))
                     .expect("retain_commits");
                 assert!(repo.retain_has_commit(&newsha).unwrap());
                 assert!(live[i].clone.stage_retained_commit(&newsha).unwrap());
@@ -200,7 +208,11 @@ fn model_loop(harness: &Harness, pool: &Pool, seed: u64, iters: usize) {
         }
         for l in &live {
             assert!(l.clone.path().exists());
-            assert_eq!(l.clone.head().unwrap(), l.sha, "live clone moved off its SHA");
+            assert_eq!(
+                l.clone.head().unwrap(),
+                l.sha,
+                "live clone moved off its SHA"
+            );
             assert!(l.clone.is_clean().unwrap());
             assert!(l.clone.has_commit(harness.anchor()).unwrap());
         }
@@ -238,14 +250,19 @@ fn precondition_checks(harness: &Harness, pool: &Pool) {
     assert_eq!(repo.recycled_slot_count().unwrap(), before);
 
     // adopt of a path the pool never allocated -> error.
-    assert!(repo.adopt(&harness.work_dir.join("never-allocated")).is_err());
+    assert!(repo
+        .adopt(harness.work_dir.join("never-allocated"))
+        .is_err());
 
     // release of a dirty clone fails; we recover the handle via adopt,
     // clean it, and release successfully (slot accounting intact).
     let dest = harness.work_dir.join("dirty-release");
     let clone = repo.allocate(&dest, harness.anchor()).expect("allocate");
     std::fs::write(dest.join("README"), "dirty\n").unwrap();
-    assert!(clone.release().is_err(), "release must reject dirty tracked files");
+    assert!(
+        clone.release().is_err(),
+        "release must reject dirty tracked files"
+    );
     // `release` consumed the handle but the on-disk allocation survives.
     let readopted = repo.adopt(&dest).expect("re-adopt after failed release");
     readopted.discard_changes().expect("discard");
@@ -257,6 +274,7 @@ fn precondition_checks(harness: &Harness, pool: &Pool) {
 
     // testing::allocated_clone_for_tests builds a handle from raw fields.
     let p: PathBuf = harness.work_dir.join("synthetic");
-    let handle = clone_pool::testing::allocated_clone_for_tests(p.clone(), repo.root().to_path_buf());
+    let handle =
+        clone_pool::testing::allocated_clone_for_tests(p.clone(), repo.root().to_path_buf());
     assert_eq!(handle.path(), p);
 }

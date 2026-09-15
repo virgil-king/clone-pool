@@ -191,11 +191,24 @@ impl Harness {
         // `receive.denyNonFastForwards`: `push_retained_to_upstream` enforces
         // fast-forward itself, so the suite exercises that enforcement against
         // an unprotected upstream (see `push_cas_exact_outcomes`).
-        git(&base, &["init", "--bare", "-b", "main", upstream.to_str().unwrap()]);
-        git(&base, &["init", "--bare", "-b", "main", fork.to_str().unwrap()]);
+        git(
+            &base,
+            &["init", "--bare", "-b", "main", upstream.to_str().unwrap()],
+        );
+        git(
+            &base,
+            &["init", "--bare", "-b", "main", fork.to_str().unwrap()],
+        );
 
         // Seed history in a working clone of the upstream.
-        git(&base, &["clone", upstream.to_str().unwrap(), seed_work.to_str().unwrap()]);
+        git(
+            &base,
+            &[
+                "clone",
+                upstream.to_str().unwrap(),
+                seed_work.to_str().unwrap(),
+            ],
+        );
         std::fs::write(seed_work.join("README"), "fuzz fixture\n").unwrap();
         add_and_commit(&seed_work, "c0: initial");
         std::fs::write(seed_work.join("file0"), "0\n").unwrap();
@@ -217,7 +230,10 @@ impl Harness {
         for br in FEATURE_BRANCHES {
             git(&seed_work, &["push", "origin", br]);
         }
-        git(&seed_work, &["push", "origin", &format!("main:{MERGE_TARGET}")]);
+        git(
+            &seed_work,
+            &["push", "origin", &format!("main:{MERGE_TARGET}")],
+        );
 
         // Collect the allocatable tip SHAs (main first == future anchor).
         let mut shas = vec![Sha::new(git(&seed_work, &["rev-parse", "main"]))];
