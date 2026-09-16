@@ -41,6 +41,12 @@ git config core.hooksPath .githooks
 `pre-commit` then runs formatting, build and lint checks, and `pre-push`
 runs the full test suite.
 
+The tests build throwaway git repositories as fixtures, which would
+otherwise inherit your own `core.hooksPath` and let a personal hook decide
+whether the suite passes. `.cargo/config.toml` overrides that for every git
+the tests spawn; run `cargo` from inside the repository so it applies, as
+cargo finds the file by walking up from the directory you invoke it in.
+
 ## Pool layout
 
 A pool directory holds one or more named repos. Each repo's state lives

@@ -1,0 +1,34 @@
+# Git's hook context leaks into the tests' fixtures.
+#
+# `core.hooksPath` set in a developer's global git config applies to every
+# repository on the machine, including the throwaway repos the tests build
+# under a temp dir. A personal hook — say a `pre-commit` that forbids direct
+# commits to `master` — then fires inside a fixture and fails it, so whether
+# the suite passes depends on the developer's git config rather than on the
+# code.
+#
+# The `GIT_CONFIG_*` triple below has the precedence of `git -c` and is plain
+# environment, so every git process the tests spawn inherits it — whether the
+# test shells out itself or the library does it on the test's behalf. Pointing
+# `core.hooksPath` at a path that holds no hook of any name therefore scrubs
+# hooks for all of them from one place. Only the hook path is overridden:
+# credential helpers, URL rewrites and identity are left alone.
+#
+# Two consequences to know about:
+#
+# - Cargo applies this to everything it runs, `cargo run` included, and the
+#   override outranks repo-local config. Git spawned by the CLI under
+#   `cargo run` therefore runs with hooks off, in whatever repository the CLI
+#   was pointed at. An installed binary is unaffected.
+# - The block assumes it owns the `GIT_CONFIG_*` slots. It does not force the
+#   values, so an environment that already injects config this way (a CI
+#   container adding `safe.directory`, say) keeps its own and loses the hook
+#   scrub rather than having its config silently replaced.
+#
+# Cargo reads this file by walking up from the directory it is invoked in, not
+# from `--manifest-path`, so the override applies when cargo runs from inside
+# the repository. `tests/git_hook_isolation.rs` asserts it is in effect.
+[env]
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "core.hooksPath"
+GIT_CONFIG_VALUE_0 = "/dev/null"
