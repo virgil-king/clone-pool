@@ -2931,6 +2931,11 @@ fn clean_clones(repo_dir: &Path) -> io::Result<()> {
 /// SHAs that are already present in the retain repo are skipped (idempotent).
 /// If a SHA does not exist in `clone_dir`, it is silently skipped rather than
 /// failing — this prevents a stale retain list from breaking the release path.
+///
+/// Errors with [`io::ErrorKind::NotFound`] if the pool's mirror does not
+/// exist yet — this never lazily builds one, since a mirror it fabricated
+/// would lack the `origin` remote and `gc.auto=0` that [`RepoPool::init`]
+/// sets up.
 fn retain_commits(
     clone_dir: &Path,
     repo_dir: &Path,
@@ -2941,27 +2946,35 @@ fn retain_commits(
         return Ok(());
     }
 
-    // Serialize structural mutation of the retain repo against
-    // concurrent retain_commits / drop_retained_refs. Critically this
-    // closes the double-`git init --bare` race: without it two callers
-    // can both observe a missing repo and interleave init, corrupting
-    // the bare layout. The pushes below target the *local* retain repo,
-    // so the lock is never held across network I/O.
+    // Serialize structural mutation of the retain repo against concurrent
+    // retain_commits / drop_retained_refs. The pushes below target the
+    // *local* retain repo, so the lock is never held across network I/O.
     let _lock = PoolLock::acquire_retain(repo_dir)?;
 
-    // Retained WIP refs land in the pool's mirror, created at `init`.
-    // Defensively `git init --bare` it here too, in case this is ever
-    // reached before `init`.
+    // Retained WIP refs land in the pool's mirror, built by
+    // `RepoPool::init`. The mirror carries the `origin` remote a later
+    // `init` call's `ensure_branch` needs and the `gc.auto=0` that
+    // protects retained objects from a repack; a lazily `git init
+    // --bare`'d stand-in would have neither, and would then permanently
+    // wedge the pool (a later `init` would see the mirror already
+    // present and skip straight to `ensure_branch`, which fails forever
+    // against a repo with no `origin`). So this fails loudly instead of
+    // fabricating one.
     let retain_repo = source_repo(repo_dir);
     if !retain_repo.exists() {
-        std::fs::create_dir_all(repo_dir)?;
-        git_init_bare(&retain_repo)?;
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "retain_commits: pool at {} is not initialized; call \
+                 RepoPool::init first",
+                repo_dir.display()
+            ),
+        ));
     }
 
     // Ensure receive.shallowUpdate is set on the retain target. `build_mirror`
-    // already sets it when the mirror is built; this reasserts it in case the
-    // defensive `git_init_bare` above created the repo instead. Idempotent,
-    // so this is a cheap no-op on the common path.
+    // already sets it when the mirror is built; this reasserts it
+    // defensively. Idempotent, so this is a cheap no-op on the common path.
     let cfg = Command::new("git")
         .args(["config", "receive.shallowUpdate", "true"])
         .current_dir(&retain_repo)
@@ -3155,20 +3168,26 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
 fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
     let target = source_repo(repo_dir);
 
-    // Phase 1 (locked, brief): ensure the mirror exists. It normally
-    // already does (`init` built it); this defensively creates it when a
-    // merge is recorded before any WIP was retained. The retain lock
-    // closes the double-`init --bare` race exactly as in
-    // `retain_commits`.
-    {
-        let _lock = PoolLock::acquire_retain(repo_dir)?;
-        if !target.exists() {
-            std::fs::create_dir_all(repo_dir)?;
-            git_init_bare(&target)?;
-        }
+    // The mirror is `RepoPool::init`'s responsibility: it carries the
+    // `origin` remote the fetch-if-absent step below needs and the
+    // `gc.auto=0` that protects retained objects from a repack. A
+    // lazily `git init --bare`'d stand-in would have neither, and would
+    // then permanently wedge the pool — a later `init` would see the
+    // mirror already present and skip straight to `ensure_branch`,
+    // which fails forever against a repo with no `origin`. So this
+    // fails loudly instead of fabricating one.
+    if !target.exists() {
+        return Err(CloneError::Other(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "record_merged: pool at {} is not initialized; call \
+                 RepoPool::init first",
+                repo_dir.display()
+            ),
+        )));
     }
 
-    // Phase 2 (lock-free): G4 fetch-if-absent. Network I/O must never run
+    // Phase 1 (lock-free): G4 fetch-if-absent. Network I/O must never run
     // under the retain lock; git's object DB tolerates a concurrent
     // retain writer, and the ancestry-free sha-direct fetch can't perturb
     // another caller's refs.
@@ -3210,7 +3229,7 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
         }
     }
 
-    // Phase 3 (locked): write the durable ledger ref. `update-ref` to the
+    // Phase 2 (locked): write the durable ledger ref. `update-ref` to the
     // same value is a no-op, so the write is idempotent under replay.
     let _lock = PoolLock::acquire_retain(repo_dir)?;
     run_git(
@@ -5276,6 +5295,21 @@ mod tests {
         rd
     }
 
+    /// Set up a per-repo umbrella directory at `parent/<name>` with a real
+    /// mirror built via the production `ensure_pool_mirror` path (the same
+    /// one `RepoPool::init` uses), tracking `source`'s default branch.
+    /// Unlike `setup_repo`, the mirror this produces has a real `origin`
+    /// and `gc.auto=0`. Needed by tests that call `retain_commits` /
+    /// `drop_retained_refs` / `record_merged` directly: those functions
+    /// require the pool to already be initialized and refuse to fabricate
+    /// a mirror themselves.
+    fn init_mirror(parent: &Path, name: &str, source: &Path) -> PathBuf {
+        let rd = parent.join(name);
+        let branch = source_default_branch(source);
+        ensure_pool_mirror(&rd, source.to_str().unwrap(), &branch).unwrap();
+        rd
+    }
+
     /// Local HEAD lookup that bypasses the `resolve_commit` fetch,
     /// for tests that want the in-memory HEAD of a repo whose origin
     /// may have diverged from it.
@@ -7048,13 +7082,12 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let sha = head_commit(&clone);
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
 
         retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&sha)).unwrap();
 
         let retain_repo = source_repo(&rd);
-        assert!(retain_repo.exists(), "bare retain repo should be created");
+        assert!(retain_repo.exists(), "mirror should exist");
         assert!(
             has_commit(&retain_repo, &sha).unwrap(),
             "retain repo should contain the SHA after retain_commits"
@@ -7071,8 +7104,7 @@ mod tests {
     fn ref_reachable_under_is_namespace_scoped() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
 
         // Two distinct in-flight commits, retained under two namespaces.
         let clone_a = tmp.path().join("clone-a");
@@ -7128,8 +7160,7 @@ mod tests {
         run_git(&clone, &["add", "."]).unwrap();
         run_git(&clone, &["commit", "-m", "c"]).unwrap();
         let sha = head_commit(&clone);
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
 
         // Owner A retains it; the object is now present in the retain repo.
         retain_commits(&clone, &rd, "proj-a", std::slice::from_ref(&sha)).unwrap();
@@ -7161,8 +7192,7 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let sha = head_commit(&clone);
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
 
         // Put a real entry in the durable ledger.
         retain_commits(&clone, &rd, "proj", std::slice::from_ref(&sha)).unwrap();
@@ -7219,8 +7249,7 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let sha = head_commit(&clone);
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
 
         retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&sha)).unwrap();
         // Second call must not error and must leave the SHA reachable.
@@ -7243,8 +7272,7 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
 
         // Pre-build N clones, each with a distinct extra commit, so the
         // threads push different objects and different refs.
@@ -7311,8 +7339,7 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let real_sha = head_commit(&clone);
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
         let stale = Sha::new("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
 
         retain_commits(&clone, &rd, "test-ns", &[real_sha.clone(), stale.clone()]).unwrap();
@@ -7337,6 +7364,50 @@ mod tests {
         assert!(!source_repo(&rd).exists());
     }
 
+    /// `retain_commits` must refuse to fabricate a mirror. A lazily
+    /// `git init --bare`'d stand-in would lack the `origin` remote and
+    /// `gc.auto=0` that `RepoPool::init`/`build_mirror` set up, and would
+    /// then permanently wedge the pool: a later `init` would see the
+    /// mirror already present (`is_initialized() == true`) and skip
+    /// straight to `ensure_branch`, which fails forever against a repo
+    /// with no `origin`.
+    #[test]
+    fn retain_commits_errors_when_pool_not_initialized() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let sha = head_commit(&clone);
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
+
+        let err = retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&sha))
+            .expect_err("retain_commits must refuse an uninitialized pool");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // No half-formed mirror was left behind.
+        assert!(!source_repo(&rd).exists());
+    }
+
+    /// `record_merged` has the same postcondition as `retain_commits`
+    /// (see `retain_commits_errors_when_pool_not_initialized`): no
+    /// fabricated mirror, ever.
+    #[test]
+    fn record_merged_errors_when_pool_not_initialized() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rd = tmp.path().join("pool");
+        fs::create_dir_all(&rd).unwrap();
+        let sha = Sha::new("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+
+        let err = record_merged(&rd, sha.as_str())
+            .expect_err("record_merged must refuse an uninitialized pool");
+        match err {
+            CloneError::Other(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
+            other => panic!("expected CloneError::Other(NotFound), got {other:?}"),
+        }
+        assert!(!source_repo(&rd).exists());
+    }
+
     /// A probe failure on `has_commit(clone_dir, sha)` from inside
     /// `retain_commits` must surface as an `Err`, not be silently
     /// collapsed into "SHA absent". Otherwise the retention contract
@@ -7351,6 +7422,7 @@ mod tests {
     #[test]
     fn retain_commits_propagates_has_commit_io_error_on_clone_dir() {
         let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
 
         // `clone_dir` exists but is deliberately NOT a git repository, so
         // `has_commit` will fail with a non-1 exit (typically 128, "not a
@@ -7358,8 +7430,7 @@ mod tests {
         let not_a_repo = tmp.path().join("not-a-repo");
         fs::create_dir_all(&not_a_repo).unwrap();
 
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
 
         // Sanity-check: confirm the underlying probe really does return
         // Err for this path, so the test is exercising the intended code
@@ -7392,8 +7463,7 @@ mod tests {
         let source = create_source_repo(tmp.path());
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
         let stale = Sha::new("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
 
         retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&stale))
@@ -7621,8 +7691,7 @@ mod tests {
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let sha = head_commit(&clone);
-        let rd = tmp.path().join("pool");
-        fs::create_dir_all(&rd).unwrap();
+        let rd = init_mirror(tmp.path(), "pool", &source);
 
         // Retain SHA under two different namespaces.
         retain_commits(&clone, &rd, "pr-1", std::slice::from_ref(&sha)).unwrap();
@@ -7682,8 +7751,14 @@ mod tests {
         // No mirror at all — should be a no-op.
         drop_retained_refs(&rd, "pr-99").unwrap();
 
-        // Create a retain repo but retain nothing under pr-99.
+        // Initialize the mirror and retain something, but nothing under pr-99.
         let source = create_source_repo(tmp.path());
+        ensure_pool_mirror(
+            &rd,
+            source.to_str().unwrap(),
+            &source_default_branch(&source),
+        )
+        .unwrap();
         let clone = tmp.path().join("clone");
         clone_local(&source, &clone).unwrap();
         let sha = head_commit(&clone);
