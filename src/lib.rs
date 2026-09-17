@@ -5730,23 +5730,34 @@ mod tests {
         // Stash a WIP commit into the mirror's retained refs, then release it.
         let wip = build_and_retain_artifact(tmp.path(), &pool, &base, "wip");
 
-        // Wipe recycled slots so the next allocate produces a fresh clone
-        // from the mirror rather than reusing the released build clone.
-        // A plain `git clone` of the mirror carries the WIP object too —
-        // `git clone` transfers every object the source has, reachable
-        // from any ref including `refs/retained/**`, even though only
-        // `refs/heads/*` gets a local tracking ref — so the object being
-        // present doesn't prove `reuse_at` did anything; checking HEAD
-        // does.
-        pool.clean().unwrap();
+        // Clone the mirror via a `file://` URL rather than `clone_local`'s
+        // bare path. A bare-path clone hits git's local-clone optimization,
+        // which hardlinks the *entire* object store — the clone would carry
+        // `wip` too even though no ref of its own points at it, and the
+        // test could never observe `reuse_at` doing anything (`wip` would
+        // already be present before the call). A `file://` URL makes git
+        // treat the source like any other remote, transferring only what's
+        // reachable from the refs it actually wants — exactly the shape of
+        // a clone `reuse_at`'s retain-fetch branch needs to prove itself
+        // against.
+        let mirror = source_repo(&rd);
         let dest = tmp.path().join("reuse");
-        let clone = pool.allocate(&dest, &base).unwrap();
-        assert_eq!(
-            clone.head().unwrap(),
-            base,
-            "precondition: HEAD is at base, not wip"
+        let clone_out = Command::new("git")
+            .args(["clone", &format!("file://{}", mirror.display())])
+            .arg(&dest)
+            .output()
+            .unwrap();
+        assert!(
+            clone_out.status.success(),
+            "file:// clone of the mirror failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        assert!(
+            !has_commit(&dest, &wip).unwrap(),
+            "precondition: a file:// clone must not carry the retain-only wip object"
         );
 
+        let clone = testing::allocated_clone_for_tests(dest, rd);
         clone.reuse_at(&wip).unwrap();
         assert_eq!(
             clone.head().unwrap(),
