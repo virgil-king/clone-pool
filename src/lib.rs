@@ -33,10 +33,10 @@
 //!   clone materialization (fetch / clone / reset / clean) runs lock-free
 //!   and concurrent allocations proceed in parallel.
 //! - **Retain lock** (`retained.lock` file): a separate lock guarding
-//!   structural mutations of the bare retain repo. It is deliberately kept
-//!   distinct from the pool lock — they lock different files and never
-//!   nest — and is held only across local structural mutations of the
-//!   retain repo, never across network I/O.
+//!   structural mutations of the mirror's retained refs. It is
+//!   deliberately kept distinct from the pool lock — they lock different
+//!   files and never nest — and is held only across local structural
+//!   mutations, never across network I/O.
 //!
 //! # Example
 //!
@@ -185,10 +185,10 @@ fn retain_lock_path(repo_dir: &Path) -> PathBuf {
 /// The pool variant ([`PoolLock::acquire`]) is taken by [`allocate`],
 /// [`release`], and [`clean_clones`] to serialize their scan-and-rename
 /// work; the retain variant ([`PoolLock::acquire_retain`]) serializes
-/// structural mutation of the bare retain repo. They lock different
-/// files and never nest. Advisory locking — same-host only, not
-/// NFS-safe. Released automatically on drop (including process death,
-/// since it's tied to the underlying file descriptor).
+/// structural mutation of the mirror's retained refs. They lock
+/// different files and never nest. Advisory locking — same-host only,
+/// not NFS-safe. Released automatically on drop (including process
+/// death, since it's tied to the underlying file descriptor).
 struct PoolLock {
     _file: File,
 }
@@ -914,8 +914,7 @@ fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// `git init --bare <dest>`. Shared by the unified mirror and the merged
-/// ledger's lazy creation.
+/// `git init --bare <dest>`. Used by [`build_mirror`] to create the mirror.
 fn git_init_bare(dest: &Path) -> io::Result<()> {
     let out = Command::new("git")
         .args(["init", "--bare"])
@@ -962,7 +961,7 @@ fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
     resolve_commit(&source, branch)
 }
 
-/// Build a unified mirror at `dest` (a bare `pool.git`): `git init --bare`,
+/// Build the mirror at `dest` (a bare `pool.git`): `git init --bare`,
 /// `gc.auto=0` (so a stray repack never prunes objects a live slot or read
 /// worktree borrows), an `origin` remote, a **non-shallow** fetch of
 /// `branch`, and the branch landed as both `refs/remotes/origin/<branch>`
@@ -1330,13 +1329,12 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
 }
 
 /// Build the manager **read view**: a native detached worktree off the
-/// pool **source repo** (the non-shallow unified mirror when present),
-/// returning its path. Because the mirror is non-shallow and holds the
-/// origin tips, the `refs/retained/wip/**` archive, and the
-/// `refs/retained/merged/**` ledger in one object store, this single
-/// worktree can `git show`/`diff` the branch tip **and** any retained or
-/// merged sha — with no advance knowledge of which sha and no
-/// shallow-graft synthesis.
+/// pool **source repo** (the non-shallow mirror), returning its path.
+/// Because the mirror is non-shallow and holds the origin tips, the
+/// `refs/retained/wip/**` archive, and the `refs/retained/merged/**`
+/// ledger in one object store, this single worktree can `git show`/`diff`
+/// the branch tip **and** any retained or merged sha — with no advance
+/// knowledge of which sha and no shallow-graft synthesis.
 ///
 /// `owner_key` scopes the worktree per reader (G9): two managers from
 /// different projects get distinct worktrees and never race a hard-reset
@@ -4180,7 +4178,8 @@ impl RepoPool {
     /// auto-dropped, and idempotent under replay (G3, INV-4). If `sha` is
     /// not yet in the pool (a GitHub-created merge oid), it is sha-direct
     /// fetched from origin first (G4); a sha that can't be landed fails
-    /// loudly rather than leaving a dangling ledger ref.
+    /// loudly rather than leaving a dangling ledger ref. Errors if this
+    /// repo hasn't been [`Self::init`]-ed yet.
     pub fn record_merged(&self, sha: &Sha) -> Result<(), CloneError> {
         record_merged(&self.root, sha.as_str())
     }
@@ -4298,9 +4297,10 @@ impl RepoPool {
         })
     }
 
-    /// Retain `commits` in the bare retain repo under `namespace`, so
-    /// they survive `release`. Commits absent from `clone` are silently
-    /// skipped (best-effort against a stale retain list).
+    /// Retain `commits` in the pool's mirror under `namespace`, so they
+    /// survive `release`. Commits absent from `clone` are silently
+    /// skipped (best-effort against a stale retain list). Errors if this
+    /// repo hasn't been [`Self::init`]-ed yet.
     pub fn retain_commits(
         &self,
         clone: &AllocatedClone,
@@ -7271,11 +7271,11 @@ mod tests {
     }
 
     /// Concurrent `retain_commits` against one pool must not corrupt the
-    /// bare retain repo. This is the case the retain lock exists for:
-    /// without it, racing callers can interleave `git init --bare` (the
-    /// repo doesn't exist yet for any of them) and leave a malformed
-    /// layout. With the lock, the repo is created once and every SHA is
-    /// retained. `git fsck` proves the object db / refs are intact.
+    /// mirror. This is the case the retain lock exists for: without it,
+    /// racing pushes and `receive.shallowUpdate` config writes into the
+    /// same bare repo could interleave and leave a malformed layout. With
+    /// the lock, every SHA lands and is retained. `git fsck` proves the
+    /// object db / refs are intact.
     #[test]
     fn retain_commits_is_safe_under_concurrency() {
         use std::sync::Arc;
