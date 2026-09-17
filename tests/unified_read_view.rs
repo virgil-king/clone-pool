@@ -7,9 +7,8 @@
 //! of which sha, and a sha the pool does not hold is classified
 //! `NotHeld` rather than surfacing as a raw `bad object`.
 //!
-//! These tests exercise only the new `init_unified` / `record_merged` /
-//! `read_worktree` / `reachable` surface; the legacy layout is covered
-//! by the in-crate unit tests and the fuzz suite, which are unchanged.
+//! These tests exercise the `init` / `record_merged` / `read_worktree` /
+//! `reachable` surface.
 
 mod common;
 
@@ -66,43 +65,6 @@ fn upstream_with_main() -> (
     (tmp, upstream, work, Sha::new(tip))
 }
 
-/// init_unified must never implicitly migrate an already-initialized
-/// legacy pool — that would orphan its retained.git in-flight refs. It
-/// stays legacy until the directory is deliberately recreated.
-#[test]
-fn init_unified_refuses_and_does_not_clobber_existing_legacy_pool() {
-    let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
-    let pool_dir = upstream.parent().unwrap().join("pool");
-    let repo = Pool::open(&pool_dir).repo("alpha");
-
-    // Initialize LEGACY first.
-    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
-    assert!(
-        !repo.is_unified(),
-        "legacy init must not select the unified layout"
-    );
-
-    // init_unified on an existing legacy pool refuses loudly — an honest
-    // postcondition (Ok would imply is_unified()) — and does not clobber it.
-    let err = repo.init_unified(upstream.to_str().unwrap(), "main");
-    assert!(
-        err.is_err(),
-        "init_unified must refuse a legacy pool, not silently return Ok while staying legacy"
-    );
-    assert!(
-        !repo.is_unified(),
-        "the legacy pool is left legacy (untouched)"
-    );
-    assert!(
-        !pool_dir.join("alpha").join("pool.git").exists(),
-        "no mirror may be created over a legacy pool"
-    );
-    assert!(
-        pool_dir.join("alpha").join("template").exists(),
-        "the legacy template survives the refused init_unified"
-    );
-}
-
 /// M1 — the core gate: one read worktree off the unified mirror shows the
 /// tip, a retained WIP artifact, and a merged-ledger sha.
 #[test]
@@ -112,13 +74,8 @@ fn read_worktree_shows_tip_retained_and_merged() {
     let pool = Pool::open(&pool_dir);
     let repo = pool.repo("alpha");
 
-    // Unified layout: one non-shallow bare mirror.
-    repo.init_unified(upstream.to_str().unwrap(), "main")
-        .expect("init_unified");
-    assert!(
-        repo.is_unified(),
-        "pool.git should select the unified layout"
-    );
+    // One non-shallow bare mirror.
+    repo.init(upstream.to_str().unwrap(), "main").expect("init");
 
     // 1) A retained WIP artifact: author a commit in an allocated slot
     //    and retain it WITHOUT pushing to origin, so it lives only in the
@@ -193,8 +150,7 @@ fn merged_ledger_is_idempotent_and_survives_namespace_drop() {
     let (_tmp, upstream, work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main")
-        .unwrap();
+    repo.init(upstream.to_str().unwrap(), "main").unwrap();
 
     // Retain a WIP artifact under a job namespace.
     let slot = pool_dir.join("alpha-slot");
@@ -244,8 +200,7 @@ fn record_merged_errors_loudly_when_sha_unfetchable() {
     let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main")
-        .unwrap();
+    repo.init(upstream.to_str().unwrap(), "main").unwrap();
 
     let bogus = Sha::new("1234567890123456789012345678901234567890");
     let err = repo.record_merged(&bogus);
@@ -281,8 +236,7 @@ fn retain_borrowed_anchors_base_across_producer_teardown() {
     let (_tmp, upstream, _work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main")
-        .unwrap();
+    repo.init(upstream.to_str().unwrap(), "main").unwrap();
 
     // Producer authors an in-flight base and retains it under its own ns.
     let slot = pool_dir.join("alpha-slot");
@@ -332,8 +286,7 @@ fn read_worktree_is_nonfatal_on_unresolvable_branch() {
     let (_tmp, upstream, work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main")
-        .unwrap();
+    repo.init(upstream.to_str().unwrap(), "main").unwrap();
 
     // Record a merged sha so there is durably-held work to read.
     std::fs::write(work.join("file1"), "1\n").unwrap();
@@ -363,8 +316,7 @@ fn reachable_tracks_ref_anchoring_not_object_presence() {
     let (_tmp, upstream, _work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main")
-        .unwrap();
+    repo.init(upstream.to_str().unwrap(), "main").unwrap();
 
     // A WIP artifact (child of the tip, reachable from no branch) retained
     // under a single job namespace.
@@ -411,8 +363,7 @@ fn read_views_can_be_released_and_pruned() {
     let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init_unified(upstream.to_str().unwrap(), "main")
-        .unwrap();
+    repo.init(upstream.to_str().unwrap(), "main").unwrap();
     let mirror = repo.source_path();
     let registered = |wt: &Path| {
         String::from_utf8(git(&mirror, &["worktree", "list"]).into_bytes())

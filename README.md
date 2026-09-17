@@ -3,7 +3,7 @@
 A small Rust library and CLI for managing a pool of reusable local git
 clones. Allocating a clone is cheap: you get back either a recycled clone
 (fast-forwarded to the requested commit if needed) or a fresh local clone
-from a shallow template. Releasing a clone returns it to the pool for
+from the pool's mirror. Releasing a clone returns it to the pool for
 reuse. This is useful when you need many short-lived working copies of
 the same repo — e.g. build sandboxes, agent session directories, or
 parallel CI workers.
@@ -55,62 +55,36 @@ under its own umbrella directory `<pool>/<name>/`:
 ```
 <pool-dir>/
 └── <name>/
-    ├── template/      # shallow clone from the source URL
-    ├── clones/        # recycled slots, numbered 0, 1, 2, ...
-    │   ├── 0/
-    │   ├── 1/
-    │   └── ...
-    ├── allocated/     # JSON record per live allocation (for crash recovery)
-    ├── retained.git/  # bare retain repo for cross-release commit survival
-    ├── anchor         # commit every released clone must contain
-    └── lock           # flock target for serializing allocate/release/clean
+    ├── pool.git/          # non-shallow bare mirror: origin tips,
+    │                      #   refs/retained/wip/**    (in-flight WIP),
+    │                      #   refs/retained/merged/** (durable ledger)
+    ├── clones/            # recycled slots, numbered 0, 1, 2, ...
+    ├── allocated/         # JSON record per live allocation
+    ├── read-<digest>/     # detached read-view worktrees, one per (owner, branch)
+    ├── anchor             # commit every released clone must contain
+    └── lock               # flock target for serializing allocate/release/clean
 ```
 
 Allocating a clone moves a slot from `clones/` to your destination path
-(or fresh-clones from the template if no slots are free) and checks out
-the requested commit. The first allocate writes `anchor` (the
-template's HEAD at that moment); subsequent releases verify the clone
-contains that commit, so a clone misrouted to the wrong pool is rejected
-instead of silently parked as a recycled slot. Releasing then puts the
-clone back as a new numbered slot after verifying there are no tracked
+(or fresh-clones from the mirror if no slots are free) and checks out
+the requested commit. The first allocate writes `anchor` (the mirror's
+HEAD at that moment); subsequent releases verify the clone contains
+that commit, so a clone misrouted to the wrong pool is rejected instead
+of silently parked as a recycled slot. Releasing then puts the clone
+back as a new numbered slot after verifying there are no tracked
 uncommitted changes.
 
 Pool-level names (the `<name>` directory) carry no naming convention —
-any identifier works. Internal subdirectories (`template/`, `clones/`,
-`allocated/`, `retained.git/`) and files (`anchor`, `lock`) are
+any identifier works. Internal subdirectories (`pool.git/`, `clones/`,
+`allocated/`, `read-<digest>/`) and files (`anchor`, `lock`) are
 fixed-named; the umbrella keeps them from colliding with sibling repos.
-The layout above is the **legacy** one; a repo can instead be initialized
-in the unified layout below.
 
-### Unified layout (write-through ledger + full-ODB read view)
+The mirror is non-shallow, so it holds every commit a session produced,
+letting an engine inspect **any** of them by sha with no advance
+knowledge of which and no fetch. Selected public surface (see rustdoc
+for contracts):
 
-The unified layout replaces the shallow `template/` and the separate
-`retained.git/` with a single non-shallow bare mirror:
-
-```
-<pool-dir>/
-└── <name>/
-    ├── pool.git/          # non-shallow bare mirror:
-    │                      #   origin tips,
-    │                      #   refs/retained/<namespace>/**  (in-flight WIP),
-    │                      #   refs/retained/merged/<sha>     (durable ledger)
-    ├── clones/            # recycled slots (as above)
-    ├── allocated/
-    ├── read-<digest>/     # detached read-view worktrees, one per (owner, branch)
-    ├── anchor
-    └── lock
-```
-
-The layout is selected by disk probe — `pool.git/` present means unified —
-so no flag is stored and every operation routes automatically
-(`is_unified`). The two never mix in one repo: `init_unified` refuses an
-existing legacy pool rather than migrate it in place.
-
-The full-depth mirror lets an engine inspect **any** commit a session
-produced by sha, with no advance knowledge of which and no fetch. The
-public surface (see rustdoc for contracts):
-
-- `init_unified(source_url, branch)` — build the mirror for a base branch.
+- `init(source_url, branch)` — build the mirror for a base branch.
 - `record_merged(sha)` — write the durable `refs/retained/merged/<sha>`
   ledger entry on a merge (fetching a not-yet-present merge oid first); the
   write-through record of a merge result.
@@ -127,7 +101,7 @@ public surface (see rustdoc for contracts):
 
 ```bash
 # Initialize a template from an existing local repo (or any URL).
-clone-pool add /tmp/mypool myrepo https://github.com/foo/bar.git
+clone-pool add /tmp/mypool myrepo https://github.com/foo/bar.git --branch main
 # prints the resolved HEAD SHA, e.g. 3a2b1c0...
 
 # Allocate a clone at a specific commit.
@@ -147,7 +121,7 @@ clone-pool status /tmp/mypool
 
 | Command | Purpose |
 |---|---|
-| `add <pool-dir> <name> <url> [--branch <b>]` | Create the template for a new repo in the pool. |
+| `add <pool-dir> <name> <url> --branch <b>` | Create the template for a new repo in the pool. |
 | `ensure <pool-dir> <name> --branch <b>` | Ensure the template has branch `<b>` (fetches if missing). Prints the SHA. |
 | `acquire <pool-dir> <name> <dest> --commit <sha>` | Allocate a clone at `<dest>`, checked out to `<sha>`. |
 | `release <clone-dir> <pool-dir> <name>` | Return a clone to the pool's recycled slots. Fails on dirty tracked files. |
@@ -171,8 +145,8 @@ use std::path::Path;
 let pool = Pool::open("/tmp/mypool");
 let repo = pool.repo("myrepo");
 
-// Initialize the template (idempotent).
-let sha = repo.init("https://github.com/foo/bar.git", Some("main"))?;
+// Initialize the pool (idempotent).
+let sha = repo.init("https://github.com/foo/bar.git", "main")?;
 
 // Allocate a clone at a destination path.
 let clone = repo.allocate(Path::new("/tmp/work"), &sha)?;
@@ -295,10 +269,10 @@ terminal `CloneError::UnresolvableRef`, whose message names what was
 tried and what to supply instead.
 
 **Retained refs accumulate.** `RepoPool::retain_commits` writes refs
-under `refs/retained/<namespace>/` in the bare retain repo; the
-objects stay until git GC. Use `RepoPool::drop_retained(namespace)`
-at job teardown and run `git -C <repo_dir>/retained.git gc --prune=now`
-periodically if the retain repo grows large. See
+under `refs/retained/<namespace>/` in the mirror; the objects stay
+until git GC. Use `RepoPool::drop_retained(namespace)` at job teardown
+and run `git -C <repo_dir>/pool.git gc --prune=now` periodically if the
+mirror grows large. See
 [`docs/2026-05-17-retained-objects.md`](docs/2026-05-17-retained-objects.md)
 for the full lifecycle.
 

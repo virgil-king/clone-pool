@@ -59,8 +59,8 @@ fn anchor_rejects_release_into_wrong_pool() {
 
     let ra = Pool::open(base.join("poolA")).repo("r");
     let rb = Pool::open(base.join("poolB")).repo("r");
-    ra.init(up_a.to_str().unwrap(), Some("main")).unwrap();
-    rb.init(up_b.to_str().unwrap(), Some("main")).unwrap();
+    ra.init(up_a.to_str().unwrap(), "main").unwrap();
+    rb.init(up_b.to_str().unwrap(), "main").unwrap();
     let anchor_a = ra.resolve("main").unwrap();
     let anchor_b = rb.resolve("main").unwrap();
     assert_ne!(
@@ -252,14 +252,19 @@ fn retain_survives_release_and_reallocation() {
         .unwrap();
     assert!(repo.retain_has_commit(&x).unwrap());
 
-    // Release, then clean: X now lives ONLY in the retain repo — not in any
-    // clone, not in a recycled slot, and never in the template/upstream.
+    // Release, then clean: X now lives ONLY among the mirror's retained
+    // refs — not in any clone, not in a recycled slot, and never pushed
+    // to the bare upstream. The mirror is also the pool's resolve
+    // target, so X still resolves locally (a raw object in the store
+    // resolves whether or not a ref points at it) even though the bare
+    // upstream itself has never seen it.
     c.release().unwrap();
     repo.clean().unwrap();
     assert_eq!(repo.recycled_slot_count().unwrap(), 0);
-    assert!(
-        repo.resolve(&x).is_err(),
-        "X must be unresolvable via template/origin — only the retain repo has it"
+    assert_eq!(
+        repo.resolve(&x).unwrap(),
+        x,
+        "X resolves locally via the mirror's retained refs"
     );
 
     // Allocate at X: the only possible source is the retain repo.

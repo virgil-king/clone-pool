@@ -153,7 +153,7 @@ fn allocate_emits_expected_log_sequence() {
 
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master"))
+    pool.init(bare.to_str().unwrap(), "master")
         .expect("template init must succeed");
 
     let dest = tmp.path().join("clone-a");
@@ -220,7 +220,7 @@ fn allocate_failure_emits_warn_breadcrumbs() {
 
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master"))
+    pool.init(bare.to_str().unwrap(), "master")
         .expect("template init must succeed");
 
     let dest = tmp.path().join("clone-bad");

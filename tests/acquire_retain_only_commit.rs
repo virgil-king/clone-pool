@@ -1,7 +1,7 @@
 //! Regression test for the retain-only-commit bug in the
 //! `RecycledSlot` path of `allocate`.
 //!
-//! Background. The bare retain repo (`<repo_dir>/retained.git`) is the
+//! Background. The pool's mirror (`<repo_dir>/pool.git`) is the
 //! authoritative store for in-flight WIP commits — pushed there by
 //! `retain_commits` at job-yield boundaries so they survive a clone
 //! being released back to the pool. These commits exist *only* in the
@@ -135,7 +135,7 @@ fn allocate_succeeds_for_retain_only_commit_via_recycled_slot() {
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
     let initialized = pool
-        .init(bare.to_str().unwrap(), Some("master"))
+        .init(bare.to_str().unwrap(), "master")
         .expect("template init must succeed");
     assert_eq!(initialized.as_str(), sha_a);
 
@@ -143,8 +143,9 @@ fn allocate_succeeds_for_retain_only_commit_via_recycled_slot() {
     //    Both are FreshClone (no recycled slots exist yet).
     //
     //    `retain_src` is the source we'll author sha-C in and push to
-    //    `retained.git` via `retain_commits`. We keep it alive (no
-    //    release) so sha-C never becomes a second recycled slot.
+    //    the mirror's retained refs via `retain_commits`. We keep it
+    //    alive (no release) so sha-C never becomes a second recycled
+    //    slot.
     //
     //    `to_recycle` is the future recycled slot. We release it as
     //    a clean sha-A clone — its odb will not contain sha-C.
@@ -184,9 +185,8 @@ fn allocate_succeeds_for_retain_only_commit_via_recycled_slot() {
         "test setup: sha-C must not be on the bare upstream"
     );
 
-    // 4) Push sha-C into the pool's retain repo via the public API.
-    //    This creates `retained.git` on first call and adds
-    //    `refs/retained/test-ns/<sha-C>` anchoring the object.
+    // 4) Push sha-C into the pool's mirror via the public API. This
+    //    adds `refs/retained/test-ns/<sha-C>` anchoring the object.
     pool.retain_commits(&retain_src, "test-ns", &[Sha::new(sha_c.clone())])
         .expect("retain_commits must succeed");
 

@@ -29,7 +29,7 @@ fn init_local_only_template() -> (tempfile::TempDir, String) {
 
     // Use the pool's typed template-path accessor instead of peering at
     // the on-disk layout.
-    let template = Pool::open(tmp.path()).repo(name).template_path();
+    let template = Pool::open(tmp.path()).repo(name).source_path();
     std::fs::create_dir_all(&template).unwrap();
     run_git(&template, &["init"]);
     run_git(&template, &["config", "user.email", "test@example.com"]);

@@ -219,7 +219,7 @@ fn prepare_clone_uses_sha_direct_refspec_when_template_refs_lag() {
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
     let initialized = pool
-        .init(bare.to_str().unwrap(), Some("master"))
+        .init(bare.to_str().unwrap(), "master")
         .expect("template init must succeed");
     assert_eq!(initialized.as_str(), sha_a);
 
@@ -252,7 +252,7 @@ fn prepare_clone_uses_sha_direct_refspec_when_template_refs_lag() {
     // without a fresh fetch), but refs/heads/master still points at
     // sha-A (so a no-refspec `git fetch <template>` would only pull
     // sha-A).
-    let template = pool.template_path();
+    let template = pool.source_path();
     let template_has_sha_b = Command::new("git")
         .args(["cat-file", "-e", &sha_b])
         .current_dir(&template)

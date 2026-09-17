@@ -206,7 +206,7 @@ fn allocate_with_refname_follows_advanced_bare_upstream() {
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
     let initialized = pool
-        .init(bare.to_str().unwrap(), Some("master"))
+        .init(bare.to_str().unwrap(), "master")
         .expect("template init must succeed");
     assert_eq!(initialized.as_str(), sha_a);
 

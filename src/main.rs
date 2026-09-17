@@ -28,9 +28,9 @@ enum Command {
         name: String,
         /// Source URL or local path to clone from.
         url: String,
-        /// Branch to clone. Defaults to the source's default branch.
+        /// Branch to initialize the pool for.
         #[arg(long)]
-        branch: Option<String>,
+        branch: String,
     },
 
     /// Ensure the template has a branch, fetching it if missing. Prints the resolved SHA.
@@ -120,7 +120,7 @@ fn run(cmd: Command) -> Result<(), CliError> {
             name,
             url,
             branch,
-        } => cmd_add(&pool_dir, &name, &url, branch.as_deref()),
+        } => cmd_add(&pool_dir, &name, &url, &branch),
         Command::Ensure {
             pool_dir,
             name,
@@ -153,7 +153,7 @@ fn run(cmd: Command) -> Result<(), CliError> {
     }
 }
 
-fn cmd_add(pool_dir: &Path, name: &str, url: &str, branch: Option<&str>) -> Result<(), CliError> {
+fn cmd_add(pool_dir: &Path, name: &str, url: &str, branch: &str) -> Result<(), CliError> {
     let repo = Pool::open(pool_dir).repo(name);
     if repo.is_initialized() {
         return Err(CliError::Operation(format!(

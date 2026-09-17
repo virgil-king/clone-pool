@@ -29,7 +29,7 @@
 //! a verification):
 //!   Pool::{open(ver/setup), root(ver), repo(op), repos(ver),
 //!          clean_all(ver)}
-//!   RepoPool::{open(ver), root(ver), name(ver), template_path(ver),
+//!   RepoPool::{open(ver), root(ver), name(ver), source_path(ver),
 //!          is_initialized(ver), init(setup), ensure_branch(op/setup),
 //!          resolve(op+ver), tip_worktree(op+ver), allocate(op),
 //!          adopt(op), retain_commits(op), drop_retained(teardown),
@@ -508,9 +508,9 @@ fn terminal_verification(harness: &Harness, shared: &Shared) {
         assert!(repo.is_initialized(), "{name} initialized");
         assert_eq!(repo.name(), *name);
         assert_eq!(repo.root(), harness.pool_dir.join(name).as_path());
-        let tpl = repo.template_path();
+        let tpl = repo.source_path();
         assert!(tpl.exists(), "{name} template exists");
-        assert_eq!(git(&tpl, &["rev-parse", "--is-inside-work-tree"]), "true");
+        assert_eq!(git(&tpl, &["rev-parse", "--is-bare-repository"]), "true");
 
         // Bare/template repo resolves every allocatable SHA.
         for sha in &shared.shas {

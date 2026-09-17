@@ -48,8 +48,8 @@
 //! let pool = Pool::open("/tmp/mypool");
 //! let repo = pool.repo("myrepo");
 //!
-//! // Idempotent template init.
-//! let sha = repo.init("https://github.com/foo/bar.git", Some("main"))?;
+//! // Idempotent pool init.
+//! let sha = repo.init("https://github.com/foo/bar.git", "main")?;
 //!
 //! // Allocate a clone, do work, release.
 //! let clone = repo.allocate(Path::new("/tmp/work"), &sha)?;
@@ -72,11 +72,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-/// Template (shallow) repository directory: `<repo_dir>/template/`.
-fn template_dir(repo_dir: &Path) -> PathBuf {
-    repo_dir.join("template")
-}
-
 /// Recycled-slot directory: `<repo_dir>/clones/`. Numbered slots (0, 1, ...).
 fn clones_dir(repo_dir: &Path) -> PathBuf {
     repo_dir.join("clones")
@@ -87,61 +82,22 @@ fn allocated_dir(repo_dir: &Path) -> PathBuf {
     repo_dir.join("allocated")
 }
 
-/// Bare retain repo: `<repo_dir>/retained.git/`. Anchors WIP commits
-/// across `release` cycles.
-fn retain_repo_path(repo_dir: &Path) -> PathBuf {
-    repo_dir.join("retained.git")
-}
-
-/// Unified non-shallow bare mirror: `<repo_dir>/pool.git/`.
-///
-/// Its presence on disk selects the **unified layout**: a single object
-/// store that holds the origin branch tips, the `refs/retained/wip/**`
-/// archive, **and** the durable `refs/retained/merged/**` ledger, plus
-/// it is the source fresh slots clone from and the repo the manager read
-/// view roots in. It collapses the legacy `template/` + `retained.git/`
-/// split and, being non-shallow, needs no shallow-graft synthesis for
-/// the read view.
-///
-/// When `pool.git/` is absent the pool uses the **legacy layout**
-/// (shallow `template/` + separate bare `retained.git/`), unchanged.
-/// Existing pools therefore keep working untouched; only pools created
-/// via [`RepoPool::init_unified`] adopt the unified layout.
+/// The non-shallow bare mirror: `<repo_dir>/pool.git/`. The pool's single
+/// object store — it holds the origin branch tips, the
+/// `refs/retained/wip/**` archive, and the durable
+/// `refs/retained/merged/**` ledger. It is the source fresh slots clone
+/// from and the repo the manager read view roots in. Being non-shallow,
+/// it needs no shallow-graft synthesis for the read view.
 fn mirror_dir(repo_dir: &Path) -> PathBuf {
     repo_dir.join("pool.git")
 }
 
-/// True iff this pool uses the unified layout — i.e. the mirror exists.
-/// A single disk probe drives layout selection everywhere; no flag is
-/// stored on [`RepoPool`] (which serializes transparently as its path).
-fn is_unified(repo_dir: &Path) -> bool {
-    mirror_dir(repo_dir).is_dir()
-}
-
-/// The object store fresh slots clone from, the read view roots in, and
-/// `origin` is resolved against: the unified mirror if present, else the
-/// legacy shallow template. (`source_repo` and [`retain_target`] return
-/// the *same* `pool.git` under the unified layout — that collapse is the
-/// whole point — and the *different* `template/` vs `retained.git/`
-/// under the legacy layout.)
+/// The pool's object store: the non-shallow bare mirror at
+/// `<repo_dir>/pool.git/`. Fresh slots clone from it, read views root in
+/// it, `origin` resolves against it, and the retained-WIP and merged
+/// ledger refs live in it.
 fn source_repo(repo_dir: &Path) -> PathBuf {
-    let mirror = mirror_dir(repo_dir);
-    if mirror.is_dir() {
-        mirror
-    } else {
-        template_dir(repo_dir)
-    }
-}
-
-/// The object store retained WIP refs and the merged ledger are written
-/// to: the unified mirror if present, else the legacy bare retained.git.
-fn retain_target(repo_dir: &Path) -> PathBuf {
-    let mirror = mirror_dir(repo_dir);
-    if mirror.is_dir() {
-        mirror
-    } else {
-        retain_repo_path(repo_dir)
-    }
+    mirror_dir(repo_dir)
 }
 
 /// Read-only tip worktree for `branch`: `<repo_dir>/tip-<branch>/`, where
@@ -215,11 +171,11 @@ fn lock_path(repo_dir: &Path) -> PathBuf {
 }
 
 /// Retain-repo lock file: `<repo_dir>/retained.lock`. flock target that
-/// serializes structural mutations of the bare retain repo
-/// (`retained.git`). Deliberately distinct from [`lock_path`]: retain
-/// operations run *without* the pool lock so they can overlap
-/// [`allocate`]'s lock-free finishing phase, and a separate lock keeps
-/// retain-vs-retain coordination from ever nesting with the pool lock.
+/// serializes structural mutations of the mirror's retained refs.
+/// Deliberately distinct from [`lock_path`]: retain operations run
+/// *without* the pool lock so they can overlap [`allocate`]'s lock-free
+/// finishing phase, and a separate lock keeps retain-vs-retain
+/// coordination from ever nesting with the pool lock.
 fn retain_lock_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("retained.lock")
 }
@@ -479,8 +435,7 @@ fn git_output(dir: &Path, args: &[&str]) -> io::Result<String> {
 
 /// Read the pool source repo's `origin` remote URL. Used by the push
 /// primitives so the pool knows where upstream lives without callers
-/// passing it. Resolves against the unified mirror when present, else
-/// the legacy template (both carry the same `origin`).
+/// passing it.
 fn template_origin_url(repo_dir: &Path) -> io::Result<String> {
     let source = source_repo(repo_dir);
     git_output(&source, &["config", "--get", "remote.origin.url"]).map_err(|e| {
@@ -794,7 +749,7 @@ fn ref_reachable_under(dir: &Path, commit: &str, prefix: &str) -> io::Result<boo
 ///
 /// **Staleness note:** for repos with an origin, local refs may be behind the
 /// upstream tip. If freshness is required, callers should pre-fetch or use
-/// [`ensure_branch`] / [`ensure_pool_branch`] which explicitly refresh before
+/// [`ensure_branch`] / [`ensure_pool_mirror`] which explicitly refresh before
 /// delegating to this function.
 ///
 /// Failure modes:
@@ -959,55 +914,8 @@ fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Create a shallow clone (depth=1) from `source` to `dest`.
-///
-/// `source` is a string so it accepts both local paths and URLs like
-/// `https://github.com/foo/bar.git`. If `branch` is provided, only that
-/// branch is cloned.
-#[tracing::instrument(
-    level = "info",
-    name = "shallow_clone",
-    skip(source, dest),
-    fields(source = %source, dest = %dest.display(), branch = ?branch)
-)]
-fn shallow_clone(source: &str, dest: &Path, branch: Option<&str>) -> io::Result<()> {
-    let start = std::time::Instant::now();
-    info!(
-        target: "clone_pool::shallow_clone",
-        source = %source,
-        dest = %dest.display(),
-        branch = ?branch,
-        "shallow_clone: entry"
-    );
-    let mut cmd = Command::new("git");
-    cmd.args(["clone", "--depth", "1"]);
-    if let Some(b) = branch {
-        cmd.args(["--branch", b]);
-    }
-    let output = cmd.arg(source).arg(dest).output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let err = io::Error::other(format!("git clone failed: {}", stderr));
-        warn!(
-            target: "clone_pool::shallow_clone",
-            source = %source,
-            dest = %dest.display(),
-            branch = ?branch,
-            error = %err,
-            "shallow_clone: failed"
-        );
-        return Err(err);
-    }
-    info!(
-        target: "clone_pool::shallow_clone",
-        elapsed_ms = start.elapsed().as_millis(),
-        "shallow_clone: completed"
-    );
-    Ok(())
-}
-
-/// `git init --bare <dest>`. Shared by the retain repo, the unified
-/// mirror, and the merged ledger's lazy creation.
+/// `git init --bare <dest>`. Shared by the unified mirror and the merged
+/// ledger's lazy creation.
 fn git_init_bare(dest: &Path) -> io::Result<()> {
     let out = Command::new("git")
         .args(["init", "--bare"])
@@ -1023,19 +931,19 @@ fn git_init_bare(dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Ensure the template inside `repo_dir` contains `branch`, fetching from
+/// Ensure the mirror inside `repo_dir` contains `branch`, fetching from
 /// `origin` if missing. Returns the resolved commit SHA for the branch.
 ///
-/// The template (`<repo_dir>/template/`) must already exist. For first-time
-/// template creation use [`ensure_pool_branch`].
+/// The mirror (`<repo_dir>/pool.git/`) must already exist. For first-time
+/// mirror creation use [`ensure_pool_mirror`].
 ///
 /// **Guarantees presence, not currency.** This function only fetches from
 /// `origin` when `branch` is *missing locally*. If the branch is already
-/// present in the local template but `origin` has advanced, no fetch
+/// present in the local mirror but `origin` has advanced, no fetch
 /// happens and the returned SHA may be stale relative to the upstream
 /// tip. Callers needing a current tip should explicitly refresh before
-/// calling (e.g. via `ensure_pool_branch`, which also returns the local
-/// resolution but is documented to update an existing template's branch
+/// calling (e.g. via `ensure_pool_mirror`, which also returns the local
+/// resolution but is documented to update an existing mirror's branch
 /// pointer, or by issuing a `git fetch` themselves).
 fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
     let source = source_repo(repo_dir);
@@ -1044,40 +952,14 @@ fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
         .current_dir(&source)
         .output()?;
     if !check.status.success() {
-        // The unified mirror is non-shallow by design (it roots the
-        // manager read view, which must `git show` arbitrary shas without
-        // a shallow boundary), so a freshly-added topic branch is fetched
-        // at full depth there; the legacy template stays depth-1.
-        if is_unified(repo_dir) {
-            run_git(&source, &["fetch", "origin", branch])?;
-        } else {
-            run_git(&source, &["fetch", "--depth", "1", "origin", branch])?;
-        }
+        // The mirror is non-shallow by design (it roots the manager read
+        // view, which must `git show` arbitrary shas without a shallow
+        // boundary), so a freshly-added topic branch is fetched at full
+        // depth.
+        run_git(&source, &["fetch", "origin", branch])?;
         run_git(&source, &["branch", branch, "FETCH_HEAD"])?;
     }
     resolve_commit(&source, branch)
-}
-
-/// Ensure the template inside `repo_dir` exists and has the given branch.
-///
-/// If the template (`<repo_dir>/template/`) doesn't exist, shallow-clones
-/// from `source_url`. If the branch is missing from an existing template,
-/// fetches it. Returns the resolved commit SHA for the branch (or HEAD if
-/// `branch` is None).
-fn ensure_pool_branch(
-    repo_dir: &Path,
-    source_url: &str,
-    branch: Option<&str>,
-) -> Result<String, CloneError> {
-    let template = template_dir(repo_dir);
-    if !template.exists() {
-        std::fs::create_dir_all(repo_dir)?;
-        shallow_clone(source_url, &template, branch)?;
-    } else if let Some(b) = branch {
-        ensure_branch(repo_dir, b)?;
-    }
-    let refspec = branch.unwrap_or("HEAD");
-    resolve_commit(&template, refspec)
 }
 
 /// Build a unified mirror at `dest` (a bare `pool.git`): `git init --bare`,
@@ -1086,8 +968,8 @@ fn ensure_pool_branch(
 /// `branch`, and the branch landed as both `refs/remotes/origin/<branch>`
 /// (the tracking ref the pool keeps present-but-not-current) and
 /// `refs/heads/<branch>` + `HEAD` (so a local `git clone` of this bare
-/// mirror copies the objects and checks out the tip, exactly like cloning
-/// the legacy template). `dest` must not already exist.
+/// mirror copies the objects and checks out the tip). `dest` must not
+/// already exist.
 fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), CloneError> {
     git_init_bare(dest)?;
     // Disable auto-gc up front — before any object lands — so the mirror is
@@ -1110,27 +992,14 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
     Ok(())
 }
 
-/// Ensure the **unified mirror** inside `repo_dir` exists and tracks
-/// `branch`, non-shallow. The unified-layout counterpart of
-/// [`ensure_pool_branch`]: it builds `<repo_dir>/pool.git/` (see
-/// [`build_mirror`]) instead of a shallow `template/`. Idempotent — a
-/// present mirror just has `branch` ensured. Returns the branch's
-/// resolved SHA.
+/// Ensure the mirror inside `repo_dir` exists and tracks `branch`,
+/// non-shallow: builds `<repo_dir>/pool.git/` (see [`build_mirror`]) if
+/// absent. Idempotent — a present mirror just has `branch` ensured.
+/// Returns the branch's resolved SHA.
 ///
 /// The mirror is built into a temp dir and atomically renamed into place,
-/// so a crash mid-build never leaves a half-formed `pool.git/` that the
-/// layout probe ([`is_unified`]) would mistake for a ready unified pool.
-///
-/// **Never implicitly migrates a legacy pool.** If `pool.git/` is absent
-/// but a legacy `template/` already exists, the pool was initialized in
-/// the legacy layout and may hold in-flight retained refs in
-/// `retained.git/`; silently building a fresh mirror would orphan them.
-/// In that case this leaves the pool legacy (idempotently ensuring the
-/// branch in the template) so callers can flip uniformly to
-/// `init_unified` without risking existing pools. Migrating a legacy pool
-/// to unified is a deliberate, separate operation (drain-and-recreate, or
-/// an in-place transform) — once its directory is recreated empty, the
-/// next `init_unified` builds the mirror.
+/// so a crash mid-build never leaves a half-formed `pool.git/` that a
+/// probe would mistake for a ready pool.
 fn ensure_pool_mirror(
     repo_dir: &Path,
     source_url: &str,
@@ -1143,8 +1012,8 @@ fn ensure_pool_mirror(
         return resolve_commit(&mirror, branch);
     }
     // Otherwise serialize under the pool lock: the build-into-tmp + publish
-    // rename (and the legacy-vs-brand-new decision) must not race a
-    // concurrent initializer sharing the same `pool.git.tmp`.
+    // rename must not race a concurrent initializer sharing the same
+    // `pool.git.tmp`.
     std::fs::create_dir_all(repo_dir)?;
     let _lock = PoolLock::acquire(repo_dir)?;
     // Re-probe under the lock — a racer may have published the mirror while
@@ -1153,26 +1022,7 @@ fn ensure_pool_mirror(
         ensure_branch(repo_dir, branch)?;
         return resolve_commit(&mirror, branch);
     }
-    if template_dir(repo_dir).exists() {
-        // Existing legacy pool. Do NOT clobber it (rebuilding a mirror over
-        // it would orphan any in-flight retained refs in retained.git), and
-        // do NOT silently succeed as legacy: a caller that asked for
-        // `init_unified` and got `Ok` would assume the full-ODB read view it
-        // does not actually have. Refuse loudly so the postcondition holds
-        // (`Ok` ⟹ `is_unified()`). Migrating a legacy pool to the unified
-        // mirror is a deliberate, separate operation (drain-and-recreate).
-        return Err(CloneError::Other(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "init_unified: {} is already initialized in the legacy layout \
-                 and was left untouched. Migrate it to the unified mirror \
-                 (drain-and-recreate) before calling init_unified, or keep \
-                 using the legacy init/allocate API.",
-                repo_dir.display()
-            ),
-        )));
-    }
-    // Brand-new pool: build the unified mirror.
+    // Brand-new pool: build the mirror.
     let tmp = repo_dir.join("pool.git.tmp");
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp)?;
@@ -1290,10 +1140,9 @@ enum AllocationClaim {
 )]
 fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Result<(), CloneError> {
     let base_commit = base_commit.as_ref();
-    // Slots clone/fetch/resolve from the pool source repo: the unified
-    // mirror when present, else the legacy shallow template. (The local
-    // variable keeps the name `template` since it threads through the
-    // materialize helpers' `template` parameter unchanged.)
+    // Slots clone/fetch/resolve from the pool source repo (the mirror).
+    // The local variable keeps the name `template` since it threads
+    // through the materialize helpers' `template` parameter unchanged.
     let template = source_repo(repo_dir);
     info!(
         target: "clone_pool::allocate",
@@ -1408,24 +1257,24 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
     Ok(())
 }
 
-/// Ensure a detached, read-only worktree of the template checked out at
-/// `branch`'s current tip exists at `<repo_dir>/tip-<branch>/`, and
-/// return its path.
+/// Ensure a detached, read-only worktree of the pool source repo checked
+/// out at `branch`'s current tip exists at `<repo_dir>/tip-<branch>/`,
+/// and return its path.
 ///
 /// Resolves `branch`'s tip against origin (the canonical bare the pool
 /// was seeded from), so the worktree reflects the real upstream tip. The
 /// first call adds the worktree with `git worktree add --detach`, sharing
-/// the template's object store. A later call hard-resets the existing
+/// the mirror's object store. A later call hard-resets the existing
 /// worktree to the current tip, fast-forwarding it to the latest
 /// checked-out state. The worktree is a view only: it is never registered
 /// as an allocation, retained, or returned as a writable clone.
 ///
 /// Holds the pool lock for the duration. The operation registers a
-/// linked worktree in the template's git metadata and creates a
-/// directory under `repo_dir`, so it is serialized against itself and
-/// against the other structural pool mutators.
+/// linked worktree in the mirror's git metadata and creates a directory
+/// under `repo_dir`, so it is serialized against itself and against the
+/// other structural pool mutators.
 fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
-    let template = template_dir(repo_dir);
+    let template = source_repo(repo_dir);
     let worktree = tip_worktree_path(repo_dir, branch);
     info!(
         target: "clone_pool::tip_worktree",
@@ -2247,7 +2096,7 @@ fn try_fetch_retain_only_commit_into(
         commit = %commit,
         "try_fetch_retain_only: entry"
     );
-    let retain_repo = retain_target(repo_dir);
+    let retain_repo = source_repo(repo_dir);
     if !retain_repo.exists() {
         debug!(
             target: "clone_pool::retain_fetch",
@@ -2410,11 +2259,25 @@ fn materialize_allocation(
                 // result — probe `Err` *or* `Ok(false)` — falls
                 // through to the regular template path. The retain
                 // probe is an optimization, never a precondition: a
-                // probe failure (e.g. `git cat-file -e master`
-                // against `retained.git` exiting 128 because the
-                // retain repo carries only `refs/retained/**`) must
-                // not abort the whole allocate.
-                match try_fetch_retain_only_commit_into(repo_dir, dest, base_commit) {
+                // probe failure (e.g. a non-existent object name)
+                // must not abort the whole allocate.
+                //
+                // Only attempted for a full object id. The retain repo
+                // is the pool's mirror, so it always resolves a valid
+                // branch name too (to whatever local tip it last landed)
+                // — taking the fast path on a refname would check out
+                // that stale local tip instead of asking origin for the
+                // branch's current one, silently reintroducing the
+                // staleness `resolve_input_to_sha` exists to prevent.
+                // Retain-only commits are themselves always addressed by
+                // sha (they never reach a branch tip), so this excludes
+                // no real retain hit.
+                let retain_probe = if is_full_object_id(base_commit) {
+                    try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)
+                } else {
+                    Ok(false)
+                };
+                match retain_probe {
                     Ok(true) => {
                         info!(
                             target: "clone_pool::materialize",
@@ -2526,14 +2389,15 @@ fn materialize_allocation(
             Ok(())
         }
         AllocationClaim::FreshClone => {
-            // Check the bare retain repo for the requested commit before
+            // Check the retain repo for the requested commit before
             // falling back to a fresh template clone. This handles the
             // AskManager yield path: after a yield, the WIP commit lives
-            // in `retained.git` rather than in any slot or the template.
-            // Without this check, allocate would fall through to
-            // `clone_local + reset_to` which fails with "fatal: reference
-            // is not a tree" for a SHA that doesn't exist in the template.
-            let retain_repo = retain_target(repo_dir);
+            // only among the retained refs, not in any slot. Without
+            // this check, allocate would fall through to `clone_local +
+            // reset_to`, which fails with "fatal: reference is not a
+            // tree" for a SHA the template's checked-out branches don't
+            // reach.
+            let retain_repo = source_repo(repo_dir);
             debug!(
                 target: "clone_pool::materialize",
                 "materialize: FreshClone - probing retain"
@@ -2542,13 +2406,18 @@ fn materialize_allocation(
             // when `has_commit` definitively says yes. Any other
             // outcome — probe `Err` *or* `Ok(false)` — falls through
             // to the regular template clone. The retain probe is an
-            // optimization, never a precondition: when `base_commit`
-            // is a refname like `"master"`, `git cat-file -e master`
-            // against `retained.git` exits 128 because retain only
-            // carries `refs/retained/**` refs. That `Err` is logged
-            // and treated as "fall through", not as a fatal env
+            // optimization, never a precondition: a probe error is
+            // logged and treated as "fall through", not as a fatal env
             // error.
-            let retain_hit = retain_repo.exists()
+            //
+            // Only attempted for a full object id, for the same reason
+            // as the RecycledSlot arm: the retain repo is the pool's
+            // mirror, so a refname always resolves there too (to
+            // whatever local tip it last landed), and taking the fast
+            // path on it would check out that stale local tip instead
+            // of asking origin for the branch's current one.
+            let retain_hit = is_full_object_id(base_commit)
+                && retain_repo.exists()
                 && match has_commit(&retain_repo, base_commit) {
                     Ok(hit) => hit,
                     Err(e) => {
@@ -2830,9 +2699,9 @@ fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
 ///
 /// Called from [`release`] before a clone is renamed into a recycled slot,
 /// so retained refs from one job never leak into the next allocator that
-/// claims the slot. The retain repo at `<repo_dir>/retained.git/` is the
-/// authoritative store for retained commits — clones should never carry
-/// `refs/retained/**` of their own once they're back in the pool.
+/// claims the slot. The mirror is the authoritative store for retained
+/// commits — clones should never carry `refs/retained/**` of their own
+/// once they're back in the pool.
 ///
 /// Listing uses `for-each-ref --format=%(refname) refs/retained` and each
 /// match is deleted with `update-ref -d`. A clone with no such refs is a
@@ -3007,7 +2876,7 @@ fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<(
         // under FETCH_HEAD without creating any refs/retained ref in the
         // clone; reset_to pins it as reachable from HEAD).
         if !has_commit(clone_dir, new_commit)? {
-            let retain_repo = retain_target(repo_dir);
+            let retain_repo = source_repo(repo_dir);
             if retain_repo.exists() && has_commit(&retain_repo, new_commit)? {
                 let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
@@ -3027,8 +2896,8 @@ fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<(
 ///
 /// Takes the pool lock for the repo, then removes the entire
 /// `<repo_dir>/clones/` subdirectory. The repo's other state
-/// (template, anchor, lock, retained.git, allocated) is untouched —
-/// only the recycled slots are wiped.
+/// (mirror, anchor, lock, allocated) is untouched — only the recycled
+/// slots are wiped.
 fn clean_clones(repo_dir: &Path) -> io::Result<()> {
     let cd = clones_dir(repo_dir);
     if !cd.exists() {
@@ -3048,14 +2917,13 @@ fn clean_clones(repo_dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Retain a list of commit SHAs in the pool's bare retain repository.
+/// Retain a list of commit SHAs in the pool's mirror.
 ///
-/// The bare retain repo lives at `<repo_dir>/retained.git/`. It is created
-/// with `git init --bare` on first use. Each SHA is pushed into it from
-/// `clone_dir` under `refs/retained/<namespace>/<sha>` so the objects
-/// survive the clone being released back to the pool. Future iterations can
-/// recover these commits via [`allocate`], which checks `retained.git`
-/// before falling back to a template clone.
+/// Each SHA is pushed into the mirror from `clone_dir` under
+/// `refs/retained/<namespace>/<sha>` so the objects survive the clone
+/// being released back to the pool. Future iterations can recover these
+/// commits via [`allocate`], which checks the retained refs before
+/// falling back to a template clone.
 ///
 /// `namespace` scopes the retained refs, e.g. `"pr-3"`. This allows
 /// [`drop_retained_refs`] to clean up all refs for a given job atomically.
@@ -3081,28 +2949,19 @@ fn retain_commits(
     // so the lock is never held across network I/O.
     let _lock = PoolLock::acquire_retain(repo_dir)?;
 
-    // Retained WIP refs land in the retain target: the unified mirror
-    // when present (it already exists, created at init), else the legacy
-    // bare retained.git (lazily `git init --bare`'d here on first use).
-    let retain_repo = retain_target(repo_dir);
+    // Retained WIP refs land in the pool's mirror, created at `init`.
+    // Defensively `git init --bare` it here too, in case this is ever
+    // reached before `init`.
+    let retain_repo = source_repo(repo_dir);
     if !retain_repo.exists() {
         std::fs::create_dir_all(repo_dir)?;
         git_init_bare(&retain_repo)?;
     }
 
-    // Pool clones are shallow — the template fetches branch tips at
-    // depth 1 (see `ensure_branch`), so a commit authored on a clone
-    // carries a shallow history boundary. Pushing such a commit into a
-    // bare repo is refused by default (`receive.shallowUpdate`), which
-    // would make `retain_commits` silently fail to archive the commit a
-    // caller asked to keep. Enable shallow updates on the retain repo —
-    // which clone-pool owns — so retaining from a shallow clone just
-    // works, with no manual deepening required of the caller. The retain
-    // repo only needs to hold the object reachable-by-sha; the in-flight
-    // commits stay above any shallow cut, so `preflight_push_retained`'s
-    // ancestry checks against the merge target remain correct. Set every
-    // call (idempotent) so retain repos created before this fix are
-    // upgraded too.
+    // Ensure receive.shallowUpdate is set on the retain target. `build_mirror`
+    // already sets it when the mirror is built; this reasserts it in case the
+    // defensive `git_init_bare` above created the repo instead. Idempotent,
+    // so this is a cheap no-op on the common path.
     let cfg = Command::new("git")
         .args(["config", "receive.shallowUpdate", "true"])
         .current_dir(&retain_repo)
@@ -3193,15 +3052,15 @@ fn retain_commits(
 /// than let a prefix delete erase the ledger.
 pub const MERGED_NAMESPACE: &str = "merged";
 
-/// Remove all retained refs under `refs/retained/<namespace>/` from the pool's
-/// bare retain repository.
+/// Remove all retained refs under `refs/retained/<namespace>/` from the
+/// pool's mirror.
 ///
 /// This is called at PR-job teardown (Merged / Abandoned / NoChanges) to
 /// reclaim objects stored during AskManager yield cycles and to prevent the
 /// retain repo from accumulating stale entries across jobs.
 ///
-/// The function is idempotent: if no refs exist for the given namespace (or if
-/// `retained.git` doesn't exist at all), it returns `Ok(())` without error.
+/// The function is idempotent: if no refs exist for the given namespace (or
+/// if the mirror doesn't exist at all), it returns `Ok(())` without error.
 fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
     // The ledger lives at `refs/retained/merged/<sha>` in the same ref space
     // as caller-supplied WIP namespaces, so a namespace of exactly `merged`
@@ -3228,7 +3087,7 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
             "drop_retained_refs: namespace must not be empty",
         ));
     }
-    let retain_repo = retain_target(repo_dir);
+    let retain_repo = source_repo(repo_dir);
     if !retain_repo.exists() {
         return Ok(());
     }
@@ -3276,11 +3135,10 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
 }
 
 /// Record `sha` in the durable merged-sha ledger:
-/// `refs/retained/merged/<sha>` in the retain target (the unified mirror,
-/// or a legacy bare retained.git). The **write-through record** of a
-/// merge result — written on every successful merge and never
-/// auto-dropped, so a manager can read a merged sha long after the job
-/// that produced it is gone. (Job WIP namespaces are still dropped at
+/// `refs/retained/merged/<sha>` in the mirror. The **write-through
+/// record** of a merge result — written on every successful merge and
+/// never auto-dropped, so a manager can read a merged sha long after the
+/// job that produced it is gone. (Job WIP namespaces are still dropped at
 /// teardown; only `merged/` persists.)
 ///
 /// Idempotent: re-recording an already-ledgered sha is a no-op, so a
@@ -3289,19 +3147,19 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
 ///
 /// **Fetch-if-absent (G4).** A merge oid created by a backend the pool
 /// never saw — GitHub's merge commit being the motivating case — is not
-/// yet in the retain target. When `sha` is absent, this sha-direct
-/// fetches it from origin before writing the ref. If it still can't be
-/// landed (not reachable upstream, offline), the call fails **loudly**
-/// rather than writing a dangling ledger ref the read view would later
-/// surface as `bad object`.
+/// yet in the mirror. When `sha` is absent, this sha-direct fetches it
+/// from origin before writing the ref. If it still can't be landed (not
+/// reachable upstream, offline), the call fails **loudly** rather than
+/// writing a dangling ledger ref the read view would later surface as
+/// `bad object`.
 fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
-    let target = retain_target(repo_dir);
+    let target = source_repo(repo_dir);
 
-    // Phase 1 (locked, brief): ensure the retain target exists. The
-    // unified mirror always does (init_unified built it); a legacy
-    // retained.git is lazily created here when a merge is recorded
-    // before any WIP was retained. The retain lock closes the
-    // double-`init --bare` race exactly as in `retain_commits`.
+    // Phase 1 (locked, brief): ensure the mirror exists. It normally
+    // already does (`init` built it); this defensively creates it when a
+    // merge is recorded before any WIP was retained. The retain lock
+    // closes the double-`init --bare` race exactly as in
+    // `retain_commits`.
     {
         let _lock = PoolLock::acquire_retain(repo_dir)?;
         if !target.exists() {
@@ -3386,7 +3244,7 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
 ///   as a precondition violation, not a transient error.
 fn retain_borrowed(repo_dir: &Path, namespace: &str, sha: &str) -> Result<bool, CloneError> {
     let _lock = PoolLock::acquire_retain(repo_dir)?;
-    let target = retain_target(repo_dir);
+    let target = source_repo(repo_dir);
     if !target.exists() || !has_commit(&target, sha)? {
         return Ok(false);
     }
@@ -3949,8 +3807,8 @@ impl Pool {
     }
 
     /// Enumerate the initialized repos in this pool. A directory is
-    /// considered a repo iff it has a pool source repo — unified
-    /// `pool.git/` or legacy `template/`. Returns repos sorted by name.
+    /// considered a repo iff it has a pool source repo (`pool.git/`).
+    /// Returns repos sorted by name.
     pub fn repos(&self) -> Result<Vec<RepoPool>, CloneError> {
         if !self.root.exists() {
             return Ok(Vec::new());
@@ -4180,74 +4038,37 @@ impl RepoPool {
             .unwrap_or_default()
     }
 
-    /// Path to this repo's pool template directory. The template is
-    /// the local shallow clone of the upstream that fresh allocations
-    /// clone from. Useful for diagnostics and test fixtures that need
-    /// to observe template state without peering at pool layout.
-    pub fn template_path(&self) -> PathBuf {
-        template_dir(&self.root)
-    }
-
     /// True iff the repo has been initialized — the pool source repo
-    /// exists in either layout (unified `pool.git/` or legacy
-    /// `template/`).
+    /// (the mirror) exists.
     pub fn is_initialized(&self) -> bool {
         source_repo(&self.root).exists()
     }
 
-    /// Initialize the template by shallow-cloning `source_url` (URL or
-    /// local path). If `branch` is `None`, the source's default branch is
-    /// used. Idempotent — re-initialization is a no-op for an
-    /// already-present template (existing branch is refreshed if given).
-    /// Returns the resolved SHA of the requested ref.
-    pub fn init(&self, source_url: &str, branch: Option<&str>) -> Result<Sha, CloneError> {
-        ensure_pool_branch(&self.root, source_url, branch).map(Sha::new)
-    }
-
-    /// Initialize this repo in the **unified layout**: a single
-    /// non-shallow bare mirror (`<repo_dir>/pool.git/`) that holds the
-    /// origin tips, the retained-WIP archive (`refs/retained/<namespace>/**`),
-    /// and the durable `refs/retained/merged/**` ledger, and that fresh
-    /// slots clone from and the read view roots in. Unlike [`Self::init`]
-    /// (legacy shallow `template/` + separate `retained.git/`), `branch` is
-    /// required — unified pools are created per base branch. Returns the
-    /// branch's resolved SHA.
-    ///
-    /// Idempotent on an already-unified pool (it just ensures `branch`).
-    /// **Refuses an existing *legacy* pool** with an error rather than
-    /// clobber it (which would orphan in-flight `retained.git` refs) or
-    /// silently succeed while leaving it legacy — so `Ok` implies
-    /// [`Self::is_unified`]. Migrate a legacy pool (drain-and-recreate)
-    /// before calling this.
-    ///
-    /// Once `pool.git/` exists, every other pool operation
-    /// (`allocate`/`retain_commits`/`resolve`/`record_merged`/…) detects
-    /// the unified layout by disk probe ([`is_unified`]) and routes to
-    /// the mirror automatically — no layout flag is stored.
-    pub fn init_unified(&self, source_url: &str, branch: &str) -> Result<Sha, CloneError> {
+    /// Initialize this repo: build the non-shallow bare mirror
+    /// (`<repo_dir>/pool.git/`) for `branch`, which holds the origin
+    /// tips, the retained-WIP refs, and the durable merged ledger, and
+    /// which fresh slots clone from and read views root in. Returns the
+    /// branch's resolved SHA. Idempotent: on an existing pool it just
+    /// ensures `branch`.
+    pub fn init(&self, source_url: &str, branch: &str) -> Result<Sha, CloneError> {
         ensure_pool_mirror(&self.root, source_url, branch).map(Sha::new)
     }
 
-    /// True iff this repo uses the unified layout (the mirror exists).
-    pub fn is_unified(&self) -> bool {
-        is_unified(&self.root)
-    }
-
-    /// Path to this repo's pool **source repo** — the unified mirror
-    /// (`pool.git/`) when present, else the legacy `template/`. This is
-    /// the object store fresh slots clone from and the read view roots
-    /// in. Useful for diagnostics and test fixtures.
+    /// Path to this repo's pool **source repo** — the non-shallow bare
+    /// mirror (`pool.git/`). This is the object store fresh slots clone
+    /// from and the read view roots in. Useful for diagnostics and test
+    /// fixtures.
     pub fn source_path(&self) -> PathBuf {
         source_repo(&self.root)
     }
 
-    /// Ensure the template has `branch` (fetches it if missing). Returns
-    /// the resolved SHA. Template must already exist.
+    /// Ensure the mirror has `branch` (fetches it if missing). Returns
+    /// the resolved SHA. The mirror must already exist.
     pub fn ensure_branch(&self, branch: &str) -> Result<Sha, CloneError> {
         ensure_branch(&self.root, branch).map(Sha::new)
     }
 
-    /// Resolve a refspec against the template repo. Tries local
+    /// Resolve a refspec against the pool source repo. Tries local
     /// `rev-parse` first, falls back to fetching from origin only when
     /// the ref name isn't known locally.
     ///
@@ -4268,7 +4089,7 @@ impl RepoPool {
     /// retained, or handed out as a writable clone.
     ///
     /// `branch`'s tip is resolved against origin, so the worktree reflects
-    /// the real current upstream tip — not the template's local branch
+    /// the real current upstream tip — not the mirror's local branch
     /// label, which the pool keeps present-but-not-current. Resolution
     /// ls-remotes origin for the authoritative sha and lands its objects
     /// with a sha-direct fetch, never advancing `refs/heads/*`, so it stays
@@ -4279,10 +4100,10 @@ impl RepoPool {
 
     /// Build (or refresh) the manager **read view** for `branch`, scoped
     /// to `owner_key`, and return its worktree path. A native detached
-    /// worktree off the pool source repo — under the unified layout the
-    /// non-shallow mirror — so it can `git show`/`diff` the branch tip
-    /// **and** any retained or merged sha from one object store, with no
-    /// advance knowledge of which sha.
+    /// worktree off the pool source repo — the non-shallow mirror — so
+    /// it can `git show`/`diff` the branch tip **and** any retained or
+    /// merged sha from one object store, with no advance knowledge of
+    /// which sha.
     ///
     /// `owner_key` should uniquely identify the reading manager instance
     /// (e.g. `project+instance`) so concurrent readers get distinct
@@ -4373,19 +4194,11 @@ impl RepoPool {
         if source.exists() && ref_reachable(&source, sha.as_str())? {
             return Ok(Reachable::Held);
         }
-        // On the legacy layout the ledger/retained refs live in a separate
-        // retain repo; consult it too so a merged/retained sha is still
-        // reported Held. (Under the unified layout retain == source, so this
-        // is a cheap second look at the same repo.)
-        let retain = retain_target(&self.root);
-        if retain != source && retain.exists() && ref_reachable(&retain, sha.as_str())? {
-            return Ok(Reachable::Held);
-        }
         Ok(Reachable::NotHeld)
     }
 
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
-    /// recycled slots, then the retain repo, then a fresh template clone.
+    /// recycled slots, then the retain repo, then a fresh mirror clone.
     /// Returns an owned handle; dropping it without releasing leaves an
     /// allocation record that [`RepoPool::reclaim_orphans_in`] will recover.
     pub fn allocate(
@@ -4539,7 +4352,7 @@ impl RepoPool {
     /// would do (e.g. council's `validate_starting_refs` checking that
     /// a manager-supplied sha is known before accepting it).
     pub fn retain_has_commit(&self, commit: &Sha) -> Result<bool, CloneError> {
-        let retain_repo = retain_target(&self.root);
+        let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() {
             return Ok(false);
         }
@@ -4563,7 +4376,7 @@ impl RepoPool {
         namespace: &str,
         sha: &Sha,
     ) -> Result<bool, CloneError> {
-        let retain_repo = retain_target(&self.root);
+        let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() {
             return Ok(false);
         }
@@ -4596,7 +4409,7 @@ impl RepoPool {
         target_branch: &str,
     ) -> Result<PreflightResult, CloneError> {
         let upstream_url = template_origin_url(&self.root)?;
-        let retain_repo = retain_target(&self.root);
+        let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -4663,7 +4476,7 @@ impl RepoPool {
         expected_target_at: &Sha,
     ) -> Result<PushOutcome, CloneError> {
         let upstream_url = template_origin_url(&self.root)?;
-        let retain_repo = retain_target(&self.root);
+        let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -4913,7 +4726,7 @@ impl RepoPool {
         target_branch: &str,
         force: bool,
     ) -> Result<RemotePushOutcome, CloneError> {
-        let retain_repo = retain_target(&self.root);
+        let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -5081,9 +4894,9 @@ impl RepoPool {
                 ),
             ))
         })?;
-        // Bring the base tip into the template's odb so the create push has
+        // Bring the base tip into the mirror's odb so the create push has
         // the object to advertise, then create the ref upstream.
-        let template = template_dir(&self.root);
+        let template = source_repo(&self.root);
         fetch_sha_into(&template, &upstream_url, &base_sha)?;
         let refspec = format!("{base_sha}:refs/heads/{branch}");
         let out = run_git_logged(
@@ -5263,12 +5076,12 @@ impl AllocatedClone {
         resolve_commit(&self.path, refspec.as_ref()).map(Sha::new)
     }
 
-    /// Fetch any missing objects from the originating template into the
-    /// clone, without releasing or re-allocating. Use when the source
-    /// repo has advanced since allocation and the caller needs to pick
-    /// up new commits in-flight.
+    /// Fetch any missing objects from the pool's mirror into the clone,
+    /// without releasing or re-allocating. Use when the source repo has
+    /// advanced since allocation and the caller needs to pick up new
+    /// commits in-flight.
     pub fn fetch_from_template(&self) -> Result<(), CloneError> {
-        let template = template_dir(&self.repo_root);
+        let template = source_repo(&self.repo_root);
         let template_str = template
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
@@ -5455,11 +5268,11 @@ mod tests {
 
     /// Set up a per-repo umbrella directory at `parent/<name>` with a
     /// template cloned from `source`. Returns the umbrella path (the
-    /// `repo_dir`); the template lives at `<repo_dir>/template/`.
+    /// `repo_dir`); the template lives at `<repo_dir>/pool.git/`.
     fn setup_repo(parent: &Path, name: &str, source: &Path) -> PathBuf {
         let rd = parent.join(name);
         std::fs::create_dir_all(&rd).unwrap();
-        clone_local(source, &template_dir(&rd)).unwrap();
+        clone_local(source, &source_repo(&rd)).unwrap();
         rd
     }
 
@@ -5496,7 +5309,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -5530,7 +5343,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         // Via Pool::open(parent).repo(name).
         let via_pool = Pool::open(tmp.path()).repo("repo");
@@ -5597,7 +5410,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -5628,7 +5441,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -5649,7 +5462,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -5669,7 +5482,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -5680,7 +5493,7 @@ mod tests {
         // Advance the template's branch by committing directly to it —
         // simpler than the source/fetch roundtrip and exercises the same
         // refspec advertisement that fetch_from_template depends on.
-        let tpl = template_dir(&rd);
+        let tpl = source_repo(&rd);
         run_git(&tpl, &["config", "user.email", "test@test.com"]).unwrap();
         run_git(&tpl, &["config", "user.name", "Test"]).unwrap();
         fs::write(tpl.join("new.txt"), "new").unwrap();
@@ -5706,7 +5519,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -5715,7 +5528,7 @@ mod tests {
             .unwrap();
 
         // Advance the template past the allocated base.
-        let tpl = template_dir(&rd);
+        let tpl = source_repo(&rd);
         run_git(&tpl, &["config", "user.email", "test@test.com"]).unwrap();
         run_git(&tpl, &["config", "user.name", "Test"]).unwrap();
         fs::write(tpl.join("new.txt"), "new").unwrap();
@@ -5739,7 +5552,7 @@ mod tests {
     /// The template's current branch name, for tests that resolve a tip
     /// worktree against whatever default branch the fixture produced.
     fn template_branch(rd: &Path) -> String {
-        git_output(&template_dir(rd), &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap()
+        git_output(&source_repo(rd), &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap()
     }
 
     /// A fresh `tip_worktree` checks out the branch tip with real files on
@@ -5750,7 +5563,7 @@ mod tests {
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
         let branch = template_branch(&rd);
-        let tip = head_commit(&template_dir(&rd));
+        let tip = head_commit(&source_repo(&rd));
 
         let path = Pool::open(tmp.path())
             .repo("repo")
@@ -5836,7 +5649,7 @@ mod tests {
         let branch = template_branch(&rd);
 
         // The template's local label for `branch` at setup time.
-        let stale_label = head_commit(&template_dir(&rd));
+        let stale_label = head_commit(&source_repo(&rd));
 
         // Advance origin by one commit, without any ref-updating fetch into
         // the template — so the template's `refs/heads/<branch>` still
@@ -5848,7 +5661,7 @@ mod tests {
             "precondition: origin must be ahead of the template label",
         );
         assert_eq!(
-            head_commit(&template_dir(&rd)),
+            head_commit(&source_repo(&rd)),
             stale_label,
             "precondition: template label must still be stale (no fetch happened)",
         );
@@ -5869,35 +5682,42 @@ mod tests {
         );
     }
 
-    /// `reuse_at` recovers a WIP commit that lives only in the retain
-    /// repo (the post-yield path), mirroring `allocate`'s retain fast
-    /// path.
+    /// `reuse_at` moves a clone's HEAD to a WIP commit that lives in the
+    /// mirror's retained refs (the post-yield path), mirroring
+    /// `allocate`'s retain fast path.
     #[test]
     fn reuse_at_recovers_retained_wip_commit() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
-        // Stash a WIP commit into the retain repo, then release it.
+        // Stash a WIP commit into the mirror's retained refs, then release it.
         let wip = build_and_retain_artifact(tmp.path(), &pool, &base, "wip");
 
-        // Wipe recycled slots so the next allocate produces a *fresh*
-        // clone from the template — otherwise it would reuse the released
-        // build clone, whose object db still carries the WIP object, and
-        // the test couldn't prove reuse_at fetched it from the retain
-        // repo. A fresh clone has `base` but not its WIP child.
+        // Wipe recycled slots so the next allocate produces a fresh clone
+        // from the mirror rather than reusing the released build clone.
+        // A plain `git clone` of the mirror carries the WIP object too —
+        // `git clone` transfers every object the source has, reachable
+        // from any ref including `refs/retained/**`, even though only
+        // `refs/heads/*` gets a local tracking ref — so the object being
+        // present doesn't prove `reuse_at` did anything; checking HEAD
+        // does.
         pool.clean().unwrap();
         let dest = tmp.path().join("reuse");
         let clone = pool.allocate(&dest, &base).unwrap();
-        assert!(!clone.has_commit(&wip).unwrap(), "precondition: WIP absent");
+        assert_eq!(
+            clone.head().unwrap(),
+            base,
+            "precondition: HEAD is at base, not wip"
+        );
 
         clone.reuse_at(&wip).unwrap();
         assert_eq!(
             clone.head().unwrap(),
             wip,
-            "reuse_at recovers WIP from retain repo"
+            "reuse_at recovers WIP from the mirror's retained refs"
         );
     }
 
@@ -5908,7 +5728,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -5933,7 +5753,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let pool = Pool::open(tmp.path()).repo("repo");
@@ -5964,7 +5784,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let branch = source_default_branch(&source);
 
         let dest = tmp.path().join("alloc");
@@ -6003,7 +5823,7 @@ mod tests {
         // The template is untouched — fetch operates on the clone only,
         // not on shared pool state.
         assert!(
-            !has_commit(&template_dir(&rd), &ext_head).unwrap(),
+            !has_commit(&source_repo(&rd), &ext_head).unwrap(),
             "template must not learn about the external commit",
         );
     }
@@ -6015,7 +5835,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -6025,7 +5845,7 @@ mod tests {
 
         let err = clone
             .fetch(
-                template_dir(&rd).to_str().unwrap(),
+                source_repo(&rd).to_str().unwrap(),
                 "refs/heads/does-not-exist",
             )
             .expect_err("missing refspec must error");
@@ -6051,7 +5871,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -6070,7 +5890,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -6093,7 +5913,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -6116,7 +5936,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -6142,7 +5962,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -6167,7 +5987,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let clone = Pool::open(tmp.path())
@@ -6302,7 +6122,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
         let branch = source_default_branch(&source);
 
@@ -6319,7 +6139,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
         let branch = source_default_branch(&source);
 
@@ -6340,7 +6160,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
         let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
@@ -6358,7 +6178,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
         let branch = source_default_branch(&source);
 
@@ -6391,7 +6211,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
         let branch = source_default_branch(&source);
 
@@ -6422,7 +6242,7 @@ mod tests {
         let artifact2 =
             Sha::new(git_output(&work, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap());
         // Push artifact2 into the retain repo so the pool has it.
-        let retain_repo = retain_repo_path(&rd);
+        let retain_repo = source_repo(&rd);
         let retain_str = retain_repo.to_str().unwrap();
         run_git(
             &work,
@@ -6459,7 +6279,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
         let branch = source_default_branch(&source);
 
@@ -6489,7 +6309,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
         let default = source_default_branch(&source);
         let upstream_url = source.to_string_lossy().to_string();
@@ -6512,7 +6332,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
         let default = source_default_branch(&source);
 
@@ -6552,7 +6372,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let pool = Pool::open(tmp.path()).repo("repo");
         let default = source_default_branch(&source);
 
@@ -6600,7 +6420,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let _rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&_rd));
+        let base = head_commit(&source_repo(&_rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
         // Retain an artifact in the pool so the retain repo has the
@@ -6631,7 +6451,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let _rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&_rd));
+        let base = head_commit(&source_repo(&_rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
         let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
@@ -6665,7 +6485,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let _rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&_rd));
+        let base = head_commit(&source_repo(&_rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
         // Two artifacts, both retained — neither is an ancestor of the
@@ -6712,7 +6532,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let _rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&_rd));
+        let base = head_commit(&source_repo(&_rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
         // Initialize the retain repo by retaining something we don't
@@ -6765,7 +6585,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let _rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&_rd));
+        let base = head_commit(&source_repo(&_rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
         let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
@@ -6791,7 +6611,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let _rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&_rd));
+        let base = head_commit(&source_repo(&_rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
         let artifact = build_and_retain_artifact(tmp.path(), &pool, &base, "v1");
@@ -6822,7 +6642,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let _rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&_rd));
+        let base = head_commit(&source_repo(&_rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
         // Two retained artifacts that diverge from `base` — neither is
@@ -6867,7 +6687,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let _rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&_rd));
+        let base = head_commit(&source_repo(&_rd));
         let pool = Pool::open(tmp.path()).repo("repo");
 
         // Initialize the retain repo by retaining something we don't
@@ -7105,7 +6925,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("alloc");
         let pool = Pool::open(tmp.path());
@@ -7233,7 +7053,7 @@ mod tests {
 
         retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&sha)).unwrap();
 
-        let retain_repo = rd.join("retained.git");
+        let retain_repo = source_repo(&rd);
         assert!(retain_repo.exists(), "bare retain repo should be created");
         assert!(
             has_commit(&retain_repo, &sha).unwrap(),
@@ -7276,7 +7096,7 @@ mod tests {
         retain_commits(&clone_a, &rd, "proj", std::slice::from_ref(&sha_a)).unwrap();
         retain_commits(&clone_b, &rd, "proj2", std::slice::from_ref(&sha_b)).unwrap();
 
-        let retain = retain_target(&rd);
+        let retain = source_repo(&rd);
 
         // Held by its own namespace.
         assert!(ref_reachable_under(&retain, sha_a.as_str(), "refs/retained/proj/").unwrap());
@@ -7317,7 +7137,7 @@ mod tests {
         // get its own anchor.
         retain_commits(&clone, &rd, "proj-b", std::slice::from_ref(&sha)).unwrap();
 
-        let retain = retain_target(&rd);
+        let retain = source_repo(&rd);
         assert!(
             ref_reachable_under(&retain, sha.as_str(), "refs/retained/proj-b/").unwrap(),
             "the second owner must hold its own anchor for an already-present sha"
@@ -7346,7 +7166,7 @@ mod tests {
 
         // Put a real entry in the durable ledger.
         retain_commits(&clone, &rd, "proj", std::slice::from_ref(&sha)).unwrap();
-        let retain = retain_target(&rd);
+        let retain = source_repo(&rd);
         run_git(
             &retain,
             &[
@@ -7406,7 +7226,7 @@ mod tests {
         // Second call must not error and must leave the SHA reachable.
         retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&sha)).unwrap();
 
-        let retain_repo = rd.join("retained.git");
+        let retain_repo = source_repo(&rd);
         assert!(has_commit(&retain_repo, &sha).unwrap());
     }
 
@@ -7458,7 +7278,7 @@ mod tests {
             h.join().unwrap();
         }
 
-        let retain_repo = rd.join("retained.git");
+        let retain_repo = source_repo(&rd);
         assert!(
             retain_repo.exists(),
             "retain repo must be created exactly once"
@@ -7497,7 +7317,7 @@ mod tests {
 
         retain_commits(&clone, &rd, "test-ns", &[real_sha.clone(), stale.clone()]).unwrap();
 
-        let retain_repo = rd.join("retained.git");
+        let retain_repo = source_repo(&rd);
         assert!(has_commit(&retain_repo, &real_sha).unwrap());
         assert!(!has_commit(&retain_repo, &stale).unwrap());
     }
@@ -7514,7 +7334,7 @@ mod tests {
         retain_commits(&clone, &rd, "test-ns", &[]).unwrap();
 
         // Empty list shouldn't even create the retain repo (no need yet).
-        assert!(!rd.join("retained.git").exists());
+        assert!(!source_repo(&rd).exists());
     }
 
     /// A probe failure on `has_commit(clone_dir, sha)` from inside
@@ -7580,22 +7400,22 @@ mod tests {
             .expect("genuine SHA absence must remain a silent skip, not an Err");
 
         // The stale SHA should not have been pushed into the retain repo.
-        let retain_repo = rd.join("retained.git");
+        let retain_repo = source_repo(&rd);
         if retain_repo.exists() {
             assert!(!has_commit(&retain_repo, &stale).unwrap());
         }
     }
 
-    /// Verify that `allocate` finds a retained SHA in `retained.git` and
-    /// fetches it into the destination slot, rather than failing with
-    /// "fatal: reference is not a tree" when the SHA is absent from the
-    /// template.
+    /// Verify that `allocate` finds a retained SHA among the pool's
+    /// retained refs and fetches it into the destination slot, rather
+    /// than failing with "fatal: reference is not a tree" when the SHA
+    /// is absent from the template.
     #[test]
-    fn allocate_uses_retained_git_for_wip_sha() {
+    fn allocate_uses_retained_refs_for_wip_sha() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let template = template_dir(&rd);
+        let template = source_repo(&rd);
         let base_commit = head_commit(&template);
 
         // Create a clone, make a WIP commit on it that is NOT in the template.
@@ -7662,7 +7482,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let template = template_dir(&rd);
+        let template = source_repo(&rd);
         let base_commit = head_commit(&template);
 
         // Build a WIP clone and create two distinct WIP commits, retained
@@ -7748,7 +7568,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let template = template_dir(&rd);
+        let template = source_repo(&rd);
         let base_commit = head_commit(&template);
 
         // First allocate writes the pool anchor; we need a clone to release.
@@ -7808,7 +7628,7 @@ mod tests {
         retain_commits(&clone, &rd, "pr-1", std::slice::from_ref(&sha)).unwrap();
         retain_commits(&clone, &rd, "pr-2", std::slice::from_ref(&sha)).unwrap();
 
-        let retain_repo = rd.join("retained.git");
+        let retain_repo = source_repo(&rd);
 
         // Both namespaces should be present initially.
         assert!(has_commit(&retain_repo, &sha).unwrap());
@@ -7852,14 +7672,14 @@ mod tests {
     }
 
     /// Verify that `drop_retained_refs` is a no-op when the namespace has no
-    /// refs, and also a no-op when `retained.git` doesn't exist at all.
+    /// refs, and also a no-op when the mirror doesn't exist at all.
     #[test]
     fn drop_retained_refs_is_noop_when_empty() {
         let tmp = tempfile::TempDir::new().unwrap();
         let rd = tmp.path().join("pool");
         fs::create_dir_all(&rd).unwrap();
 
-        // No retained.git at all — should be a no-op.
+        // No mirror at all — should be a no-op.
         drop_retained_refs(&rd, "pr-99").unwrap();
 
         // Create a retain repo but retain nothing under pr-99.
@@ -7948,7 +7768,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let template = template_dir(&rd);
+        let template = source_repo(&rd);
         let commit = head_commit(&template);
 
         let first = tmp.path().join("first");
@@ -7970,7 +7790,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let template = template_dir(&rd);
+        let template = source_repo(&rd);
         let old_commit = head_commit(&template);
 
         // Release a clone at old_commit
@@ -7998,7 +7818,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("fresh");
         allocate(&rd, &dest, &commit).unwrap();
@@ -8021,7 +7841,7 @@ mod tests {
 
         // Pre-populate one recycled slot by releasing a known-good clone.
         let first = tmp.path().join("first");
-        clone_local(&template_dir(&rd), &first).unwrap();
+        clone_local(&source_repo(&rd), &first).unwrap();
         release(&first, &rd).unwrap();
         let slots_before = std::fs::read_dir(&cd).unwrap().count();
         assert_eq!(slots_before, 1, "expected exactly one slot after release");
@@ -8049,7 +7869,7 @@ mod tests {
 
         // The restored slot is still a usable clone: a re-allocate at
         // the (valid) template HEAD picks it up cleanly.
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
         let dest2 = tmp.path().join("recovered");
         allocate(&rd, &dest2, &commit).unwrap();
         assert!(dest2.exists());
@@ -8066,7 +7886,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         let s1 = tmp.path().join("session1");
         allocate(&rd, &s1, &commit).unwrap();
@@ -8083,103 +7903,6 @@ mod tests {
             .is_none());
     }
 
-    // --- shallow_clone and ensure_pool_branch ---
-
-    fn source_url(path: &Path) -> String {
-        path.to_str().unwrap().to_string()
-    }
-
-    #[test]
-    fn shallow_clone_without_branch() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let dest = tmp.path().join("shallow");
-
-        shallow_clone(&source_url(&source), &dest, None).unwrap();
-
-        assert!(dest.join("README.md").exists());
-        // Shallow clone should have exactly one commit reachable from HEAD
-        let log = git_output(&dest, &["log", "--oneline"]).unwrap();
-        assert_eq!(log.lines().count(), 1);
-    }
-
-    #[test]
-    fn shallow_clone_with_branch() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-
-        // Determine the default branch of the source repo
-        let work = tmp.path().join("source-work");
-        let branch = git_output(&work, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
-
-        let dest = tmp.path().join("shallow-branch");
-        shallow_clone(&source_url(&source), &dest, Some(&branch)).unwrap();
-        assert!(dest.join("README.md").exists());
-    }
-
-    #[test]
-    fn ensure_pool_branch_initial_creates_template() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = tmp.path().join("repo");
-        assert!(!template_dir(&rd).exists());
-
-        let sha = ensure_pool_branch(&rd, &source_url(&source), None).unwrap();
-
-        assert!(template_dir(&rd).exists());
-        assert_eq!(Sha::new(sha), head_commit(&template_dir(&rd)));
-    }
-
-    #[test]
-    fn ensure_pool_branch_existing_template_returns_head() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let expected = head_commit(&template_dir(&rd));
-
-        let sha = ensure_pool_branch(&rd, &source_url(&source), None).unwrap();
-
-        assert_eq!(Sha::new(sha), expected);
-    }
-
-    #[test]
-    fn ensure_pool_branch_fetches_missing_branch() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-
-        // Push a second branch to the source so we can fetch it later.
-        let work = tmp.path().join("source-work");
-        run_git(&work, &["checkout", "-b", "feature-x"]).unwrap();
-        fs::write(work.join("feature.txt"), "feature").unwrap();
-        run_git(&work, &["add", "."]).unwrap();
-        run_git(&work, &["commit", "--no-verify", "-m", "feature"]).unwrap();
-        run_git(&work, &["push", "origin", "feature-x"]).unwrap();
-
-        // Determine the default branch to shallow-clone from first.
-        run_git(&work, &["checkout", "-"]).unwrap();
-        let default_branch = git_output(&work, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
-
-        // Create a shallow template on the default branch — feature-x is not present yet.
-        let rd = tmp.path().join("repo");
-        std::fs::create_dir_all(&rd).unwrap();
-        shallow_clone(
-            &source_url(&source),
-            &template_dir(&rd),
-            Some(&default_branch),
-        )
-        .unwrap();
-        let check = Command::new("git")
-            .args(["rev-parse", "--verify", "feature-x"])
-            .current_dir(template_dir(&rd))
-            .output()
-            .unwrap();
-        assert!(!check.status.success());
-
-        // Now ensure_pool_branch should fetch feature-x.
-        let sha = ensure_pool_branch(&rd, &source_url(&source), Some("feature-x")).unwrap();
-        assert!(has_commit(&template_dir(&rd), &sha).unwrap());
-    }
-
     // --- Concurrency tests ---
 
     #[test]
@@ -8190,7 +7913,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
-        let template = template_dir(&rd);
+        let template = source_repo(&rd);
 
         // Pre-create N clones that the threads will release in parallel.
         let n: u32 = 8;
@@ -8229,8 +7952,8 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
-        let commit = Arc::new(head_commit(&template_dir(&rd)));
-        let template = template_dir(&rd);
+        let commit = Arc::new(head_commit(&source_repo(&rd)));
+        let template = source_repo(&rd);
         let dest_root = Arc::new(tmp.path().join("dests"));
         std::fs::create_dir_all(&*dest_root).unwrap();
 
@@ -8296,7 +8019,7 @@ mod tests {
     /// `resolve_commit` returns the locally-known SHA for a branch that
     /// exists in the clone. The upstream may have advanced, but callers
     /// that need freshness must pre-fetch (e.g. via `ensure_branch` /
-    /// `ensure_pool_branch`).
+    /// `ensure_pool_mirror`).
     #[test]
     fn resolve_commit_returns_local_sha_when_branch_exists_locally() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -8471,7 +8194,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         assert_eq!(read_pool_anchor(&rd).unwrap(), None);
 
@@ -8486,7 +8209,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         write_pool_anchor(&rd, "preset-anchor").unwrap();
 
@@ -8513,7 +8236,7 @@ mod tests {
         run_git(&work_a, &["commit", "--no-verify", "-m", "a-marker"]).unwrap();
         run_git(&work_a, &["push"]).unwrap();
         let rd_a = setup_repo(&dir_a, "repo", &source_a);
-        let commit_a = head_commit(&template_dir(&rd_a));
+        let commit_a = head_commit(&source_repo(&rd_a));
         // Allocate once so the pool's anchor is set to template A's HEAD.
         let warmup = tmp.path().join("warmup");
         allocate(&rd_a, &warmup, &commit_a).unwrap();
@@ -8556,7 +8279,7 @@ mod tests {
         run_git(&work_a, &["push"]).unwrap();
         let rd_a = setup_repo(&dir_a, "repo", &source_a);
         let warmup = tmp.path().join("warmup");
-        let commit_a = head_commit(&template_dir(&rd_a));
+        let commit_a = head_commit(&source_repo(&rd_a));
         allocate(&rd_a, &warmup, &commit_a).unwrap();
         release(&warmup, &rd_a).unwrap();
 
@@ -8588,7 +8311,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         // Allocate; mark a build-output dir ignored via `.git/info/exclude`
         // (it lives in `.git`, so it survives reset/clean and the slot
@@ -8615,7 +8338,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         // First allocate sets the anchor; release returns the clone.
         let s1 = tmp.path().join("s1");
@@ -8668,7 +8391,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "myrepo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("live");
         allocate(&rd, &dest, &commit).unwrap();
@@ -8697,7 +8420,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "myrepo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("live");
         allocate(&rd, &dest, &commit).unwrap();
@@ -8723,7 +8446,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "myrepo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("live");
         allocate(&rd, &dest, &commit).unwrap();
@@ -8789,11 +8512,11 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "myrepo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         // Materialize a clone that we'll pretend a dead process owned.
         let dest = tmp.path().join("orphan");
-        clone_local(&template_dir(&rd), &dest).unwrap();
+        clone_local(&source_repo(&rd), &dest).unwrap();
         let dead = dead_pid();
         write_record_with_pid(&rd, &dest, &commit, dead);
 
@@ -8810,10 +8533,10 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "myrepo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         let dest = tmp.path().join("dirty-orphan");
-        clone_local(&template_dir(&rd), &dest).unwrap();
+        clone_local(&source_repo(&rd), &dest).unwrap();
 
         // Seed an uncommitted modification + an untracked file. A
         // plain `release` would refuse to reclaim this clone — the
@@ -8855,7 +8578,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "myrepo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         // Live allocation through the real API.
         let live = tmp.path().join("live");
@@ -8864,7 +8587,7 @@ mod tests {
         // Three hand-crafted dead orphans.
         for i in 0..3 {
             let dest = tmp.path().join(format!("orphan-{i}"));
-            clone_local(&template_dir(&rd), &dest).unwrap();
+            clone_local(&source_repo(&rd), &dest).unwrap();
             write_record_with_pid(&rd, &dest, &commit, dead_pid());
         }
 
@@ -8886,14 +8609,14 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "myrepo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         // Two dead orphans in sibling subtrees.
         let in_scope = tmp.path().join("scope-a/clone");
         let out_scope = tmp.path().join("scope-b/clone");
         for dest in [&in_scope, &out_scope] {
             std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            clone_local(&template_dir(&rd), dest).unwrap();
+            clone_local(&source_repo(&rd), dest).unwrap();
             write_record_with_pid(&rd, dest, &commit, dead_pid());
         }
         assert_eq!(count_records(&allocated_dir(&rd)), 2);
@@ -8929,7 +8652,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "myrepo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         // Hand-write a record whose `dest_path` doesn't exist on
         // disk — eg. an allocation whose owner crashed after clearing
@@ -9017,13 +8740,13 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = Arc::new(setup_repo(tmp.path(), "myrepo", &source));
-        let commit = Arc::new(head_commit(&template_dir(&rd)));
+        let commit = Arc::new(head_commit(&source_repo(&rd)));
 
         let n: u32 = 4;
         // Pre-seed N dead-owner orphans.
         for i in 0..n {
             let d = tmp.path().join(format!("orph-{i}"));
-            clone_local(&template_dir(&rd), &d).unwrap();
+            clone_local(&source_repo(&rd), &d).unwrap();
             write_record_with_pid(&rd, &d, commit.as_str(), dead_pid());
         }
 
@@ -9052,19 +8775,19 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "myrepo", &source);
-        let commit = head_commit(&template_dir(&rd));
+        let commit = head_commit(&source_repo(&rd));
 
         // Populate every piece of per-repo state.
         let dest = tmp.path().join("session");
         allocate(&rd, &dest, &commit).unwrap();
-        // Retain a commit so retained.git exists.
+        // Retain a commit into the mirror's retained refs.
         retain_commits(&dest, &rd, "ns", std::slice::from_ref(&commit)).unwrap();
         release(&dest, &rd).unwrap();
-        // After release we have: anchor, lock, retained.git, clones/0,
-        // and an empty allocated/.
+        // After release we have: anchor, lock, the mirror, clones/0, and an
+        // empty allocated/.
         assert!(rd.join("anchor").exists());
         assert!(rd.join("lock").exists());
-        assert!(rd.join("retained.git").exists());
+        assert!(source_repo(&rd).exists());
         assert!(clones_dir(&rd).join("0").exists());
         assert!(allocated_dir(&rd).exists());
 
@@ -9075,12 +8798,8 @@ mod tests {
         // Everything else still there.
         assert!(rd.join("anchor").exists(), "anchor must survive clean");
         assert!(rd.join("lock").exists(), "lock must survive clean");
-        assert!(
-            rd.join("retained.git").exists(),
-            "retained.git must survive clean"
-        );
         assert!(allocated_dir(&rd).exists(), "allocated/ must survive clean");
-        assert!(template_dir(&rd).exists(), "template must survive clean");
+        assert!(source_repo(&rd).exists(), "mirror must survive clean");
     }
 
     /// C5 regression: `allocate` must release the pool lock *before* its
@@ -9115,7 +8834,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
-        let template = template_dir(&rd);
+        let template = source_repo(&rd);
         // Pre-seed N recycled slots, each at the template's current HEAD.
         let n: usize = 4;
         for i in 0..n {
@@ -9344,7 +9063,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let branch = source_default_branch(&source);
 
         let dest = tmp.path().join("alloc");
@@ -9375,7 +9094,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&template_dir(&rd));
+        let base = head_commit(&source_repo(&rd));
         let branch = source_default_branch(&source);
         let repo = Pool::open(tmp.path()).repo("repo");
 
@@ -9432,7 +9151,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
-        let template = template_dir(&rd);
+        let template = source_repo(&rd);
 
         // A pack-objects hook that sleeps only when the served repo
         // carries the sentinel. `packObjectsHook` is honored solely from
@@ -9455,7 +9174,7 @@ mod tests {
         )
         .unwrap();
         // Arm the hook for *this* template only. A non-bare clone keeps
-        // its git dir under `template/.git`, which is the hook's cwd.
+        // its git dir under `<template>/.git`, which is the hook's cwd.
         let sentinel = template.join(".git").join("slow-fetch-sentinel");
         fs::write(&sentinel, b"").unwrap();
         // RAII guard: clear GIT_CONFIG_GLOBAL on scope exit, including on a
@@ -9596,7 +9315,7 @@ mod tests {
         // What a RecycledSlot claim means on disk: `take_free_slot`
         // has already renamed a slot out of `clones/` into `dest`.
         let dest = tmp.path().join("dest");
-        clone_local(&template_dir(&repo_dir), &dest).unwrap();
+        clone_local(&source_repo(&repo_dir), &dest).unwrap();
 
         // The second fault. `clones/` is where the slot must be put
         // back; a regular file there fails the restore's
@@ -9604,7 +9323,7 @@ mod tests {
         std::fs::write(clones_dir(&repo_dir), b"not a directory").unwrap();
 
         let err = materialize_allocation(
-            &template_dir(&repo_dir),
+            &source_repo(&repo_dir),
             &repo_dir,
             &dest,
             "8f2e0f2",

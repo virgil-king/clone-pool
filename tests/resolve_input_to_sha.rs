@@ -153,7 +153,7 @@ fn refname_with_up_to_date_local_ref_returns_origin_sha() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     let dest = tmp.path().join("clone-master");
     let clone = pool.allocate(&dest, "master").unwrap();
@@ -182,11 +182,11 @@ fn sha_input_already_in_template_no_fetch() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     // Snapshot the template's FETCH_HEAD state (file may or may not
     // exist after init; either way, capture the baseline).
-    let template = pool.template_path();
+    let template = pool.source_path();
     let fetch_head = template.join("FETCH_HEAD");
     let baseline_mtime = fetch_head.metadata().ok().and_then(|m| m.modified().ok());
     let baseline_size = fetch_head.metadata().ok().map(|m| m.len());
@@ -228,7 +228,7 @@ fn sha_input_in_bare_but_not_template_fetches_into_template() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     let sha_b = advance_bare_one_commit(&bare, &sha_a, "new\n");
     assert_ne!(sha_a, sha_b);
@@ -255,7 +255,7 @@ fn refname_matching_tag_resolves_to_tag_sha() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     // Create a lightweight tag pointing at sha-A on the bare.
     run_git(&bare, &["update-ref", "refs/tags/v1.0", &sha_a]);
@@ -280,7 +280,7 @@ fn refname_matching_annotated_tag_resolves_to_target_commit_sha() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     // Build an annotated tag in a working clone of the bare, then push.
     let work = tmp.path().join("tag-author");
@@ -314,7 +314,7 @@ fn nonexistent_refname_errors_cleanly() {
     let (bare, _sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     let dest = tmp.path().join("clone-bogus");
     let err = pool
@@ -338,7 +338,7 @@ fn nonexistent_sha_errors_cleanly() {
     let (bare, _sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     let bogus_sha = "0123456789abcdef0123456789abcdef01234567";
     let dest = tmp.path().join("clone-bogus-sha");
@@ -363,7 +363,7 @@ fn head_as_input_resolves_to_origin_head_sha() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     // Advance the bare's master (and therefore HEAD) so we can tell
     // the test isn't passing by accident on an unchanged bare.
@@ -393,7 +393,7 @@ fn concurrent_resolve_same_input_returns_same_sha() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     let sha_b = advance_bare_one_commit(&bare, &sha_a, "concurrent-master\n");
 
@@ -443,7 +443,7 @@ fn concurrent_resolve_different_inputs_no_interference() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     let sha_b = advance_bare_one_commit(&bare, &sha_a, "interleave\n");
     let pool = Arc::new(pool);
@@ -503,13 +503,13 @@ fn refname_input_with_dirty_local_state_in_template_succeeds() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     let sha_b = advance_bare_one_commit(&bare, &sha_a, "dirty\n");
 
     // Pollute the template with junk local refs that *could* fool a
     // local-only resolver into returning sha-A.
-    let template = pool.template_path();
+    let template = pool.source_path();
     // Stale junk branch at sha-A.
     run_git(&template, &["update-ref", "refs/heads/junk", &sha_a]);
     // Stale "remote tracking" ref at sha-A (mimicking a fetch that
@@ -556,7 +556,7 @@ fn fetch_does_not_write_FETCH_HEAD() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     // Advance the bare to sha_b so the resolver has to actually fetch
     // (otherwise it short-circuits on "already in template ODB" and
@@ -568,7 +568,7 @@ fn fetch_does_not_write_FETCH_HEAD() {
     // driving the resolver. The shallow clone done by init may have
     // produced a FETCH_HEAD; capture mtime + size so we can detect any
     // write the resolver performs.
-    let template = pool.template_path();
+    let template = pool.source_path();
     let fetch_head = template.join(".git").join("FETCH_HEAD");
     let existed_before = fetch_head.exists();
     let baseline_mtime = if existed_before {
@@ -640,7 +640,7 @@ fn unresolvable_input_is_terminal_not_retryable() {
     let (bare, _sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     let dest = tmp.path().join("clone-bad");
     let err = pool
@@ -673,7 +673,7 @@ fn unresolvable_input_is_terminal_through_a_recycled_slot() {
     let (bare, _sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    pool.init(bare.to_str().unwrap(), "master").unwrap();
 
     // Allocate and release once so `clones/` holds a recycled slot; the
     // next allocate then takes the RecycledSlot claim rather than
@@ -822,7 +822,7 @@ fn advance_bare_one_commit_on(
 /// and make any "the template does not have this object" test vacuous.
 fn pool_seeded_from(bare: &Path, pool_root: &Path) -> clone_pool::RepoPool {
     let pool = Pool::open(pool_root).repo("myrepo");
-    pool.init(&format!("file://{}", bare.display()), Some("master"))
+    pool.init(&format!("file://{}", bare.display()), "master")
         .unwrap();
     pool
 }
@@ -847,7 +847,7 @@ fn abbreviated_sha_reachable_from_a_non_default_branch_allocates() {
 
     // The template must genuinely lack the commit, or the test proves
     // nothing about resolution.
-    let template = pool.template_path();
+    let template = pool.source_path();
     assert!(
         Command::new("git")
             .args(["cat-file", "-e", &target_sha])
