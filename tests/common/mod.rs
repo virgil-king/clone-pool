@@ -252,11 +252,12 @@ impl Harness {
                 repo.ensure_branch(br).expect("ensure_branch");
             }
             // NB: intentionally no manual deepen/unshallow here. `ensure_branch`
-            // fetches branch tips at depth 1, so pool clones are shallow — and
-            // the fuzz suite deliberately drives the retain/push APIs against
-            // those shallow clones to prove they work with no client-side git
-            // surgery. (clone-pool handles this internally; see
-            // `receive.shallowUpdate` in `retain_commits`.)
+            // fetches branch tips at full depth against the mirror, so pool
+            // clones aren't shallow — this fixture does not exercise the
+            // retain/push APIs against a shallow-history clone. That's a
+            // coverage gap: a design that imports objects from a shallow
+            // source needs its own shallow fixture to prove it works with no
+            // client-side git surgery.
             assert!(repo.is_initialized(), "repo {name} should be initialized");
         }
 

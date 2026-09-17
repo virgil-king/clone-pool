@@ -565,11 +565,11 @@ fn fetch_does_not_write_FETCH_HEAD() {
     assert_ne!(sha_a, sha_b);
 
     // Snapshot the template's FETCH_HEAD state immediately before
-    // driving the resolver. The shallow clone done by init may have
+    // driving the resolver. The mirror build done by init may have
     // produced a FETCH_HEAD; capture mtime + size so we can detect any
     // write the resolver performs.
     let template = pool.source_path();
-    let fetch_head = template.join(".git").join("FETCH_HEAD");
+    let fetch_head = template.join("FETCH_HEAD");
     let existed_before = fetch_head.exists();
     let baseline_mtime = if existed_before {
         Some(std::fs::metadata(&fetch_head).unwrap().modified().unwrap())
