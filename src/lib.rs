@@ -726,9 +726,14 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
 /// Whether a ref under `prefix` in `dir` points directly at `sha`.
 ///
 /// Retention is recorded by a ref *at* the sha (see [`refname::wip_ref`] and
-/// [`refname::merged_ref`]), so this is the question retention can answer:
-/// it is a bounded ref lookup rather than a history walk over every ref, and
-/// its cost does not grow with the size of the retained-ref tree. `prefix`
+/// [`refname::merged_ref`]), so this is the question retention can answer.
+/// It lists every ref under `prefix` and compares each one's object name
+/// against `sha` rather than walking any ref's history, so its cost is
+/// proportional to the number of refs under `prefix` — not to the number of
+/// commits any of them reach. Use it only for a namespace that stays
+/// bounded (e.g. [`refname::WIP_PREFIX`], sized by live jobs); a namespace
+/// that grows without bound (e.g. [`refname::MERGED_PREFIX`], which never
+/// prunes) needs the exact-name lookup [`ref_exists_at`] instead. `prefix`
 /// is matched by `for-each-ref` as a literal ref-path prefix (a trailing
 /// slash means "everything under this namespace").
 ///
@@ -751,6 +756,37 @@ fn ref_exists_for(dir: &Path, sha: &str, prefix: &str) -> io::Result<bool> {
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .any(|l| l.trim() == sha))
+}
+
+/// Whether `refname` — a fully-specified ref path, such as one built by
+/// [`refname::merged_ref`] or [`refname::wip_ref`] — exists in `dir`.
+///
+/// Unlike [`ref_exists_for`], this names the one ref it is asking about
+/// instead of listing a namespace: a direct lookup whose cost does not grow
+/// with the number of refs anywhere in `dir`, so it is the right primitive
+/// for an unbounded namespace like the merged ledger.
+///
+/// `git rev-parse --verify --quiet` exits `1` for "no such ref" — the same
+/// exit-code convention [`has_commit`] relies on for `git cat-file -e` — so
+/// that is reported as a clean `Ok(false)`, not an error. Any other exit
+/// (bad repo config, an unreadable repo, a killed subprocess) is `Err`,
+/// because "we could not tell" must stay distinguishable from "it is gone".
+fn ref_exists_at(dir: &Path, refname: &str) -> io::Result<bool> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", refname])
+        .current_dir(dir)
+        .output()?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    if output.status.code() == Some(1) {
+        return Ok(false);
+    }
+    Err(io::Error::other(format!(
+        "git rev-parse --verify {refname} in {dir:?} failed: status={:?} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
 }
 
 /// Resolve a ref (branch name, tag, `HEAD`, full or abbreviated SHA,
@@ -4258,6 +4294,13 @@ impl RepoPool {
     /// sha is not guaranteed to resolve it; treat it as permanently
     /// unavailable (non-retryable), not a transient transport error.
     ///
+    /// The ledger check is a direct lookup on `sha`'s own ledger ref name
+    /// ([`ref_exists_at`]) — the merged namespace never prunes, so its cost
+    /// must not grow with how much has ever been merged. The WIP check
+    /// still lists every ref under [`refname::WIP_PREFIX`] ([`ref_exists_for`]):
+    /// `sha`'s namespace isn't known here, and that namespace scan is
+    /// bounded by the pool's live jobs rather than by history.
+    ///
     /// # Errors
     ///
     /// Returns `Err` when the retention ledger cannot be queried — a
@@ -4268,10 +4311,11 @@ impl RepoPool {
         if !source.exists() {
             return Ok(Reachable::NotHeld);
         }
-        for prefix in [refname::MERGED_PREFIX, refname::WIP_PREFIX] {
-            if ref_exists_for(&source, sha.as_str(), prefix)? {
-                return Ok(Reachable::Held);
-            }
+        if ref_exists_at(&source, &refname::merged_ref(sha.as_str()))? {
+            return Ok(Reachable::Held);
+        }
+        if ref_exists_for(&source, sha.as_str(), refname::WIP_PREFIX)? {
+            return Ok(Reachable::Held);
         }
         Ok(Reachable::NotHeld)
     }
@@ -4441,11 +4485,16 @@ impl RepoPool {
         has_commit(&retain_repo, commit.as_str()).map_err(CloneError::from)
     }
 
-    /// Whether a ref under `namespace`'s encoded prefix (see
-    /// [`refname::wip_prefix`]) in this pool's retain target points
-    /// directly at `sha`. Pure read; takes no locks; creates no refs;
-    /// mutates nothing. Returns `Ok(false)` if the retain target does not
-    /// exist, or if no ref in that namespace points at `sha`.
+    /// Whether the ref anchoring `sha` under `namespace` (see
+    /// [`refname::wip_ref`]) exists in this pool's retain target. Pure
+    /// read; takes no locks; creates no refs; mutates nothing. Returns
+    /// `Ok(false)` if the retain target does not exist, or if `namespace`
+    /// holds no ref at `sha`.
+    ///
+    /// Both `namespace` and `sha` are known here, so this is a direct
+    /// lookup on the one ref name that combination would anchor
+    /// ([`ref_exists_at`]) rather than a listing — its cost does not grow
+    /// with the number of refs `namespace` holds.
     ///
     /// Distinct from [`Self::retain_has_commit`], which reports bare object
     /// presence anywhere in the retain target regardless of which namespace
@@ -4462,8 +4511,8 @@ impl RepoPool {
         if !retain_repo.exists() {
             return Ok(false);
         }
-        let prefix = refname::wip_prefix(namespace)?;
-        ref_exists_for(&retain_repo, sha.as_str(), &prefix).map_err(CloneError::from)
+        let refname = refname::wip_ref(namespace, sha.as_str())?;
+        ref_exists_at(&retain_repo, &refname).map_err(CloneError::from)
     }
 
     /// GitHub-style pre-merge check: snapshot upstream's current SHA for
@@ -7218,6 +7267,54 @@ mod tests {
         // An object entirely absent from the repo is `false`, not an error.
         let absent = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         assert!(!ref_exists_for(&retain, absent, &proj).unwrap());
+    }
+
+    /// `ref_exists_at` (the primitive behind the merged-ledger half of
+    /// `RepoPool::reachable` and the whole of
+    /// `RepoPool::retain_reachable_in_namespace`) is a direct lookup on one
+    /// known ref name, not a listing over a namespace: present, absent, and
+    /// probe-failure are each a distinct, independently-testable outcome —
+    /// the same three-way split `ref_exists_for` makes, pinned here for the
+    /// exact-lookup mechanism specifically since it is a different git
+    /// command (`rev-parse --verify --quiet`, not `for-each-ref`).
+    #[test]
+    fn ref_exists_at_distinguishes_present_absent_and_probe_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let clone = tmp.path().join("clone");
+        clone_local(&source, &clone).unwrap();
+        let sha = head_commit(&clone);
+        let rd = init_mirror(tmp.path(), "pool", &source);
+        // Copies the object into the retain repo without writing a merged-
+        // ledger ref, so the ledger ref below starts genuinely absent.
+        retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&sha)).unwrap();
+
+        let retain = source_repo(&rd);
+        let merged = refname::merged_ref(sha.as_str());
+
+        // Absent: the object is present in the repo, but no ledger ref
+        // names it yet. A clean `false`, not an error.
+        assert!(
+            !ref_exists_at(&retain, &merged).unwrap(),
+            "no ledger ref yet -> false"
+        );
+
+        // Present: write the ledger ref directly (the write phase of
+        // `record_merged`, without its fetch-if-absent phase — the object
+        // is already here).
+        reftxn::set_ref(&retain, &merged, sha.as_str()).unwrap();
+        assert!(
+            ref_exists_at(&retain, &merged).unwrap(),
+            "ledger ref written -> true"
+        );
+
+        // Probe failure: `rev-parse` cannot even run in this repo, and that
+        // must not collapse to either verdict.
+        fs::write(retain.join("config"), "[core\nbroken").unwrap();
+        assert!(
+            ref_exists_at(&retain, &merged).is_err(),
+            "a broken repo config must surface as an error, not a verdict"
+        );
     }
 
     /// `retain_commits` must mean "ensure THIS namespace anchors the sha", not
