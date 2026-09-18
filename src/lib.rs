@@ -703,9 +703,10 @@ fn ref_reachable(dir: &Path, commit: &str) -> io::Result<bool> {
 }
 
 /// Whether any ref under `prefix` in `dir` reaches `commit`. Like
-/// [`ref_reachable`], but restricted to a single ref namespace (e.g.
-/// `refs/retained/<ns>/`) rather than every ref in the repo — a caller can
-/// thus ask "is this object held *by that namespace specifically*" instead of
+/// [`ref_reachable`], but restricted to a single ref namespace (e.g. the
+/// encoded prefix [`refname::wip_prefix`] builds for a caller namespace)
+/// rather than every ref in the repo — a caller can thus ask "is this
+/// object held *by that namespace specifically*" instead of
 /// "is it held anywhere". `prefix` is matched by `for-each-ref` as a literal
 /// ref-path prefix (a trailing slash means "everything under this namespace").
 ///
@@ -3145,6 +3146,13 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
     if !retain_repo.exists() {
         return Ok(());
     }
+
+    // Serialize against concurrent retain_commits / drop_retained_refs so
+    // the enumerate-then-delete pass can't race a concurrent ref add: the
+    // delete transaction is atomic over the refs it's given, but it can't
+    // know about a ref added to this namespace after for-each-ref already
+    // ran, so without the lock that ref would survive the drop.
+    let _lock = PoolLock::acquire_retain(repo_dir)?;
 
     let out = Command::new("git")
         .args(["for-each-ref", "--format=%(refname)", &prefix])
@@ -7646,8 +7654,8 @@ mod tests {
         );
     }
 
-    /// Verify that `drop_retained_refs` removes all refs under
-    /// `refs/retained/<namespace>/` and leaves other namespaces intact.
+    /// Verify that `drop_retained_refs` removes all refs under a
+    /// namespace's encoded prefix and leaves other namespaces intact.
     #[test]
     fn drop_retained_refs_removes_namespace_refs() {
         let tmp = tempfile::TempDir::new().unwrap();
