@@ -2125,16 +2125,25 @@ fn try_fetch_retain_only_commit_into(
         );
         return Ok(false);
     }
+    // `commit` may be an abbreviation — `has_commit`'s `cat-file -e` resolves
+    // those against the whole object database, but `git fetch`'s "want" line
+    // requires a *complete* object id (a fetch by abbreviation fails outright
+    // with "couldn't find remote ref"). Resolve to the full sha the retain
+    // repo already has before fetching; the caller then resets `dest` to the
+    // original (possibly abbreviated) `commit`, which resolves fine locally
+    // once the object has landed.
+    let full_sha = canonicalize_commit(&retain_repo, commit)?;
     let retain_repo_str = retain_repo
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path"))?;
     debug!(
         target: "clone_pool::retain_fetch",
         commit = %commit,
+        full_sha = %full_sha,
         retain_repo = %retain_repo.display(),
         "try_fetch_retain_only: fetching commit from retain into dest"
     );
-    if let Err(e) = run_git(dest, &["fetch", "--no-tags", retain_repo_str, commit]) {
+    if let Err(e) = run_git(dest, &["fetch", "--no-tags", retain_repo_str, &full_sha]) {
         warn!(
             target: "clone_pool::retain_fetch",
             commit = %commit,
@@ -2260,21 +2269,24 @@ fn materialize_allocation(
                 // probe failure (e.g. a non-existent object name)
                 // must not abort the whole allocate.
                 //
-                // Only attempted for a full object id. The retain repo
-                // is the pool's mirror, so it always resolves a valid
-                // branch name too (to whatever local tip it last landed)
-                // — taking the fast path on a refname would check out
-                // that stale local tip instead of asking origin for the
+                // Only attempted for a full or abbreviated object id, never
+                // a refname. The retain repo is the pool's mirror, so a
+                // refname always resolves there too (to whatever local tip
+                // it last landed) — taking the fast path on one would check
+                // out that stale local tip instead of asking origin for the
                 // branch's current one, silently reintroducing the
                 // staleness `resolve_input_to_sha` exists to prevent.
                 // Retain-only commits are themselves always addressed by
-                // sha (they never reach a branch tip), so this excludes
-                // no real retain hit.
-                let retain_probe = if is_full_object_id(base_commit) {
-                    try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)
-                } else {
-                    Ok(false)
-                };
+                // sha (they never reach a branch tip), so this excludes no
+                // real retain hit — including an abbreviated one, which
+                // `try_fetch_retain_only_commit_into` resolves to a full sha
+                // itself before fetching.
+                let retain_probe =
+                    if is_full_object_id(base_commit) || is_abbreviated_object_id(base_commit) {
+                        try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)
+                    } else {
+                        Ok(false)
+                    };
                 match retain_probe {
                     Ok(true) => {
                         info!(
@@ -2408,13 +2420,15 @@ fn materialize_allocation(
             // logged and treated as "fall through", not as a fatal env
             // error.
             //
-            // Only attempted for a full object id, for the same reason
-            // as the RecycledSlot arm: the retain repo is the pool's
-            // mirror, so a refname always resolves there too (to
+            // Only attempted for a full or abbreviated object id, for the
+            // same reason as the RecycledSlot arm: the retain repo is the
+            // pool's mirror, so a refname always resolves there too (to
             // whatever local tip it last landed), and taking the fast
             // path on it would check out that stale local tip instead
             // of asking origin for the branch's current one.
-            let retain_hit = is_full_object_id(base_commit)
+            let looks_like_sha =
+                is_full_object_id(base_commit) || is_abbreviated_object_id(base_commit);
+            let retain_hit = looks_like_sha
                 && retain_repo.exists()
                 && match has_commit(&retain_repo, base_commit) {
                     Ok(hit) => hit,
@@ -2439,6 +2453,15 @@ fn materialize_allocation(
                 let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
                 })?;
+                // `base_commit` may be an abbreviation — `has_commit` above
+                // resolves those against the whole object database, but
+                // `git fetch`'s "want" line requires a *complete* object id
+                // (a fetch by abbreviation fails outright with "couldn't
+                // find remote ref"). Resolve to the full sha the retain
+                // repo already has before fetching; `reset_to` below still
+                // uses the original `base_commit`, which resolves fine
+                // locally in `dest` once the object has landed.
+                let full_sha = canonicalize_commit(&retain_repo, base_commit)?;
                 // Fetch only the requested SHA's reachable objects from
                 // the bare retain repo. A wildcard refspec like
                 // `+refs/retained/*:refs/retained/*` would also pull
@@ -2451,7 +2474,7 @@ fn materialize_allocation(
                 // repo is a local bare git repo, so SHA-direct fetches
                 // always work (no `uploadpack.allowAnySHA1InWant`
                 // needed for local-path remotes).
-                run_git(dest, &["fetch", "--no-tags", retain_repo_str, base_commit])?;
+                run_git(dest, &["fetch", "--no-tags", retain_repo_str, &full_sha])?;
                 return reset_to(dest, base_commit).map_err(Into::into);
             }
             // No recycled clones and no retain repo hit — clone fresh

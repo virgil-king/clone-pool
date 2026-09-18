@@ -230,3 +230,107 @@ fn allocate_succeeds_for_retain_only_commit_via_recycled_slot() {
     drop(clone);
     drop(retain_src);
 }
+
+/// The retain-fast-path's own `git fetch` requires a *complete* object id
+/// (a fetch by abbreviation fails with "couldn't find remote ref"), so
+/// gating the fast path on "is this a sha at all" is not enough by
+/// itself — the fetch step must also resolve an abbreviation to its full
+/// sha before fetching. This covers both `materialize_allocation` arms
+/// (`RecycledSlot` via a recycled slot, `FreshClone` via a second,
+/// independent pool with no recycled slots) with an *abbreviated*
+/// retain-only sha, mirroring
+/// `allocate_succeeds_for_retain_only_commit_via_recycled_slot` above.
+#[test]
+fn allocate_succeeds_for_abbreviated_retain_only_commit() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), "master")
+        .expect("template init must succeed");
+
+    // Author a retain-only commit and push it under an abbreviation-only
+    // reach: `sha_c` itself is never used as the allocate input below.
+    let retain_src_dest = tmp.path().join("retain-src");
+    let retain_src = pool
+        .allocate(&retain_src_dest, &sha_a)
+        .expect("allocate(retain-src) must succeed");
+    run_git(
+        &retain_src_dest,
+        &["config", "user.email", "test@example.com"],
+    );
+    run_git(&retain_src_dest, &["config", "user.name", "Test"]);
+    std::fs::write(retain_src_dest.join("RETAIN_ONLY.txt"), "retain-only\n").unwrap();
+    run_git(&retain_src_dest, &["add", "RETAIN_ONLY.txt"]);
+    run_git(&retain_src_dest, &["commit", "-m", "retain-only commit C"]);
+    let sha_c = git_stdout(&retain_src_dest, &["rev-parse", "HEAD"]);
+    let abbrev_c = &sha_c[..8];
+    pool.retain_commits(&retain_src, "test-ns", &[Sha::new(sha_c.clone())])
+        .expect("retain_commits must succeed");
+
+    // RecycledSlot arm: a released sha-A slot exists, so allocate with
+    // the abbreviation lands in the RecycledSlot finishing pass.
+    let to_recycle_dest = tmp.path().join("to-recycle");
+    let to_recycle = pool
+        .allocate(&to_recycle_dest, &sha_a)
+        .expect("allocate(to-recycle) must succeed");
+    to_recycle.release().expect("release must succeed");
+
+    let recycled_dest = tmp.path().join("clone-c-recycled");
+    let recycled_clone = pool.allocate(&recycled_dest, abbrev_c).expect(
+        "allocate(dest, abbreviated sha-C) must succeed on the RecycledSlot \
+         path; a failure here means the retain fetch can't handle an \
+         abbreviation",
+    );
+    assert_eq!(
+        git_stdout(&recycled_dest, &["rev-parse", "HEAD"]),
+        sha_c,
+        "RecycledSlot clone must be checked out at the full sha-C"
+    );
+    drop(recycled_clone);
+
+    // FreshClone arm: a second, independent pool with no recycled slots,
+    // seeded with the same retain-only commit.
+    let pool_root_2 = tmp.path().join("pool2");
+    let pool2 = Pool::open(&pool_root_2).repo("myrepo");
+    pool2
+        .init(bare.to_str().unwrap(), "master")
+        .expect("template init must succeed");
+    let retain_src_2_dest = tmp.path().join("retain-src-2");
+    let retain_src_2 = pool2
+        .allocate(&retain_src_2_dest, &sha_a)
+        .expect("allocate(retain-src-2) must succeed");
+    run_git(
+        &retain_src_2_dest,
+        &["config", "user.email", "test@example.com"],
+    );
+    run_git(&retain_src_2_dest, &["config", "user.name", "Test"]);
+    std::fs::write(retain_src_2_dest.join("RETAIN_ONLY.txt"), "retain-only\n").unwrap();
+    run_git(&retain_src_2_dest, &["add", "RETAIN_ONLY.txt"]);
+    run_git(
+        &retain_src_2_dest,
+        &["commit", "-m", "retain-only commit C"],
+    );
+    let sha_c_2 = git_stdout(&retain_src_2_dest, &["rev-parse", "HEAD"]);
+    assert_eq!(sha_c_2, sha_c, "identical content must reproduce sha-C");
+    pool2
+        .retain_commits(&retain_src_2, "test-ns", &[Sha::new(sha_c_2)])
+        .expect("retain_commits must succeed");
+
+    // No release on pool2 — clones/ is empty, so this is the FreshClone arm.
+    let fresh_dest = tmp.path().join("clone-c-fresh");
+    let fresh_clone = pool2.allocate(&fresh_dest, abbrev_c).expect(
+        "allocate(dest, abbreviated sha-C) must succeed on the FreshClone \
+         path; a failure here means the retain fetch can't handle an \
+         abbreviation",
+    );
+    assert_eq!(
+        git_stdout(&fresh_dest, &["rev-parse", "HEAD"]),
+        sha_c,
+        "FreshClone clone must be checked out at the full sha-C"
+    );
+
+    drop(fresh_clone);
+    drop(retain_src_2);
+    drop(retain_src);
+}
