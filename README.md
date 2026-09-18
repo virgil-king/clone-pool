@@ -94,8 +94,8 @@ for contracts):
 - `read_worktree(branch, owner_key)` — build/refresh a detached read-view
   worktree off the mirror; `remove_read_view` / `prune_read_views` release
   one and reclaim stale ones.
-- `reachable(sha)` — classify a sha as durably held (reachable from some
-  ref) vs not, so a reader can tell recorded work from a permanent miss.
+- `reachable(sha)` — classify a sha as durably held (a ref points directly
+  at it) vs not, so a reader can tell recorded work from a permanent miss.
 
 ## Quickstart
 

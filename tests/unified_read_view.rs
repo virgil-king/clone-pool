@@ -666,3 +666,21 @@ fn retain_commits_is_a_no_op_for_an_undeepenable_source_when_already_retained() 
         "the undeepenable source must not have been touched"
     );
 }
+
+/// A probe that cannot run at all must surface as an error, not collapse
+/// into `NotHeld`: that verdict is indistinguishable from a permanent miss
+/// to a caller deciding whether work was lost.
+#[test]
+fn a_failed_probe_is_an_error_not_a_verdict_of_not_held() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let up = upstream.to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    let base = repo.init(up, "main").unwrap();
+    repo.record_merged(&base).unwrap();
+    assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
+
+    // Corrupt the mirror's config so git cannot run there at all.
+    std::fs::write(repo.source_path().join("config"), "[core\nbroken").unwrap();
+    assert!(repo.reachable(&base).is_err(), "probe failure must surface");
+}

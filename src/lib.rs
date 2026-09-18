@@ -723,58 +723,34 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
     Err(err)
 }
 
-/// Whether any ref in `dir` reaches `commit` — i.e. `commit` is contained in
-/// some ref's history (a branch/tracking tip, a `refs/retained/**` anchor, or
-/// the merged ledger). Unlike [`has_commit`] (bare object presence), a `true`
-/// result proves the object is durably held: a GC would preserve it and a read
-/// view rooted in `dir` can `git show` it. A dangling object reachable from no
-/// ref returns `false`.
+/// Whether a ref under `prefix` in `dir` points directly at `sha`.
 ///
-/// `git for-each-ref --contains` exits non-zero on an object that is entirely
-/// absent; that is reported as `false` (not held), not an error.
-fn ref_reachable(dir: &Path, commit: &str) -> io::Result<bool> {
+/// Retention is recorded by a ref *at* the sha (see [`refname::wip_ref`] and
+/// [`refname::merged_ref`]), so this is the question retention can answer:
+/// it is a bounded ref lookup rather than a history walk over every ref, and
+/// its cost does not grow with the size of the retained-ref tree. `prefix`
+/// is matched by `for-each-ref` as a literal ref-path prefix (a trailing
+/// slash means "everything under this namespace").
+///
+/// Only a clean miss is `Ok(false)`. A probe that could not run — bad repo
+/// config, an unreadable repo, a killed subprocess — returns `Err`, because
+/// "we could not tell" must stay distinguishable from "it is gone": a
+/// caller deciding whether work was lost needs to tell a permanent miss
+/// from a retry.
+fn ref_exists_for(dir: &Path, sha: &str, prefix: &str) -> io::Result<bool> {
     let output = Command::new("git")
-        .args([
-            "for-each-ref",
-            "--contains",
-            commit,
-            "--count=1",
-            "--format=%(refname)",
-        ])
+        .args(["for-each-ref", "--format=%(objectname)", prefix])
         .current_dir(dir)
         .output()?;
     if !output.status.success() {
-        return Ok(false);
+        return Err(io::Error::other(format!(
+            "git for-each-ref {prefix} in {dir:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
-    Ok(!output.stdout.is_empty())
-}
-
-/// Whether any ref under `prefix` in `dir` reaches `commit`. Like
-/// [`ref_reachable`], but restricted to a single ref namespace (e.g. the
-/// encoded prefix [`refname::wip_prefix`] builds for a caller namespace)
-/// rather than every ref in the repo — a caller can thus ask "is this
-/// object held *by that namespace specifically*" instead of
-/// "is it held anywhere". `prefix` is matched by `for-each-ref` as a literal
-/// ref-path prefix (a trailing slash means "everything under this namespace").
-///
-/// `git for-each-ref --contains` exits non-zero on an object entirely absent
-/// from the repo; that is reported as `false` (not held), not an error.
-fn ref_reachable_under(dir: &Path, commit: &str, prefix: &str) -> io::Result<bool> {
-    let output = Command::new("git")
-        .args([
-            "for-each-ref",
-            "--contains",
-            commit,
-            "--count=1",
-            "--format=%(refname)",
-            prefix,
-        ])
-        .current_dir(dir)
-        .output()?;
-    if !output.status.success() {
-        return Ok(false);
-    }
-    Ok(!output.stdout.is_empty())
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|l| l.trim() == sha))
 }
 
 /// Resolve a ref (branch name, tag, `HEAD`, full or abbreviated SHA,
@@ -3947,15 +3923,16 @@ pub struct RepoPool {
 /// the spirit of curia's `dispatch_invariant::assert_shas_reachable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reachable {
-    /// Some ref in the pool anchors the object — a branch/tracking tip, a
-    /// `refs/retained/merged/<sha>` ledger entry, or a live retained WIP
-    /// artifact — so it is durably held: `git show <sha>` in a read
-    /// worktree succeeds and a GC preserves it.
+    /// A ref in the pool points directly at the object — a
+    /// `refs/retained/merged/<sha>` ledger entry or a live retained WIP
+    /// anchor — so it is durably held: `git show <sha>` in a read worktree
+    /// succeeds and a GC preserves it.
     Held,
-    /// No ref in the pool reaches the object: it is absent, or a dangling
-    /// object a GC could prune (e.g. its only retained namespace was
-    /// dropped). A read view naming it is not guaranteed to resolve it —
-    /// treat it as permanently unavailable, not a retryable transport
+    /// No ref in the pool points at the object: it is absent, only an
+    /// ancestor of a retained ref rather than a retained sha itself, or a
+    /// dangling object a GC could prune (e.g. its only retained namespace
+    /// was dropped). A read view naming it is not guaranteed to resolve
+    /// it — treat it as permanently unavailable, not a retryable transport
     /// error.
     NotHeld,
 }
@@ -4269,22 +4246,32 @@ impl RepoPool {
         retain_borrowed(&self.root, namespace, sha.as_str())
     }
 
-    /// Classify whether `sha` is durably readable from this pool's read
-    /// view (G10). [`Reachable::Held`] means some ref in the pool anchors
-    /// the object — a branch/tracking tip, a `refs/retained/merged/<sha>`
-    /// ledger entry, or a live retained WIP artifact — so a read worktree
-    /// can `git show` it and a GC preserves it. It checks durable
-    /// *ref-reachability*, not bare object presence: a dangling object no
-    /// ref anchors (e.g. one whose only retained namespace was dropped, or
-    /// one fetched before its ledger ref was written) is
-    /// [`Reachable::NotHeld`] because a GC could prune it. Takes no locks
-    /// and mutates nothing. `NotHeld` means a read view naming the sha is
-    /// not guaranteed to resolve it; treat it as permanently unavailable
-    /// (non-retryable), not a transient transport error.
+    /// Classify whether `sha` is durably retained in this pool. Consults
+    /// the retention ledger (G10): [`Reachable::Held`] means a
+    /// `refs/retained/merged/<sha>` ledger entry or a retained WIP anchor
+    /// points directly at the sha, so a read worktree can `git show` it and
+    /// a GC preserves it. It checks exact retention, not bare object
+    /// presence or ancestry: a sha that is merely an ancestor of a retained
+    /// ref, or a dangling object no ref anchors (e.g. one whose only
+    /// retained namespace was dropped), is [`Reachable::NotHeld`]. Takes no
+    /// locks and mutates nothing. `NotHeld` means a read view naming the
+    /// sha is not guaranteed to resolve it; treat it as permanently
+    /// unavailable (non-retryable), not a transient transport error.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when the retention ledger cannot be queried — a
+    /// malformed repo config, a permissions problem, a killed subprocess —
+    /// so a caller can distinguish "could not tell" from "confirmed gone".
     pub fn reachable(&self, sha: &Sha) -> Result<Reachable, CloneError> {
         let source = source_repo(&self.root);
-        if source.exists() && ref_reachable(&source, sha.as_str())? {
-            return Ok(Reachable::Held);
+        if !source.exists() {
+            return Ok(Reachable::NotHeld);
+        }
+        for prefix in [refname::MERGED_PREFIX, refname::WIP_PREFIX] {
+            if ref_exists_for(&source, sha.as_str(), prefix)? {
+                return Ok(Reachable::Held);
+            }
         }
         Ok(Reachable::NotHeld)
     }
@@ -4454,11 +4441,11 @@ impl RepoPool {
         has_commit(&retain_repo, commit.as_str()).map_err(CloneError::from)
     }
 
-    /// Whether `sha` is reachable from some retained ref under `namespace`'s
-    /// encoded prefix (see [`refname::wip_prefix`]) in this pool's retain
-    /// target. Pure read; takes no locks; creates no refs; mutates nothing.
-    /// Returns `Ok(false)` if the retain target does not exist, or if no
-    /// ref in that namespace contains `sha`.
+    /// Whether a ref under `namespace`'s encoded prefix (see
+    /// [`refname::wip_prefix`]) in this pool's retain target points
+    /// directly at `sha`. Pure read; takes no locks; creates no refs;
+    /// mutates nothing. Returns `Ok(false)` if the retain target does not
+    /// exist, or if no ref in that namespace points at `sha`.
     ///
     /// Distinct from [`Self::retain_has_commit`], which reports bare object
     /// presence anywhere in the retain target regardless of which namespace
@@ -4476,7 +4463,7 @@ impl RepoPool {
             return Ok(false);
         }
         let prefix = refname::wip_prefix(namespace)?;
-        ref_reachable_under(&retain_repo, sha.as_str(), &prefix).map_err(CloneError::from)
+        ref_exists_for(&retain_repo, sha.as_str(), &prefix).map_err(CloneError::from)
     }
 
     /// GitHub-style pre-merge check: snapshot upstream's current SHA for
@@ -7181,14 +7168,14 @@ mod tests {
         );
     }
 
-    /// `ref_reachable_under` (the primitive behind
+    /// `ref_exists_for` (the primitive behind
     /// `RepoPool::retain_reachable_in_namespace`) answers "held *by this
     /// namespace*", not "present anywhere": a sha retained under `proj` is
-    /// reachable under `proj`'s encoded prefix but not under a sibling
+    /// found under `proj`'s encoded prefix but not under a sibling
     /// namespace, the trailing-slash prefix does not leak across the
     /// `proj`/`proj2` boundary, and an object absent from the repo is `false`.
     #[test]
-    fn ref_reachable_under_is_namespace_scoped() {
+    fn ref_exists_for_is_namespace_scoped() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
         let rd = init_mirror(tmp.path(), "pool", &source);
@@ -7221,16 +7208,16 @@ mod tests {
         let other = refname::wip_prefix("other").unwrap();
 
         // Held by its own namespace.
-        assert!(ref_reachable_under(&retain, sha_a.as_str(), &proj).unwrap());
+        assert!(ref_exists_for(&retain, sha_a.as_str(), &proj).unwrap());
         // Present in the repo, but not under a sibling namespace.
-        assert!(!ref_reachable_under(&retain, sha_a.as_str(), &other).unwrap());
+        assert!(!ref_exists_for(&retain, sha_a.as_str(), &other).unwrap());
         // The trailing-slash prefix must not let `proj/` match a `proj2/` ref:
         // sha_b lives only under proj2 and must read as unheld by proj.
-        assert!(ref_reachable_under(&retain, sha_b.as_str(), &proj2).unwrap());
-        assert!(!ref_reachable_under(&retain, sha_b.as_str(), &proj).unwrap());
+        assert!(ref_exists_for(&retain, sha_b.as_str(), &proj2).unwrap());
+        assert!(!ref_exists_for(&retain, sha_b.as_str(), &proj).unwrap());
         // An object entirely absent from the repo is `false`, not an error.
         let absent = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-        assert!(!ref_reachable_under(&retain, absent, &proj).unwrap());
+        assert!(!ref_exists_for(&retain, absent, &proj).unwrap());
     }
 
     /// `retain_commits` must mean "ensure THIS namespace anchors the sha", not
@@ -7261,14 +7248,14 @@ mod tests {
         let retain = source_repo(&rd);
         let proj_b = refname::wip_prefix("proj-b").unwrap();
         assert!(
-            ref_reachable_under(&retain, sha.as_str(), &proj_b).unwrap(),
+            ref_exists_for(&retain, sha.as_str(), &proj_b).unwrap(),
             "the second owner must hold its own anchor for an already-present sha"
         );
 
         // A's teardown must not reclaim B's commit.
         drop_retained_refs(&rd, "proj-a").unwrap();
         assert!(
-            ref_reachable_under(&retain, sha.as_str(), &proj_b).unwrap(),
+            ref_exists_for(&retain, sha.as_str(), &proj_b).unwrap(),
             "dropping the first owner's namespace must leave the second owner's anchor"
         );
     }
