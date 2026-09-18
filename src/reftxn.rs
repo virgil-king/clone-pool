@@ -38,7 +38,10 @@ fn run_txn(dir: &Path, stdin: String) -> io::Result<Result<(), String>> {
 ///
 /// `Ok(true)` when the ref now reads `sha` — whether this call created it
 /// or it already pointed there. `Ok(false)` when another writer holds it
-/// at a different value; the caller re-reads rather than overwriting.
+/// at a different value; the caller re-reads the winner rather than
+/// overwriting. `Err` when the transaction fails for any other reason
+/// (lock contention, a malformed value, ...) — there is no winning value
+/// to re-read, so this is never reported as a conflict.
 pub(crate) fn create_ref(dir: &Path, refname: &str, sha: &str) -> io::Result<bool> {
     // Zero old-value means "must not exist"; git rejects the transaction
     // if it does, which is the compare-and-swap.
@@ -46,9 +49,7 @@ pub(crate) fn create_ref(dir: &Path, refname: &str, sha: &str) -> io::Result<boo
     let stdin = format!("update {refname}\0{sha}\0{zero}\0");
     match run_txn(dir, stdin)? {
         Ok(()) => Ok(true),
-        Err(_) => {
-            // Already exists: held at our value is success, anything else
-            // is a genuine conflict.
+        Err(stderr) => {
             let out = Command::new("git")
                 .args([
                     "rev-parse",
@@ -58,6 +59,17 @@ pub(crate) fn create_ref(dir: &Path, refname: &str, sha: &str) -> io::Result<boo
                 ])
                 .current_dir(dir)
                 .output()?;
+            if !out.status.success() {
+                // The ref does not exist, so the transaction did not fail
+                // because of a value conflict — there is nothing to
+                // re-read, so surface the real failure instead of
+                // reporting a conflict that never happened.
+                return Err(io::Error::other(format!(
+                    "create {refname} -> {sha} failed: {stderr}"
+                )));
+            }
+            // The ref exists: held at our value is success, anything else
+            // is a genuine conflict.
             let current = String::from_utf8_lossy(&out.stdout).trim().to_string();
             Ok(current == sha)
         }
@@ -142,6 +154,33 @@ mod tests {
             !create_ref(&repo, "refs/t/x", &b).unwrap(),
             "conflicting value refused"
         );
+    }
+
+    #[test]
+    fn create_ref_surfaces_a_transient_failure_rather_than_a_false_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = bare(tmp.path());
+        let a = blob(&repo, "a");
+
+        // Block the ref's lock before the ref exists at all: the create
+        // transaction fails, but there is no winning value to read back,
+        // so this must surface as an error rather than `Ok(false)` (which
+        // would misreport a conflict that never happened).
+        std::fs::create_dir_all(repo.join("refs/t")).unwrap();
+        std::fs::write(repo.join("refs/t/y.lock"), b"").unwrap();
+        let err = create_ref(&repo, "refs/t/y", &a).unwrap_err();
+        assert!(
+            format!("{err}").contains("refs/t/y"),
+            "names the blocked ref: {err}"
+        );
+
+        std::fs::remove_file(repo.join("refs/t/y.lock")).unwrap();
+        let out = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "refs/t/y"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the blocked ref was never created");
     }
 
     #[test]
