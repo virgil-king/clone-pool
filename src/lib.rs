@@ -72,6 +72,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+// Ref-path construction for retention namespaces (`refs/retained/...`).
+// Nothing in the crate calls it yet, so dead-code warnings are suppressed.
+#[allow(dead_code)]
+mod refname;
+
 /// Recycled-slot directory: `<repo_dir>/clones/`. Numbered slots (0, 1, ...).
 fn clones_dir(repo_dir: &Path) -> PathBuf {
     repo_dir.join("clones")
