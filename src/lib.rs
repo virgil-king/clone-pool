@@ -77,6 +77,11 @@ use tracing::{debug, info, warn};
 #[allow(dead_code)]
 mod refname;
 
+// Ref mutations applied as `update-ref --stdin` transactions. Nothing in
+// the crate calls it yet, so dead-code warnings are suppressed.
+#[allow(dead_code)]
+mod reftxn;
+
 /// Recycled-slot directory: `<repo_dir>/clones/`. Numbered slots (0, 1, ...).
 fn clones_dir(repo_dir: &Path) -> PathBuf {
     repo_dir.join("clones")
