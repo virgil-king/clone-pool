@@ -234,3 +234,66 @@ fn allocate_with_refname_follows_advanced_bare_upstream() {
     );
     drop(clone);
 }
+
+/// A hex-shaped branch name (e.g. `cafe`) is the sharper form of issue
+/// #56: nothing stops a branch from being named entirely in lowercase
+/// hex, so `"cafe"` is simultaneously a legal refname and a string
+/// `is_abbreviated_object_id` would accept as a sha abbreviation. Git's
+/// own revision disambiguation always resolves a name like this as a
+/// *ref* first (with no ambiguity warning), never as a sha prefix — so a
+/// gate that decides "is this a sha" purely from the input's shape cannot
+/// tell it apart from a genuine abbreviation, and would wrongly let it
+/// take `materialize_allocation`'s retain fast-path, which resolves
+/// *locally* against the mirror and never asks origin. This asserts
+/// `allocate(dest, "cafe")` still follows the bare upstream's current
+/// `cafe` tip rather than the mirror's stale local label — the same
+/// contract `allocate_with_refname_follows_advanced_bare_upstream` pins
+/// for `"master"`, here with an input shape that could slip past a
+/// shape-only check.
+#[test]
+fn allocate_with_hex_shaped_branch_name_follows_advanced_bare_upstream() {
+    let tmp = tempdir().unwrap();
+
+    // 1) Bare upstream at sha-A, plus a second branch named `cafe` —
+    //    itself hex, and also a legal branch name.
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    run_git(
+        &bare,
+        &["update-ref", "refs/heads/cafe", "refs/heads/master"],
+    );
+
+    // 2) Pool bootstrapped against `master`, then pulls `cafe` in too —
+    //    the mirror's local `refs/heads/cafe` now points at sha-A.
+    let pool_root = tmp.path().join("pool");
+    let pool = Pool::open(&pool_root).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), "master")
+        .expect("template init must succeed");
+    let cafe_sha = pool.ensure_branch("cafe").expect("ensure_branch(cafe)");
+    assert_eq!(cafe_sha.as_str(), sha_a);
+
+    // 3) Advance the bare's `cafe` branch to sha-B *without* touching the
+    //    pool — the mirror's local `cafe` label is now stale.
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "cafe contents\n");
+    assert_ne!(sha_a, sha_b);
+    run_git(&bare, &["update-ref", "refs/heads/cafe", &sha_b]);
+
+    // 4) Ask the pool for "cafe". A shape-only sha gate would see valid
+    //    hex and let this take the retain fast-path, which resolves
+    //    `"cafe"` against the mirror's own (stale) `refs/heads/cafe` and
+    //    never asks origin.
+    let dest = tmp.path().join("clone-cafe");
+    let result = pool.allocate(&dest, "cafe");
+
+    // 5) Must succeed and check out the *current* bare cafe (sha-B), not
+    //    the mirror's stale local cafe (sha-A).
+    let clone =
+        result.expect("allocate(dest, \"cafe\") must succeed against an advanced bare upstream");
+    let head_on_dest = git_stdout(&dest, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        head_on_dest, sha_b,
+        "clone must follow the bare upstream's current cafe (sha-B), \
+         not the mirror's stale local cafe (sha-A); HEAD={head_on_dest}, \
+         sha_a={sha_a}, sha_b={sha_b}"
+    );
+    drop(clone);
+}

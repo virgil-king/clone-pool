@@ -1755,11 +1755,45 @@ fn is_full_object_id(input: &str) -> bool {
 
 /// Whether `input` looks like an *abbreviation* of an object id: hex, and
 /// long enough for git to accept as a prefix (4 characters), but shorter
-/// than a complete id. Used only to sharpen the wording of a failure —
-/// resolution itself never branches on it, since a hex string this short
-/// can equally be a branch name, and the refname lookup runs first.
+/// than a complete id. A hex string this short can equally be a legal
+/// branch name (`cafe`, `dead`, `1234abc`) — nothing rejects one — so this
+/// is a shape heuristic only, never sufficient on its own to conclude
+/// `input` is a sha. [`resolves_as_ref`] answers the question this can't:
+/// whether `input` actually *is* a ref in a given repo, as opposed to
+/// merely being shaped like a sha abbreviation.
 fn is_abbreviated_object_id(input: &str) -> bool {
     (4..40).contains(&input.len()) && input.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `input` resolves to an actual ref (branch, tag, or other named
+/// ref) in `dir`, as opposed to resolving only as a raw object id (full or
+/// abbreviated sha) or not resolving at all.
+///
+/// Distinguishes a hex-shaped branch name (e.g. `cafe` — a legal git
+/// branch name that also happens to be valid hex) from a genuine sha
+/// abbreviation. Git's own revision disambiguation always tries ref
+/// interpretations before a sha-prefix interpretation and never warns
+/// about the collision, so shape alone ([`is_abbreviated_object_id`])
+/// cannot tell them apart; asking git directly can. `--symbolic-full-name`
+/// prints the resolved ref's full name when `input` names one, and prints
+/// nothing when `input` resolves only to a raw object (or not at all) —
+/// the emptiness of that output, not the exit code (which is 0 for either
+/// a ref or a bare object id), is what this function keys on.
+fn resolves_as_ref(dir: &Path, input: &str) -> bool {
+    let output = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            input,
+        ])
+        .current_dir(dir)
+        .output();
+    match output {
+        Ok(out) => out.status.success() && !out.stdout.is_empty(),
+        Err(_) => false,
+    }
 }
 
 /// Collapse a multi-line git error into one line for embedding in a
@@ -2269,24 +2303,30 @@ fn materialize_allocation(
                 // probe failure (e.g. a non-existent object name)
                 // must not abort the whole allocate.
                 //
-                // Only attempted for a full or abbreviated object id, never
-                // a refname. The retain repo is the pool's mirror, so a
-                // refname always resolves there too (to whatever local tip
-                // it last landed) — taking the fast path on one would check
-                // out that stale local tip instead of asking origin for the
+                // Only attempted for a full or abbreviated object id that is
+                // NOT also a ref in the mirror. The retain repo is the
+                // pool's mirror, so a refname — including a hex-shaped
+                // branch name like `cafe`, which nothing rejects — always
+                // resolves there too (to whatever local tip it last
+                // landed). Taking the fast path on one would check out
+                // that stale local tip instead of asking origin for the
                 // branch's current one, silently reintroducing the
-                // staleness `resolve_input_to_sha` exists to prevent.
+                // staleness `resolve_input_to_sha` exists to prevent, so
+                // `resolves_as_ref` (an unambiguous answer from git, not a
+                // guess from the input's shape) rules that out first.
                 // Retain-only commits are themselves always addressed by
-                // sha (they never reach a branch tip), so this excludes no
-                // real retain hit — including an abbreviated one, which
+                // sha and never become refs, so this excludes no real
+                // retain hit — including an abbreviated one, which
                 // `try_fetch_retain_only_commit_into` resolves to a full sha
                 // itself before fetching.
-                let retain_probe =
-                    if is_full_object_id(base_commit) || is_abbreviated_object_id(base_commit) {
-                        try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)
-                    } else {
-                        Ok(false)
-                    };
+                let retain_probe = if (is_full_object_id(base_commit)
+                    || is_abbreviated_object_id(base_commit))
+                    && !resolves_as_ref(&source_repo(repo_dir), base_commit)
+                {
+                    try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)
+                } else {
+                    Ok(false)
+                };
                 match retain_probe {
                     Ok(true) => {
                         info!(
@@ -2420,16 +2460,21 @@ fn materialize_allocation(
             // logged and treated as "fall through", not as a fatal env
             // error.
             //
-            // Only attempted for a full or abbreviated object id, for the
-            // same reason as the RecycledSlot arm: the retain repo is the
-            // pool's mirror, so a refname always resolves there too (to
+            // Only attempted for a full or abbreviated object id that is
+            // NOT also a ref in the mirror, for the same reason as the
+            // RecycledSlot arm: the retain repo is the pool's mirror, so a
+            // refname — including a hex-shaped branch name like `cafe`,
+            // which nothing rejects — always resolves there too (to
             // whatever local tip it last landed), and taking the fast
-            // path on it would check out that stale local tip instead
-            // of asking origin for the branch's current one.
+            // path on it would check out that stale local tip instead of
+            // asking origin for the branch's current one. `resolves_as_ref`
+            // asks git directly rather than guessing from the input's
+            // shape.
             let looks_like_sha =
                 is_full_object_id(base_commit) || is_abbreviated_object_id(base_commit);
             let retain_hit = looks_like_sha
                 && retain_repo.exists()
+                && !resolves_as_ref(&retain_repo, base_commit)
                 && match has_commit(&retain_repo, base_commit) {
                     Ok(hit) => hit,
                     Err(e) => {
