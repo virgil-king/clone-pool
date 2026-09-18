@@ -583,3 +583,86 @@ fn retaining_from_an_undeepenable_shallow_clone_fails_loudly() {
         "no object must be imported for a failed import"
     );
 }
+
+/// A shallow `clone_dir` with an unreachable origin must not fail
+/// `retain_commits` when every requested sha is already retained: the
+/// call needs no object transfer, so it must stay a no-op rather than
+/// paying for (or failing on) a deepen nothing needs.
+#[test]
+fn retain_commits_is_a_no_op_for_an_undeepenable_source_when_already_retained() {
+    let (_tmp_up, upstream, _work, main_tip) = upstream_with_main();
+    let up = upstream.to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    repo.init(up, "main").unwrap();
+
+    // Retain `main_tip` once, from a normal (non-shallow, reachable)
+    // clone, so the mirror already has it.
+    let slot = tmp.path().join("slot");
+    let clone = repo.allocate(&slot, main_tip.as_str()).unwrap();
+    repo.retain_commits(&clone, "job-a", std::slice::from_ref(&main_tip))
+        .unwrap();
+    let mirror = repo.source_path();
+    assert!(
+        Command::new("git")
+            .args(["cat-file", "-e", main_tip.as_str()])
+            .current_dir(&mirror)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "precondition: main_tip already in the mirror"
+    );
+
+    // A second, unrelated source: shallow and undeepenable. It need not
+    // even contain `main_tip` — the mirror already has it, so no import,
+    // and therefore no deepen, should ever be attempted from this source.
+    let shallow = tmp.path().join("shallow");
+    let clone_out = Command::new("git")
+        .args(["clone", "--depth", "1", &format!("file://{up}")])
+        .arg(&shallow)
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success(), "{clone_out:?}");
+    assert!(
+        shallow.join(".git/shallow").exists(),
+        "fixture must actually be shallow"
+    );
+    Command::new("git")
+        .args(["remote", "remove", "origin"])
+        .current_dir(&shallow)
+        .output()
+        .unwrap();
+
+    let undeepenable_clone =
+        clone_pool::testing::allocated_clone_for_tests(shallow.clone(), repo.root().to_path_buf());
+    repo.retain_commits(
+        &undeepenable_clone,
+        "job-b",
+        std::slice::from_ref(&main_tip),
+    )
+    .expect("a no-op replay must succeed even from an undeepenable shallow source");
+
+    // The second namespace still got its own anchor (existing behavior:
+    // an already-present object still needs the caller's own ref).
+    assert!(
+        Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                &format!("refs/retained/wip/job-b,/{main_tip}")
+            ])
+            .current_dir(&mirror)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "job-b's own anchor must still be created for the already-present sha"
+    );
+
+    // And the shallow source itself was left untouched — no deepen ran.
+    assert!(
+        shallow.join(".git/shallow").exists(),
+        "the undeepenable source must not have been touched"
+    );
+}

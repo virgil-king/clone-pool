@@ -3035,10 +3035,10 @@ fn clean_clones(repo_dir: &Path) -> io::Result<()> {
 
 /// Retain a list of commit SHAs in the pool's mirror.
 ///
-/// `clone_dir` is deepened first if it is shallow (see
-/// [`ensure_source_complete`]), so the mirror's completeness never
-/// depends on how `clone_dir` was obtained. Each SHA is then fetched into
-/// the mirror from `clone_dir` (see [`import_sha`]) and anchored under
+/// A sha not yet present in the mirror is fetched from `clone_dir` (see
+/// [`import_sha`]), deepening `clone_dir` first if it is shallow (see
+/// [`ensure_source_complete`]) — so the mirror's completeness never
+/// depends on how `clone_dir` was obtained — and is then anchored under
 /// the encoded `namespace`'s ref path (see [`refname::wip_ref`]) so the
 /// objects survive the clone being released back to the pool. Future
 /// iterations can recover these commits via [`allocate`], which checks
@@ -3047,9 +3047,12 @@ fn clean_clones(repo_dir: &Path) -> io::Result<()> {
 /// `namespace` scopes the retained refs, e.g. `"pr-3"`. This allows
 /// [`drop_retained_refs`] to clean up all refs for a given job atomically.
 ///
-/// SHAs that are already present in the retain repo are skipped (idempotent).
-/// If a SHA does not exist in `clone_dir`, it is silently skipped rather than
-/// failing — this prevents a stale retain list from breaking the release path.
+/// SHAs that are already present in the retain repo are skipped
+/// (idempotent) — including the deepen: a replay where every requested
+/// sha is already retained never touches `clone_dir`'s network state, even
+/// if `clone_dir` is shallow. If a SHA does not exist in `clone_dir`, it is
+/// silently skipped rather than failing — this prevents a stale retain
+/// list from breaking the release path.
 ///
 /// Errors with [`io::ErrorKind::NotFound`] if the pool's mirror does not
 /// exist yet — this never lazily builds one, since a mirror it fabricated
@@ -3064,18 +3067,6 @@ fn retain_commits(
     if retain_shas.is_empty() {
         return Ok(());
     }
-
-    // Resolve the network side before taking any lock: deepening a
-    // shallow `clone_dir` fetches from its own `origin`, which may be a
-    // real remote. Doing this before `acquire_retain` keeps the retain
-    // lock's guarantee intact — see the comment below.
-    ensure_source_complete(clone_dir)?;
-
-    // Serialize structural mutation of the retain repo against concurrent
-    // retain_commits / drop_retained_refs. Every import below fetches from
-    // the now-complete *local* `clone_dir` into the *local* mirror, so the
-    // lock is never held across network I/O.
-    let _lock = PoolLock::acquire_retain(repo_dir)?;
 
     // Retained WIP refs land in the pool's mirror, built by
     // `RepoPool::init`. The mirror carries the `origin` remote a later
@@ -3098,52 +3089,99 @@ fn retain_commits(
         ));
     }
 
+    // Classify every requested sha *once*, before taking any lock or
+    // touching the network, and drive both the deepen decision and the
+    // import loop below from this single classification — probing twice
+    // (once here, once in the loop) would risk the two disagreeing about
+    // what needs importing.
+    enum Retention<'a> {
+        /// Already anchored by *some* namespace in the mirror. Still
+        /// needs this call's own ref written (see the loop below); no
+        /// object transfer needed.
+        AlreadyPresent(&'a Sha),
+        /// Present in `clone_dir` but not yet in the mirror: needs an
+        /// object transfer, then a ref.
+        NeedsImport(&'a Sha),
+        /// Absent from `clone_dir` too — a stale retain list entry.
+        /// Silently skipped (no ref, no import) so a stale list never
+        /// fails the release path.
+        SkipAbsent,
+    }
+    let mut plan = Vec::with_capacity(retain_shas.len());
     for sha in retain_shas {
         let sha_str = sha.as_str();
-        // Anchor the sha under THIS namespace whenever the object is already
-        // in the retain target. Presence proves only that the object exists —
-        // it may be dangling, or anchored solely by a *different* namespace
-        // whose owner is free to drop it — so returning without creating the
-        // caller's own ref would leave the caller believing it holds a commit
-        // that another owner's teardown can reclaim. Only the object transfer
-        // is skippable; the caller's anchor is not. `update-ref` to the same
-        // value is a no-op, so this stays idempotent.
         if has_commit(&retain_repo, sha_str).unwrap_or(false) {
-            reftxn::set_ref(
-                &retain_repo,
-                &refname::wip_ref(namespace, sha_str)?,
-                sha_str,
-            )?;
+            plan.push(Retention::AlreadyPresent(sha));
             continue;
         }
-        // Skip if the SHA doesn't exist in the source clone — don't fail the
-        // release path on a stale retain list. We use `?` here (rather than
-        // `.unwrap_or(false)` as elsewhere) because the retention contract
-        // requires that a transient probe failure surfaces: collapsing a
-        // fork/exec error or a "not a git repo" outcome into "absent" would
+        // We use `?` here (rather than `.unwrap_or(false)` as above)
+        // because the retention contract requires that a transient probe
+        // failure against `clone_dir` surfaces: collapsing a fork/exec
+        // error or a "not a git repo" outcome into "absent" would
         // silently skip retaining a SHA that may then be GC'd before the
-        // next call. Genuine absence (exit 1) still returns `Ok(false)`
-        // and is handled by the `continue` below.
-        if !has_commit(clone_dir, sha_str)? {
-            continue;
+        // next call. Genuine absence (exit 1) still returns `Ok(false)`.
+        if has_commit(clone_dir, sha_str)? {
+            plan.push(Retention::NeedsImport(sha));
+        } else {
+            plan.push(Retention::SkipAbsent);
         }
-        // Fetch the commit object from `clone_dir` into the bare retain
-        // repo (deepening `clone_dir` first if it is shallow — see
-        // `import_sha`), then anchor it under the encoded namespace so
-        // git's GC can't reclaim it. Fetching (rather than accepting a
-        // push) keeps the mirror's completeness a property this side
-        // controls: a failure here (transport, disk, corruption, or an
-        // undeepenable shallow source) surfaces as `Err` rather than
-        // silently dropping a commit the caller asked to retain — the
-        // contract stays honest: if `retain_commits` succeeds, the listed
-        // present commits are archived. (A SHA legitimately absent from
-        // the clone is skipped above and never reaches this import.)
-        import_sha(&retain_repo, clone_dir, sha_str)?;
-        reftxn::set_ref(
-            &retain_repo,
-            &refname::wip_ref(namespace, sha_str)?,
-            sha_str,
-        )?;
+    }
+
+    // Resolve the network side before taking any lock, and only when an
+    // import actually needs it: deepening a shallow `clone_dir` fetches
+    // from its own `origin`, which may be a real remote, so a replay
+    // where every requested sha is already retained — the common
+    // idempotent case — stays a no-op instead of paying for (or failing
+    // on) a deepen nothing needs.
+    if plan.iter().any(|p| matches!(p, Retention::NeedsImport(_))) {
+        ensure_source_complete(clone_dir)?;
+    }
+
+    // Serialize structural mutation of the retain repo against concurrent
+    // retain_commits / drop_retained_refs. Every import below fetches from
+    // the now-complete *local* `clone_dir` into the *local* mirror, so the
+    // lock is never held across network I/O.
+    let _lock = PoolLock::acquire_retain(repo_dir)?;
+
+    for item in &plan {
+        match item {
+            Retention::SkipAbsent => {}
+            // Anchor the sha under THIS namespace whenever the object is
+            // already in the retain target. Presence proves only that the
+            // object exists — it may be dangling, or anchored solely by a
+            // *different* namespace whose owner is free to drop it — so
+            // skipping without creating the caller's own ref would leave
+            // the caller believing it holds a commit that another owner's
+            // teardown can reclaim. `update-ref` to the same value is a
+            // no-op, so this stays idempotent.
+            Retention::AlreadyPresent(sha) => {
+                let sha_str = sha.as_str();
+                reftxn::set_ref(
+                    &retain_repo,
+                    &refname::wip_ref(namespace, sha_str)?,
+                    sha_str,
+                )?;
+            }
+            // Fetch the commit object from `clone_dir` into the bare
+            // retain repo, then anchor it under the encoded namespace so
+            // git's GC can't reclaim it. Fetching (rather than accepting
+            // a push) keeps the mirror's completeness a property this
+            // side controls: a failure here (transport, disk, corruption,
+            // or an undeepenable shallow source surfaced earlier by
+            // `ensure_source_complete`) surfaces as `Err` rather than
+            // silently dropping a commit the caller asked to retain — the
+            // contract stays honest: if `retain_commits` succeeds, the
+            // listed present commits are archived.
+            Retention::NeedsImport(sha) => {
+                let sha_str = sha.as_str();
+                import_sha(&retain_repo, clone_dir, sha_str)?;
+                reftxn::set_ref(
+                    &retain_repo,
+                    &refname::wip_ref(namespace, sha_str)?,
+                    sha_str,
+                )?;
+            }
+        }
     }
 
     Ok(())
