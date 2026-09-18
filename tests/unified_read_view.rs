@@ -504,8 +504,82 @@ fn retaining_from_a_shallow_clone_leaves_the_mirror_complete() {
         .trim()
         .parse()
         .unwrap();
+    assert_eq!(
+        count, 4,
+        "expected exactly the full ancestry (c0, c1, c2, wip), got {count} commit(s)"
+    );
+}
+
+/// A shallow source that cannot be deepened (no reachable `origin`) must
+/// fail `retain_commits` loudly rather than importing a partial history:
+/// the mirror gains no ref and no object for the sha.
+#[test]
+fn retaining_from_an_undeepenable_shallow_clone_fails_loudly() {
+    let (_tmp_up, upstream, work, _main_tip) = upstream_with_main();
+    let up = upstream.to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    repo.init(up, "main").unwrap();
+
+    std::fs::write(work.join("file2"), "2\n").unwrap();
+    common::add_and_commit(&work, "c2: past mirror init");
+    git(&work, &["push", "origin", "main"]);
+
+    let shallow = tmp.path().join("shallow");
+    let clone_out = Command::new("git")
+        .args(["clone", "--depth", "1", &format!("file://{up}")])
+        .arg(&shallow)
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success(), "{clone_out:?}");
     assert!(
-        count > 2,
-        "expected the full multi-commit ancestry (c0, c1, c2, wip), got {count} commit(s)"
+        shallow.join(".git/shallow").exists(),
+        "fixture must actually be shallow"
+    );
+    std::fs::write(shallow.join("f"), "x").unwrap();
+    let sha = Sha::new(common::add_and_commit(&shallow, "wip"));
+
+    // Sever the only path back to a reachable origin: `--unshallow` has
+    // nothing to fetch from.
+    Command::new("git")
+        .args(["remote", "remove", "origin"])
+        .current_dir(&shallow)
+        .output()
+        .unwrap();
+
+    let clone =
+        clone_pool::testing::allocated_clone_for_tests(shallow.clone(), repo.root().to_path_buf());
+    let err = repo
+        .retain_commits(&clone, "job", std::slice::from_ref(&sha))
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("shallow"),
+        "error should explain the source is shallow and undeepenable: {err}"
+    );
+
+    // No partial import: the mirror holds neither the object nor a ref
+    // for it.
+    let mirror = repo.source_path();
+    let ref_check = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            &format!("refs/retained/wip/job/{sha}"),
+        ])
+        .current_dir(&mirror)
+        .output()
+        .unwrap();
+    assert!(
+        !ref_check.status.success(),
+        "no ref must be created for a failed import"
+    );
+    let obj_check = Command::new("git")
+        .args(["cat-file", "-e", sha.as_str()])
+        .current_dir(&mirror)
+        .output()
+        .unwrap();
+    assert!(
+        !obj_check.status.success(),
+        "no object must be imported for a failed import"
     );
 }

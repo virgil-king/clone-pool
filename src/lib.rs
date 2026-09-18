@@ -610,28 +610,47 @@ fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
     )
 }
 
+/// Deepen `source` in place if it is shallow, so a later object transfer
+/// out of it carries full ancestry rather than stopping at a shallow
+/// boundary — callers never need to run git themselves to make their
+/// clone complete first.
+///
+/// Asks git directly (`git rev-parse --is-shallow-repository`) rather than
+/// probing for a `shallow` file by hand: that file can live at different
+/// paths depending on whether `source` is bare, non-bare, or a linked
+/// worktree, and a non-bare working tree that happens to contain an
+/// unrelated file or directory literally named `shallow` would otherwise
+/// false-positive.
+///
+/// Errors if `source` is shallow and cannot be deepened (e.g. it has no
+/// reachable `origin`): proceeding anyway would silently hand a later
+/// import a partial history, which is exactly what this function exists
+/// to prevent.
+///
+/// This performs a full-history fetch against `source`'s own `origin`
+/// when `source` is shallow, so callers must run it *before* taking any
+/// lock that must never be held across network I/O.
+fn ensure_source_complete(source: &Path) -> io::Result<()> {
+    let is_shallow = git_output(source, &["rev-parse", "--is-shallow-repository"])?;
+    if is_shallow.trim() != "true" {
+        return Ok(());
+    }
+    run_git(source, &["fetch", "--unshallow", "--no-tags", "origin"]).map_err(|e| {
+        io::Error::other(format!(
+            "{source:?} is shallow and could not be deepened via its origin remote, \
+             so it cannot be imported completely: {e}"
+        ))
+    })
+}
+
 /// Bring `sha` and its full ancestry from `source` into `mirror`.
 ///
 /// `mirror` is a fetch target only: nothing ever pushes into it, so
 /// fetching is what keeps its completeness a property this side controls.
-/// If `source` is shallow, it is deepened in place first (`git fetch
-/// --unshallow` against its own `origin`) so the object graph fetched
-/// into `mirror` is never truncated at a shallow boundary — callers never
-/// need to run git themselves to make their clone complete first.
-///
-/// Errors if `source` is shallow and cannot be deepened (e.g. it has no
-/// reachable `origin`): importing it anyway would silently hand the
-/// mirror a partial history, which is exactly what this function exists
-/// to prevent.
+/// Assumes `source` is already complete (see [`ensure_source_complete`]),
+/// which callers must arrange first — importing from a still-shallow
+/// `source` would silently hand `mirror` a partial history.
 fn import_sha(mirror: &Path, source: &Path, sha: &str) -> io::Result<()> {
-    if source.join(".git/shallow").exists() || source.join("shallow").exists() {
-        run_git(source, &["fetch", "--unshallow", "--no-tags", "origin"]).map_err(|e| {
-            io::Error::other(format!(
-                "import_sha: {source:?} is shallow and could not be deepened via its \
-                 origin remote, so {sha} cannot be imported completely: {e}"
-            ))
-        })?;
-    }
     let source_str = source
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 source path"))?;
@@ -2139,7 +2158,7 @@ fn parse_ls_remote_line(line: &str) -> Option<(String, String)> {
 ///
 /// Used by the `RecycledSlot` finishing path so a retain-only commit
 /// (one the bare upstream has not yet learned about, e.g. an
-/// in-flight PR artifact pushed via [`retain_commits`]) can be
+/// in-flight PR artifact imported via [`retain_commits`]) can be
 /// checked out without first detouring through the template. The
 /// fetch is SHA-direct so it lands the object under `FETCH_HEAD`
 /// without creating any `refs/retained/**` ref in the clone —
@@ -2576,11 +2595,11 @@ fn materialize_allocation(
             // is in the template's object store but routinely at none of
             // its refs, because resolution deliberately fetches objects
             // without moving `refs/heads/*`. `git clone` of the template
-            // carries refs, and carries unreferenced objects only via the
-            // local hard-link optimization — which git declines for a
-            // shallow source, exactly the shape `RepoPool::init` creates.
-            // Probing and sha-direct fetching from the template covers
-            // both, and is what the recycled-slot arm already does.
+            // carries refs, and carries an object unreachable from any of
+            // them only via the local hard-link optimization, which is
+            // not guaranteed to run. Probing and sha-direct fetching from
+            // the template covers both cases, and is what the
+            // recycled-slot arm already does.
             let res = prepare_clone(dest, template, &resolved);
             if res.is_ok() {
                 debug!(
@@ -3016,14 +3035,14 @@ fn clean_clones(repo_dir: &Path) -> io::Result<()> {
 
 /// Retain a list of commit SHAs in the pool's mirror.
 ///
-/// Each SHA is fetched into the mirror from `clone_dir` (see
-/// [`import_sha`], which deepens `clone_dir` first if it is shallow, so
-/// the mirror's completeness never depends on how `clone_dir` was
-/// obtained) and anchored under the encoded `namespace`'s ref path (see
-/// [`refname::wip_ref`]) so the objects survive the clone being released
-/// back to the pool. Future iterations can recover these commits via
-/// [`allocate`], which checks the retained refs before falling back to a
-/// template clone.
+/// `clone_dir` is deepened first if it is shallow (see
+/// [`ensure_source_complete`]), so the mirror's completeness never
+/// depends on how `clone_dir` was obtained. Each SHA is then fetched into
+/// the mirror from `clone_dir` (see [`import_sha`]) and anchored under
+/// the encoded `namespace`'s ref path (see [`refname::wip_ref`]) so the
+/// objects survive the clone being released back to the pool. Future
+/// iterations can recover these commits via [`allocate`], which checks
+/// the retained refs before falling back to a template clone.
 ///
 /// `namespace` scopes the retained refs, e.g. `"pr-3"`. This allows
 /// [`drop_retained_refs`] to clean up all refs for a given job atomically.
@@ -3046,9 +3065,16 @@ fn retain_commits(
         return Ok(());
     }
 
+    // Resolve the network side before taking any lock: deepening a
+    // shallow `clone_dir` fetches from its own `origin`, which may be a
+    // real remote. Doing this before `acquire_retain` keeps the retain
+    // lock's guarantee intact — see the comment below.
+    ensure_source_complete(clone_dir)?;
+
     // Serialize structural mutation of the retain repo against concurrent
-    // retain_commits / drop_retained_refs. The pushes below target the
-    // *local* retain repo, so the lock is never held across network I/O.
+    // retain_commits / drop_retained_refs. Every import below fetches from
+    // the now-complete *local* `clone_dir` into the *local* mirror, so the
+    // lock is never held across network I/O.
     let _lock = PoolLock::acquire_retain(repo_dir)?;
 
     // Retained WIP refs land in the pool's mirror, built by
@@ -3269,9 +3295,9 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
 ///
 /// Distinct from [`retain_commits`], which **skips shas already present**
 /// in the retain repo (so it would never create the dependent's ref for a
-/// base the producer already retained) and pushes from a working clone.
-/// This is a pure `update-ref` against the retain target for a sha that
-/// must already be present:
+/// base the producer already retained) and imports by fetch from a
+/// working clone. This is a pure `update-ref` against the retain target
+/// for a sha that must already be present:
 /// - `Ok(true)` — the ref was created (object present).
 /// - `Ok(false)` — the object isn't in the retain target; can't anchor a
 ///   phantom. The caller borrowed a base that was never retained — treat
