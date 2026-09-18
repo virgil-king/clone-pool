@@ -610,6 +610,34 @@ fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
     )
 }
 
+/// Bring `sha` and its full ancestry from `source` into `mirror`.
+///
+/// `mirror` is a fetch target only: nothing ever pushes into it, so
+/// fetching is what keeps its completeness a property this side controls.
+/// If `source` is shallow, it is deepened in place first (`git fetch
+/// --unshallow` against its own `origin`) so the object graph fetched
+/// into `mirror` is never truncated at a shallow boundary — callers never
+/// need to run git themselves to make their clone complete first.
+///
+/// Errors if `source` is shallow and cannot be deepened (e.g. it has no
+/// reachable `origin`): importing it anyway would silently hand the
+/// mirror a partial history, which is exactly what this function exists
+/// to prevent.
+fn import_sha(mirror: &Path, source: &Path, sha: &str) -> io::Result<()> {
+    if source.join(".git/shallow").exists() || source.join("shallow").exists() {
+        run_git(source, &["fetch", "--unshallow", "--no-tags", "origin"]).map_err(|e| {
+            io::Error::other(format!(
+                "import_sha: {source:?} is shallow and could not be deepened via its \
+                 origin remote, so {sha} cannot be imported completely: {e}"
+            ))
+        })?;
+    }
+    let source_str = source
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 source path"))?;
+    fetch_sha_into(mirror, source_str, sha)
+}
+
 /// `git merge-base --is-ancestor` in `dir`. Returns `true` if `ancestor`
 /// is an ancestor of `descendant`. Both must be reachable in `dir`.
 fn is_ancestor_in(dir: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
@@ -981,10 +1009,6 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
     // Disable auto-gc up front — before any object lands — so the mirror is
     // never repacked out from under a borrowing slot or read worktree.
     run_git(dest, &["config", "gc.auto", "0"])?;
-    // Accept pushes of commits whose history is shallow in the source clone
-    // (a retain push from a shallow slot). Harmless for the non-shallow
-    // mirror; future-proofs retaining without a manual deepen.
-    run_git(dest, &["config", "receive.shallowUpdate", "true"])?;
     run_git(dest, &["remote", "add", "origin", source_url])?;
     // Non-shallow fetch: lands the objects + `refs/remotes/origin/<branch>`
     // via origin's default tracking refspec, and FETCH_HEAD at the tip.
@@ -2992,11 +3016,14 @@ fn clean_clones(repo_dir: &Path) -> io::Result<()> {
 
 /// Retain a list of commit SHAs in the pool's mirror.
 ///
-/// Each SHA is pushed into the mirror from `clone_dir` under the encoded
-/// `namespace`'s ref path (see [`refname::wip_ref`]) so the objects
-/// survive the clone being released back to the pool. Future iterations
-/// can recover these commits via [`allocate`], which checks the retained
-/// refs before falling back to a template clone.
+/// Each SHA is fetched into the mirror from `clone_dir` (see
+/// [`import_sha`], which deepens `clone_dir` first if it is shallow, so
+/// the mirror's completeness never depends on how `clone_dir` was
+/// obtained) and anchored under the encoded `namespace`'s ref path (see
+/// [`refname::wip_ref`]) so the objects survive the clone being released
+/// back to the pool. Future iterations can recover these commits via
+/// [`allocate`], which checks the retained refs before falling back to a
+/// template clone.
 ///
 /// `namespace` scopes the retained refs, e.g. `"pr-3"`. This allows
 /// [`drop_retained_refs`] to clean up all refs for a given job atomically.
@@ -3045,25 +3072,6 @@ fn retain_commits(
         ));
     }
 
-    // Ensure receive.shallowUpdate is set on the retain target. `build_mirror`
-    // already sets it when the mirror is built; this reasserts it
-    // defensively. Idempotent, so this is a cheap no-op on the common path.
-    let cfg = Command::new("git")
-        .args(["config", "receive.shallowUpdate", "true"])
-        .current_dir(&retain_repo)
-        .output()?;
-    if !cfg.status.success() {
-        return Err(io::Error::other(format!(
-            "git config receive.shallowUpdate in {:?} failed: {}",
-            retain_repo,
-            String::from_utf8_lossy(&cfg.stderr).trim()
-        )));
-    }
-
-    let retain_repo_str = retain_repo
-        .to_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path"))?;
-
     for sha in retain_shas {
         let sha_str = sha.as_str();
         // Anchor the sha under THIS namespace whenever the object is already
@@ -3093,36 +3101,23 @@ fn retain_commits(
         if !has_commit(clone_dir, sha_str)? {
             continue;
         }
-        // Push the commit object from `clone_dir` into the bare retain repo,
-        // creating a ref under the encoded namespace that anchors the
-        // object so git's GC can't reclaim it. Push (rather than fetch) is the
-        // right direction here: we are the source of truth for this object, and
-        // the destination is a write-only archive. `--no-verify` skips any
-        // pre-push hooks the user may have set globally.
-        let out = Command::new("git")
-            .args([
-                "push",
-                "--no-verify",
-                retain_repo_str,
-                &format!("{sha_str}:{}", refname::wip_ref(namespace, sha_str)?),
-            ])
-            .current_dir(clone_dir)
-            .output()?;
-        if !out.status.success() {
-            // The SHA is present in the clone (checked above) and the
-            // retain repo accepts shallow updates, so a failure here is a
-            // genuine error (transport, disk, corruption) — surface it
-            // rather than silently dropping a commit the caller asked to
-            // retain. Returning `Err` keeps the contract honest: if
-            // `retain_commits` succeeds, the listed present commits are
-            // archived. (A SHA legitimately absent from the clone is
-            // skipped above and never reaches this push.)
-            return Err(io::Error::other(format!(
-                "retain_commits: push of {sha_str} into {:?} failed: {}",
-                retain_repo,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
+        // Fetch the commit object from `clone_dir` into the bare retain
+        // repo (deepening `clone_dir` first if it is shallow — see
+        // `import_sha`), then anchor it under the encoded namespace so
+        // git's GC can't reclaim it. Fetching (rather than accepting a
+        // push) keeps the mirror's completeness a property this side
+        // controls: a failure here (transport, disk, corruption, or an
+        // undeepenable shallow source) surfaces as `Err` rather than
+        // silently dropping a commit the caller asked to retain — the
+        // contract stays honest: if `retain_commits` succeeds, the listed
+        // present commits are archived. (A SHA legitimately absent from
+        // the clone is skipped above and never reaches this import.)
+        import_sha(&retain_repo, clone_dir, sha_str)?;
+        reftxn::set_ref(
+            &retain_repo,
+            &refname::wip_ref(namespace, sha_str)?,
+            sha_str,
+        )?;
     }
 
     Ok(())
@@ -7233,10 +7228,10 @@ mod tests {
 
     /// Concurrent `retain_commits` against one pool must not corrupt the
     /// mirror. This is the case the retain lock exists for: without it,
-    /// racing pushes and `receive.shallowUpdate` config writes into the
-    /// same bare repo could interleave and leave a malformed layout. With
-    /// the lock, every SHA lands and is retained. `git fsck` proves the
-    /// object db / refs are intact.
+    /// racing fetches and ref writes into the same bare repo could
+    /// interleave and leave a malformed layout. With the lock, every SHA
+    /// lands and is retained. `git fsck` proves the object db / refs are
+    /// intact.
     #[test]
     fn retain_commits_is_safe_under_concurrency() {
         use std::sync::Arc;
@@ -7441,7 +7436,7 @@ mod tests {
         retain_commits(&clone, &rd, "test-ns", std::slice::from_ref(&stale))
             .expect("genuine SHA absence must remain a silent skip, not an Err");
 
-        // The stale SHA should not have been pushed into the retain repo.
+        // The stale SHA should not have been imported into the retain repo.
         let retain_repo = source_repo(&rd);
         if retain_repo.exists() {
             assert!(!has_commit(&retain_repo, &stale).unwrap());

@@ -443,3 +443,69 @@ fn dropping_a_namespace_reports_failure_instead_of_half_deleting() {
     std::fs::remove_file(&blocked).unwrap();
     assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
 }
+
+/// Retaining from a caller's shallow clone must not hand the mirror a
+/// shallow boundary: the mirror stays complete, and the retained commit's
+/// full ancestry stays walkable in it.
+///
+/// The shallow boundary commit here (`c2`) is pushed to the upstream
+/// *after* the pool mirror is initialized, so the mirror does not already
+/// hold it — reproducing the case where a shallow source's boundary is
+/// genuinely unknown to the mirror. `file://` forces git to honor
+/// `--depth` for a same-filesystem clone; a plain local path clone
+/// ignores it and would not actually be shallow.
+#[test]
+fn retaining_from_a_shallow_clone_leaves_the_mirror_complete() {
+    let (_tmp_up, upstream, work, _main_tip) = upstream_with_main();
+    let up = upstream.to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    repo.init(up, "main").unwrap();
+
+    // Advance upstream past what the mirror has already fetched.
+    std::fs::write(work.join("file2"), "2\n").unwrap();
+    common::add_and_commit(&work, "c2: past mirror init");
+    git(&work, &["push", "origin", "main"]);
+
+    // A caller's shallow clone whose boundary (c2) the mirror has not seen.
+    let shallow = tmp.path().join("shallow");
+    let clone_out = Command::new("git")
+        .args(["clone", "--depth", "1", &format!("file://{up}")])
+        .arg(&shallow)
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success(), "{clone_out:?}");
+    assert!(
+        shallow.join(".git/shallow").exists(),
+        "fixture must actually be shallow"
+    );
+    std::fs::write(shallow.join("f"), "x").unwrap();
+    let sha = Sha::new(common::add_and_commit(&shallow, "wip"));
+
+    let clone =
+        clone_pool::testing::allocated_clone_for_tests(shallow.clone(), repo.root().to_path_buf());
+    repo.retain_commits(&clone, "job", std::slice::from_ref(&sha))
+        .unwrap();
+
+    // The mirror must not have become shallow, and the retained commit's
+    // ancestry must be walkable in it.
+    let mirror = repo.source_path();
+    assert!(
+        !mirror.join("shallow").exists(),
+        "mirror must stay complete"
+    );
+    let walk = Command::new("git")
+        .args(["rev-list", "--count", sha.as_str()])
+        .current_dir(&mirror)
+        .output()
+        .unwrap();
+    assert!(walk.status.success(), "ancestry walkable: {walk:?}");
+    let count: u32 = String::from_utf8_lossy(&walk.stdout)
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        count > 2,
+        "expected the full multi-commit ancestry (c0, c1, c2, wip), got {count} commit(s)"
+    );
+}

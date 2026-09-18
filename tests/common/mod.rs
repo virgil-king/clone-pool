@@ -253,11 +253,10 @@ impl Harness {
             }
             // NB: intentionally no manual deepen/unshallow here. `ensure_branch`
             // fetches branch tips at full depth against the mirror, so pool
-            // clones aren't shallow — this fixture does not exercise the
-            // retain/push APIs against a shallow-history clone. That's a
-            // coverage gap: a design that imports objects from a shallow
-            // source needs its own shallow fixture to prove it works with no
-            // client-side git surgery.
+            // clones aren't shallow — no test in this fixture drives a
+            // shallow source. Coverage for importing from a shallow clone
+            // lives in `retaining_from_a_shallow_clone_leaves_the_mirror_complete`
+            // (tests/unified_read_view.rs).
             assert!(repo.is_initialized(), "repo {name} should be initialized");
         }
 
