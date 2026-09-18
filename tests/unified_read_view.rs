@@ -265,7 +265,7 @@ fn retain_borrowed_anchors_base_across_producer_teardown() {
             &[
                 "rev-parse",
                 "--verify",
-                &format!("refs/retained/alpha-proj/pr-2/{base}")
+                &format!("refs/retained/wip/alpha-proj,/pr-2,/{base}")
             ]
         ),
         base.as_str(),
@@ -396,4 +396,50 @@ fn read_views_can_be_released_and_pruned() {
         !registered(&view2),
         "prune_read_views cleared the stale registration"
     );
+}
+
+/// A caller namespace that names the ledger prefix (`merged/<sha>`) encodes
+/// under `refs/retained/wip/`, so it can never collide with the durable
+/// ledger entry at `refs/retained/merged/<sha>` for that same sha.
+#[test]
+fn a_nested_namespace_cannot_collide_with_the_merged_ledger() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let up = upstream.to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    let base = repo.init(up, "main").unwrap();
+
+    // A namespace that names the ledger prefix and a sha under it must
+    // coexist with that sha's own ledger entry.
+    repo.record_merged(&base).unwrap();
+    assert!(repo
+        .retain_borrowed(&format!("merged/{}", base.as_str()), &base)
+        .is_ok());
+    repo.record_merged(&base).unwrap();
+    assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
+}
+
+/// `drop_retained` deletes every ref under a namespace in one transaction:
+/// if any deletion is blocked, the whole batch fails and no ref in the
+/// namespace is removed, rather than half-deleting.
+#[test]
+fn dropping_a_namespace_reports_failure_instead_of_half_deleting() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let up = upstream.to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    let base = repo.init(up, "main").unwrap();
+    repo.retain_borrowed("job/a", &base).unwrap();
+    repo.retain_borrowed("job/b", &base).unwrap();
+
+    // Block one ref's deletion; the drop must fail and keep both.
+    let mirror = repo.source_path();
+    let blocked = mirror.join(format!("refs/retained/wip/job,/b,/{}.lock", base.as_str()));
+    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    std::fs::write(&blocked, b"").unwrap();
+
+    let err = repo.drop_retained("job").unwrap_err();
+    assert!(format!("{err}").contains("none were removed"), "{err}");
+    std::fs::remove_file(&blocked).unwrap();
+    assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
 }

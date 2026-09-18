@@ -42,6 +42,12 @@ fn run_txn(dir: &Path, stdin: String) -> io::Result<Result<(), String>> {
 /// overwriting. `Err` when the transaction fails for any other reason
 /// (lock contention, a malformed value, ...) — there is no winning value
 /// to re-read, so this is never reported as a conflict.
+///
+/// Nothing outside this module's own tests calls it yet — a genuine
+/// create-time conflict (a competing writer racing to name the *same*
+/// ref at a *different* value) shows up once a caller needs compare-and-
+/// swap creation rather than [`set_ref`]'s unconditional write.
+#[allow(dead_code)]
 pub(crate) fn create_ref(dir: &Path, refname: &str, sha: &str) -> io::Result<bool> {
     // Zero old-value means "must not exist"; git rejects the transaction
     // if it does, which is the compare-and-swap.

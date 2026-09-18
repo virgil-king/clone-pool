@@ -186,7 +186,8 @@ fn allocate_succeeds_for_retain_only_commit_via_recycled_slot() {
     );
 
     // 4) Push sha-C into the pool's mirror via the public API. This
-    //    adds `refs/retained/test-ns/<sha-C>` anchoring the object.
+    //    adds a ref under the `test-ns` namespace's encoded prefix
+    //    anchoring the object.
     pool.retain_commits(&retain_src, "test-ns", &[Sha::new(sha_c.clone())])
         .expect("retain_commits must succeed");
 

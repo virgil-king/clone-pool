@@ -73,13 +73,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 // Ref-path construction for retention namespaces (`refs/retained/...`).
-// Nothing in the crate calls it yet, so dead-code warnings are suppressed.
-#[allow(dead_code)]
 mod refname;
 
-// Ref mutations applied as `update-ref --stdin` transactions. Nothing in
-// the crate calls it yet, so dead-code warnings are suppressed.
-#[allow(dead_code)]
+// Ref mutations applied as `update-ref --stdin` transactions.
 mod reftxn;
 
 /// Recycled-slot directory: `<repo_dir>/clones/`. Numbered slots (0, 1, ...).
@@ -2995,11 +2991,11 @@ fn clean_clones(repo_dir: &Path) -> io::Result<()> {
 
 /// Retain a list of commit SHAs in the pool's mirror.
 ///
-/// Each SHA is pushed into the mirror from `clone_dir` under
-/// `refs/retained/<namespace>/<sha>` so the objects survive the clone
-/// being released back to the pool. Future iterations can recover these
-/// commits via [`allocate`], which checks the retained refs before
-/// falling back to a template clone.
+/// Each SHA is pushed into the mirror from `clone_dir` under the encoded
+/// `namespace`'s ref path (see [`refname::wip_ref`]) so the objects
+/// survive the clone being released back to the pool. Future iterations
+/// can recover these commits via [`allocate`], which checks the retained
+/// refs before falling back to a template clone.
 ///
 /// `namespace` scopes the retained refs, e.g. `"pr-3"`. This allows
 /// [`drop_retained_refs`] to clean up all refs for a given job atomically.
@@ -3078,13 +3074,10 @@ fn retain_commits(
         // is skippable; the caller's anchor is not. `update-ref` to the same
         // value is a no-op, so this stays idempotent.
         if has_commit(&retain_repo, sha_str).unwrap_or(false) {
-            run_git(
+            reftxn::set_ref(
                 &retain_repo,
-                &[
-                    "update-ref",
-                    &format!("refs/retained/{namespace}/{sha_str}"),
-                    sha_str,
-                ],
+                &refname::wip_ref(namespace, sha_str)?,
+                sha_str,
             )?;
             continue;
         }
@@ -3100,7 +3093,7 @@ fn retain_commits(
             continue;
         }
         // Push the commit object from `clone_dir` into the bare retain repo,
-        // creating a `refs/retained/<namespace>/<sha>` ref that anchors the
+        // creating a ref under the encoded namespace that anchors the
         // object so git's GC can't reclaim it. Push (rather than fetch) is the
         // right direction here: we are the source of truth for this object, and
         // the destination is a write-only archive. `--no-verify` skips any
@@ -3110,7 +3103,7 @@ fn retain_commits(
                 "push",
                 "--no-verify",
                 retain_repo_str,
-                &format!("{sha_str}:refs/retained/{namespace}/{sha_str}"),
+                &format!("{sha_str}:{}", refname::wip_ref(namespace, sha_str)?),
             ])
             .current_dir(clone_dir)
             .output()?;
@@ -3134,15 +3127,8 @@ fn retain_commits(
     Ok(())
 }
 
-/// The reserved ledger namespace. `record_merged` writes the durable merge
-/// ledger at `refs/retained/<MERGED_NAMESPACE>/<sha>`, which is never
-/// auto-dropped. It shares the `refs/retained/**` space with caller-supplied
-/// WIP namespaces, so it is reserved: [`drop_retained_refs`] refuses it rather
-/// than let a prefix delete erase the ledger.
-pub const MERGED_NAMESPACE: &str = "merged";
-
-/// Remove all retained refs under `refs/retained/<namespace>/` from the
-/// pool's mirror.
+/// Remove all retained refs under the encoded `namespace` from the pool's
+/// mirror, in one atomic transaction: every ref goes, or none do.
 ///
 /// This is called at PR-job teardown (Merged / Abandoned / NoChanges) to
 /// reclaim objects stored during AskManager yield cycles and to prevent the
@@ -3151,44 +3137,15 @@ pub const MERGED_NAMESPACE: &str = "merged";
 /// The function is idempotent: if no refs exist for the given namespace (or
 /// if the mirror doesn't exist at all), it returns `Ok(())` without error.
 fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
-    // The ledger lives at `refs/retained/merged/<sha>` in the same ref space
-    // as caller-supplied WIP namespaces, so a namespace of exactly `merged`
-    // would make the prefix delete below erase the durable merge ledger. A
-    // caller that scopes its namespace to a user-supplied name (a project
-    // name, say) can reach this by accident, so refuse it here — in the layer
-    // that owns the ledger invariant — rather than trust every consumer.
-    // Nested namespaces (`merged/pr-1`) are fine: their prefix cannot match a
-    // ledger entry, which is a sha directly under `merged/`.
-    if namespace == MERGED_NAMESPACE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "drop_retained_refs: {MERGED_NAMESPACE:?} is the reserved merged-ledger \
-                 namespace; dropping it would delete the durable merge ledger"
-            ),
-        ));
-    }
-    // An empty namespace yields the prefix `refs/retained//`, which is not a
-    // namespace at all — refuse it rather than issue a malformed ref query.
-    if namespace.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "drop_retained_refs: namespace must not be empty",
-        ));
-    }
+    // A caller namespace encodes under `refs/retained/wip/`, so it can
+    // never name a ledger entry and needs no reserved-word guard. An
+    // empty or malformed namespace is refused by the encoder.
+    let prefix = refname::wip_prefix(namespace)?;
     let retain_repo = source_repo(repo_dir);
     if !retain_repo.exists() {
         return Ok(());
     }
 
-    // Serialize against concurrent retain_commits / drop_retained_refs
-    // so the enumerate-then-delete pass can't race a concurrent ref
-    // add (which would otherwise leave a just-pushed ref undeleted or
-    // delete one mid-add).
-    let _lock = PoolLock::acquire_retain(repo_dir)?;
-
-    // List all refs under refs/retained/<namespace>/ using for-each-ref.
-    let prefix = format!("refs/retained/{namespace}/");
     let out = Command::new("git")
         .args(["for-each-ref", "--format=%(refname)", &prefix])
         .current_dir(&retain_repo)
@@ -3200,27 +3157,13 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
             String::from_utf8_lossy(&out.stderr)
         )));
     }
-
-    let refs_output = String::from_utf8_lossy(&out.stdout);
-    for refname in refs_output.lines() {
-        let refname = refname.trim();
-        if refname.is_empty() {
-            continue;
-        }
-        // Delete each ref. Non-fatal if already gone (idempotent).
-        let del = Command::new("git")
-            .args(["update-ref", "-d", refname])
-            .current_dir(&retain_repo)
-            .output()?;
-        if !del.status.success() {
-            eprintln!(
-                "drop_retained_refs: failed to delete {refname} (non-fatal): {}",
-                String::from_utf8_lossy(&del.stderr).trim()
-            );
-        }
-    }
-
-    Ok(())
+    let refs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    reftxn::delete_refs(&retain_repo, &refs)
 }
 
 /// Record `sha` in the durable merged-sha ledger:
@@ -3308,20 +3251,13 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
     // Phase 2 (locked): write the durable ledger ref. `update-ref` to the
     // same value is a no-op, so the write is idempotent under replay.
     let _lock = PoolLock::acquire_retain(repo_dir)?;
-    run_git(
-        &target,
-        &[
-            "update-ref",
-            &format!("refs/retained/{MERGED_NAMESPACE}/{sha}"),
-            sha,
-        ],
-    )
-    .map_err(CloneError::from)
+    reftxn::set_ref(&target, &refname::merged_ref(sha), sha).map_err(CloneError::from)
 }
 
-/// Anchor an **already-present** `sha` under `namespace` by creating
-/// `refs/retained/<namespace>/<sha>` in the retain target — even when the
-/// object is already retained under a *different* namespace.
+/// Anchor an **already-present** `sha` under `namespace` by creating a ref
+/// under the encoded `namespace` (see [`refname::wip_ref`]) in the retain
+/// target — even when the object is already retained under a *different*
+/// namespace.
 ///
 /// This is the G5 primitive: a dependent/stacked job building on a base a
 /// sibling produced must hold its **own** job-scoped retain ref on that
@@ -3343,14 +3279,7 @@ fn retain_borrowed(repo_dir: &Path, namespace: &str, sha: &str) -> Result<bool, 
     if !target.exists() || !has_commit(&target, sha)? {
         return Ok(false);
     }
-    run_git(
-        &target,
-        &[
-            "update-ref",
-            &format!("refs/retained/{namespace}/{sha}"),
-            sha,
-        ],
-    )?;
+    reftxn::set_ref(&target, &refname::wip_ref(namespace, sha)?, sha)?;
     Ok(true)
 }
 
@@ -4262,12 +4191,12 @@ impl RepoPool {
         record_merged(&self.root, sha.as_str())
     }
 
-    /// Anchor an already-retained `sha` under `namespace` (G5): create
-    /// `refs/retained/<namespace>/<sha>` so a dependent job holds its own
-    /// ref on a base a sibling produced, surviving the producer's
-    /// teardown drop. `Ok(true)` if anchored, `Ok(false)` if the object
-    /// isn't present (a precondition violation — the base was never
-    /// retained). Unlike [`Self::retain_commits`], it does not skip
+    /// Anchor an already-retained `sha` under `namespace` (G5): create a
+    /// ref under `namespace`'s encoded prefix (see [`refname::wip_ref`])
+    /// so a dependent job holds its own ref on a base a sibling produced,
+    /// surviving the producer's teardown drop. `Ok(true)` if anchored,
+    /// `Ok(false)` if the object isn't present (a precondition violation —
+    /// the base was never retained). Unlike [`Self::retain_commits`], it does not skip
     /// already-present shas and needs no working clone.
     pub fn retain_borrowed(&self, namespace: &str, sha: &Sha) -> Result<bool, CloneError> {
         retain_borrowed(&self.root, namespace, sha.as_str())
@@ -4388,8 +4317,10 @@ impl RepoPool {
         retain_commits(&clone.path, &self.root, namespace, commits).map_err(CloneError::from)
     }
 
-    /// Drop every retained ref under `refs/retained/<namespace>/`.
-    /// Idempotent. Use at job teardown to reclaim retained objects.
+    /// Drop every retained ref under `namespace`'s encoded prefix (see
+    /// [`refname::wip_prefix`]) in one atomic transaction: every ref goes,
+    /// or `Err` and none do. Idempotent when there is nothing to drop. Use
+    /// at job teardown to reclaim retained objects.
     pub fn drop_retained(&self, namespace: &str) -> Result<(), CloneError> {
         drop_retained_refs(&self.root, namespace).map_err(CloneError::from)
     }
@@ -4456,11 +4387,11 @@ impl RepoPool {
         has_commit(&retain_repo, commit.as_str()).map_err(CloneError::from)
     }
 
-    /// Whether `sha` is reachable from some retained ref under
-    /// `refs/retained/<namespace>/` in this pool's retain target. Pure read;
-    /// takes no locks; creates no refs; mutates nothing. Returns `Ok(false)`
-    /// if the retain target does not exist, or if no ref in that namespace
-    /// contains `sha`.
+    /// Whether `sha` is reachable from some retained ref under `namespace`'s
+    /// encoded prefix (see [`refname::wip_prefix`]) in this pool's retain
+    /// target. Pure read; takes no locks; creates no refs; mutates nothing.
+    /// Returns `Ok(false)` if the retain target does not exist, or if no
+    /// ref in that namespace contains `sha`.
     ///
     /// Distinct from [`Self::retain_has_commit`], which reports bare object
     /// presence anywhere in the retain target regardless of which namespace
@@ -4477,7 +4408,7 @@ impl RepoPool {
         if !retain_repo.exists() {
             return Ok(false);
         }
-        let prefix = format!("refs/retained/{namespace}/");
+        let prefix = refname::wip_prefix(namespace)?;
         ref_reachable_under(&retain_repo, sha.as_str(), &prefix).map_err(CloneError::from)
     }
 
@@ -6374,9 +6305,9 @@ mod tests {
                 "--no-verify",
                 retain_str,
                 &format!(
-                    "{}:refs/retained/test-ns/{}",
+                    "{}:{}",
                     artifact2.as_str(),
-                    artifact2.as_str()
+                    refname::wip_ref("test-ns", artifact2.as_str()).unwrap()
                 ),
             ],
         )
@@ -7186,7 +7117,7 @@ mod tests {
     /// `ref_reachable_under` (the primitive behind
     /// `RepoPool::retain_reachable_in_namespace`) answers "held *by this
     /// namespace*", not "present anywhere": a sha retained under `proj` is
-    /// reachable under `refs/retained/proj/` but not under a sibling
+    /// reachable under `proj`'s encoded prefix but not under a sibling
     /// namespace, the trailing-slash prefix does not leak across the
     /// `proj`/`proj2` boundary, and an object absent from the repo is `false`.
     #[test]
@@ -7218,18 +7149,21 @@ mod tests {
         retain_commits(&clone_b, &rd, "proj2", std::slice::from_ref(&sha_b)).unwrap();
 
         let retain = source_repo(&rd);
+        let proj = refname::wip_prefix("proj").unwrap();
+        let proj2 = refname::wip_prefix("proj2").unwrap();
+        let other = refname::wip_prefix("other").unwrap();
 
         // Held by its own namespace.
-        assert!(ref_reachable_under(&retain, sha_a.as_str(), "refs/retained/proj/").unwrap());
+        assert!(ref_reachable_under(&retain, sha_a.as_str(), &proj).unwrap());
         // Present in the repo, but not under a sibling namespace.
-        assert!(!ref_reachable_under(&retain, sha_a.as_str(), "refs/retained/other/").unwrap());
+        assert!(!ref_reachable_under(&retain, sha_a.as_str(), &other).unwrap());
         // The trailing-slash prefix must not let `proj/` match a `proj2/` ref:
         // sha_b lives only under proj2 and must read as unheld by proj.
-        assert!(ref_reachable_under(&retain, sha_b.as_str(), "refs/retained/proj2/").unwrap());
-        assert!(!ref_reachable_under(&retain, sha_b.as_str(), "refs/retained/proj/").unwrap());
+        assert!(ref_reachable_under(&retain, sha_b.as_str(), &proj2).unwrap());
+        assert!(!ref_reachable_under(&retain, sha_b.as_str(), &proj).unwrap());
         // An object entirely absent from the repo is `false`, not an error.
         let absent = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-        assert!(!ref_reachable_under(&retain, absent, "refs/retained/proj/").unwrap());
+        assert!(!ref_reachable_under(&retain, absent, &proj).unwrap());
     }
 
     /// `retain_commits` must mean "ensure THIS namespace anchors the sha", not
@@ -7258,76 +7192,17 @@ mod tests {
         retain_commits(&clone, &rd, "proj-b", std::slice::from_ref(&sha)).unwrap();
 
         let retain = source_repo(&rd);
+        let proj_b = refname::wip_prefix("proj-b").unwrap();
         assert!(
-            ref_reachable_under(&retain, sha.as_str(), "refs/retained/proj-b/").unwrap(),
+            ref_reachable_under(&retain, sha.as_str(), &proj_b).unwrap(),
             "the second owner must hold its own anchor for an already-present sha"
         );
 
         // A's teardown must not reclaim B's commit.
         drop_retained_refs(&rd, "proj-a").unwrap();
         assert!(
-            ref_reachable_under(&retain, sha.as_str(), "refs/retained/proj-b/").unwrap(),
+            ref_reachable_under(&retain, sha.as_str(), &proj_b).unwrap(),
             "dropping the first owner's namespace must leave the second owner's anchor"
-        );
-    }
-
-    /// The merge ledger shares `refs/retained/**` with caller namespaces, so
-    /// dropping the reserved `merged` namespace would erase it. That must be
-    /// refused, and the ledger left intact.
-    #[test]
-    fn drop_retained_refs_refuses_the_reserved_merged_namespace() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let clone = tmp.path().join("clone");
-        clone_local(&source, &clone).unwrap();
-        let sha = head_commit(&clone);
-        let rd = init_mirror(tmp.path(), "pool", &source);
-
-        // Put a real entry in the durable ledger.
-        retain_commits(&clone, &rd, "proj", std::slice::from_ref(&sha)).unwrap();
-        let retain = source_repo(&rd);
-        run_git(
-            &retain,
-            &[
-                "update-ref",
-                &format!("refs/retained/{MERGED_NAMESPACE}/{sha}"),
-                sha.as_str(),
-            ],
-        )
-        .unwrap();
-
-        let err = drop_retained_refs(&rd, MERGED_NAMESPACE)
-            .expect_err("dropping the reserved ledger namespace must be refused");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-
-        assert!(
-            ref_reachable_under(
-                &retain,
-                sha.as_str(),
-                &format!("refs/retained/{MERGED_NAMESPACE}/")
-            )
-            .unwrap(),
-            "the refused drop must leave the merge ledger intact"
-        );
-
-        // An empty namespace is likewise not a namespace.
-        assert_eq!(
-            drop_retained_refs(&rd, "").unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-
-        // A namespace NESTED under the ledger prefix is still legal: its prefix
-        // cannot match a ledger entry (a sha directly under `merged/`).
-        retain_commits(&clone, &rd, "merged/pr-1", std::slice::from_ref(&sha)).unwrap();
-        drop_retained_refs(&rd, "merged/pr-1").unwrap();
-        assert!(
-            ref_reachable_under(
-                &retain,
-                sha.as_str(),
-                &format!("refs/retained/{MERGED_NAMESPACE}/")
-            )
-            .unwrap(),
-            "dropping a namespace nested under `merged/` must not touch the ledger"
         );
     }
 
@@ -7704,7 +7579,7 @@ mod tests {
 
         // Specifically: the other namespace's ref must not have leaked
         // in even though both refs live in the retain repo.
-        let other_ref = format!("refs/retained/pr-b/{wip_b}");
+        let other_ref = refname::wip_ref("pr-b", wip_b.as_str()).unwrap();
         let check = Command::new("git")
             .args(["rev-parse", "--verify", &other_ref])
             .current_dir(&dest)
@@ -7801,7 +7676,7 @@ mod tests {
         );
 
         // pr-1's ref is gone.
-        let ref_name = format!("refs/retained/pr-1/{sha}");
+        let ref_name = refname::wip_ref("pr-1", sha.as_str()).unwrap();
         let check = Command::new("git")
             .args(["rev-parse", "--verify", &ref_name])
             .current_dir(&retain_repo)
@@ -7809,7 +7684,7 @@ mod tests {
             .unwrap();
         assert!(
             !check.status.success(),
-            "refs/retained/pr-1/<sha> should be deleted"
+            "pr-1's retained ref should be deleted"
         );
 
         // Now drop pr-2 as well.
@@ -7817,7 +7692,7 @@ mod tests {
 
         // SHA is no longer anchored; the retain repo may still have objects
         // but the ref is gone.
-        let ref_name2 = format!("refs/retained/pr-2/{sha}");
+        let ref_name2 = refname::wip_ref("pr-2", sha.as_str()).unwrap();
         let check2 = Command::new("git")
             .args(["rev-parse", "--verify", &ref_name2])
             .current_dir(&retain_repo)
@@ -7825,7 +7700,7 @@ mod tests {
             .unwrap();
         assert!(
             !check2.status.success(),
-            "refs/retained/pr-2/<sha> should be deleted"
+            "pr-2's retained ref should be deleted"
         );
     }
 

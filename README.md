@@ -269,10 +269,12 @@ terminal `CloneError::UnresolvableRef`, whose message names what was
 tried and what to supply instead.
 
 **Retained refs accumulate.** `RepoPool::retain_commits` writes refs
-under `refs/retained/<namespace>/` in the mirror; the objects stay
-until git GC. Use `RepoPool::drop_retained(namespace)` at job teardown
-and run `git -C <repo_dir>/pool.git gc --prune=now` periodically if the
-mirror grows large. See
+under `refs/retained/wip/` in the mirror, encoded from the caller's
+`namespace` so a namespace can never collide with the durable
+`refs/retained/merged/` ledger; the objects stay until git GC. Use
+`RepoPool::drop_retained(namespace)` at job teardown (an atomic,
+all-or-nothing delete) and run `git -C <repo_dir>/pool.git gc
+--prune=now` periodically if the mirror grows large. See
 [`docs/2026-05-17-retained-objects.md`](docs/2026-05-17-retained-objects.md)
 for the full lifecycle.
 
