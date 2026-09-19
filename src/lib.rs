@@ -1451,7 +1451,14 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
 /// Anchors the checked-out commit with its own retaining ref before
 /// returning: opening a read view is itself the commit's lease, so
 /// nothing else has to keep that fact in sync with the checkout (see
-/// [`set_read_view_lease`]).
+/// [`set_read_view_lease`]). The write happens *after* the checkout, not
+/// before: taking the retain lock while the pool lock above is still held
+/// would nest the two locks the module docs guarantee never nest, and
+/// acquiring the retain lock, releasing it, then reacquiring the pool
+/// lock to check out would only trade that hazard for a window where a
+/// concurrent caller could remove the not-yet-checked-out worktree out
+/// from under this call. Checking out first and leasing after is the one
+/// ordering that avoids both.
 fn read_worktree(repo_dir: &Path, branch: &str, owner_key: &str) -> Result<PathBuf, CloneError> {
     let source = source_repo(repo_dir);
     let worktree = read_worktree_path(repo_dir, owner_key, branch);
@@ -3253,8 +3260,8 @@ fn retain_commits(
 }
 
 /// Anchor a read view's checkout at `sha` under `namespace`
-/// (`readview/<digest>`, see [`read_view_lease_namespace`]), replacing any
-/// lease this same view previously held for a different sha.
+/// (`readview/<digest>`, see [`read_view_lease_namespace`]), replacing
+/// any lease this same view currently holds for a different sha.
 ///
 /// One retain-lock critical section: the new lease is written before any
 /// stale one is removed, so the view's current checkout is never
@@ -3351,8 +3358,14 @@ fn prunable_read_view_digests(source: &Path) -> io::Result<Vec<String>> {
 /// if the mirror doesn't exist at all), it returns `Ok(())` without error.
 fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
     // A caller namespace encodes under `refs/retained/wip/`, so it can
-    // never name a ledger entry and needs no reserved-word guard. An
-    // empty or malformed namespace is refused by the encoder.
+    // never name a ledger entry and needs no reserved-word guard against
+    // `refs/retained/merged/**`. It is not guarded, either, against the
+    // `readview/<digest>` prefix `read_worktree` writes into this same
+    // `refs/retained/wip/` tree (see `read_view_lease_namespace`): a
+    // caller namespace that happens to spell `readview/<16 hex chars>`
+    // shares that view's lease ref, and `remove_read_view`/
+    // `prune_read_views` would delete it as part of releasing that view.
+    // An empty or malformed namespace is refused by the encoder.
     let prefix = refname::wip_prefix(namespace)?;
     let retain_repo = source_repo(repo_dir);
     if !retain_repo.exists() {
@@ -4377,9 +4390,17 @@ impl RepoPool {
     /// life of the pool; call this when a reader (e.g. a completed project)
     /// is done so their checkouts don't accumulate. The worktree removal is
     /// serialized under the pool lock — safe against a concurrent
-    /// `read_worktree` for a *different* owner, but must not run while this
-    /// owner is still reading its own view; the lease drop that follows
-    /// takes the separate retain lock, after the pool lock is released.
+    /// `read_worktree` for a *different* owner, but must not overlap a
+    /// concurrent `read_worktree` call for *this same* `(owner_key,
+    /// branch)`, whether that call is still reading or is itself racing to
+    /// (re)create the view: `read_worktree` releases the pool lock between
+    /// finishing the checkout and writing its lease, so a `remove_read_view`
+    /// that runs in that exact window can remove the fresh worktree and
+    /// sweep the (still-empty) lease namespace *before* the racing
+    /// `read_worktree` call writes into it — stranding that lease under a
+    /// namespace nothing will drop until the same `(owner_key, branch)` is
+    /// opened and removed again. The lease drop here takes the separate
+    /// retain lock, after the pool lock is released.
     pub fn remove_read_view(&self, branch: &str, owner_key: &str) -> Result<(), CloneError> {
         let source = source_repo(&self.root);
         let worktree = read_worktree_path(&self.root, owner_key, branch);
@@ -4412,6 +4433,20 @@ impl RepoPool {
     /// The enumerate-and-prune step is serialized under the pool lock; each
     /// reclaimed view's lease is then dropped under the separate retain
     /// lock, after the pool lock is released.
+    ///
+    /// This is three steps, not one critical section: snapshot which
+    /// worktrees `git worktree list` reports prunable, run `git worktree
+    /// prune`, then drop each snapshotted digest's lease. If the *same*
+    /// `(owner_key, branch)` is reopened via `read_worktree` in the window
+    /// between the snapshot and the prune, `git worktree prune` can remove
+    /// that fresh registration — a hazard `git worktree prune` already has
+    /// on its own — and, because this function now also acts on the
+    /// snapshot, the lease-drop step that follows widens the consequence:
+    /// not just the freshly (re)registered worktree disappearing, but its
+    /// freshly written lease ref being deleted too, leaving its checkout
+    /// unanchored. Closing this would need a lock scope spanning the `git
+    /// worktree prune` subprocess call itself, which this function does not
+    /// attempt.
     pub fn prune_read_views(&self) -> Result<(), CloneError> {
         let source = source_repo(&self.root);
         if !source.exists() {

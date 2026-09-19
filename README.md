@@ -92,8 +92,9 @@ for contracts):
   new namespace, so a dependent job holds its own ref on a base a sibling
   produced and survives the producer's teardown drop.
 - `read_worktree(branch, owner_key)` — build/refresh a detached read-view
-  worktree off the mirror; `remove_read_view` / `prune_read_views` release
-  one and reclaim stale ones.
+  worktree off the mirror, anchoring the commit it checks out with its own
+  retained ref; `remove_read_view` / `prune_read_views` release one (and
+  its ref) and reclaim stale ones.
 - `reachable(sha)` — classify a sha as durably held (a ref points directly
   at it) vs not, so a reader can tell recorded work from a permanent miss.
 
@@ -277,6 +278,14 @@ all-or-nothing delete) and run `git -C <repo_dir>/pool.git gc
 --prune=now` periodically if the mirror grows large. See
 [`docs/2026-05-17-retained-objects.md`](docs/2026-05-17-retained-objects.md)
 for the full lifecycle.
+
+`RepoPool::read_worktree` writes into that same `refs/retained/wip/`
+namespace too, under a `readview/<digest>` prefix scoped to one
+`(owner_key, branch)` view, to keep its own checkout alive — an open
+read view an operator forgets about pins objects the same way a forgotten
+`retain_commits` namespace does. `RepoPool::drop_retained` does not reach
+these refs; `RepoPool::remove_read_view` and `RepoPool::prune_read_views`
+are what reclaim them.
 
 See `src/lib.rs` for the full API and tests.
 
