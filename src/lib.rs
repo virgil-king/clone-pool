@@ -132,22 +132,25 @@ fn sanitize_branch_component(branch: &str) -> String {
         .collect()
 }
 
-/// Per-reader, collision-free read-view worktree path:
-/// `<repo_dir>/read-<digest>/`, where `<digest>` is a stable hash of
-/// `owner_key` and `branch`.
+/// Directory-name prefix for a read-view worktree (see
+/// [`read_worktree_path`]): `read-<digest>`. [`prunable_read_view_digests`]
+/// strips this prefix back off to recover a pruned view's digest.
+const READ_VIEW_DIR_PREFIX: &str = "read-";
+
+/// Stable digest identifying a `(owner_key, branch)` read view: FNV-1a/64
+/// over `owner_key`, a domain-separator byte, and `branch`, formatted as
+/// 16 lowercase hex digits.
 ///
-/// G9: keying on a caller-supplied `owner_key` (e.g.
-/// project+instance) rather than only the branch name keeps concurrent
-/// managers from racing a hard-reset on one shared branch-named
-/// worktree, and the digest sidesteps the lossy
-/// [`sanitize_branch_component`] mapping that could otherwise serve the
-/// wrong tree for two distinct branches that sanitize alike.
-fn read_worktree_path(repo_dir: &Path, owner_key: &str, branch: &str) -> PathBuf {
-    // FNV-1a/64 over owner_key, a domain-separator byte, and branch. A fixed
-    // algorithm — *not* std's `DefaultHasher`, whose output is explicitly not
-    // stable across toolchains — so a given (owner_key, branch) maps to the
-    // same `read-<digest>` path across rebuilds. Otherwise a compiler bump
-    // would re-key every read view and orphan the existing worktrees.
+/// A fixed algorithm — *not* std's `DefaultHasher`, whose output is
+/// explicitly not stable across toolchains — so a given `(owner_key,
+/// branch)` maps to the same digest across rebuilds; otherwise a compiler
+/// bump would re-key every read view and orphan the existing worktrees.
+///
+/// The digest is also what keys the view's own retention lease namespace
+/// ([`read_view_lease_namespace`]): being pure hex, it can never contain a
+/// character git refuses in a ref-path component, so a lease write can
+/// never fail because of what a caller happened to put in `owner_key`.
+fn read_view_digest(owner_key: &str, branch: &str) -> String {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h = FNV_OFFSET;
@@ -162,7 +165,34 @@ fn read_worktree_path(repo_dir: &Path, owner_key: &str, branch: &str) -> PathBuf
         h ^= u64::from(b);
         h = h.wrapping_mul(FNV_PRIME);
     }
-    repo_dir.join(format!("read-{h:016x}"))
+    format!("{h:016x}")
+}
+
+/// Per-reader, collision-free read-view worktree path:
+/// `<repo_dir>/read-<digest>/`, where `<digest>` is [`read_view_digest`]'s
+/// stable hash of `owner_key` and `branch`.
+///
+/// G9: keying on a caller-supplied `owner_key` (e.g.
+/// project+instance) rather than only the branch name keeps concurrent
+/// managers from racing a hard-reset on one shared branch-named
+/// worktree, and the digest sidesteps the lossy
+/// [`sanitize_branch_component`] mapping that could otherwise serve the
+/// wrong tree for two distinct branches that sanitize alike.
+fn read_worktree_path(repo_dir: &Path, owner_key: &str, branch: &str) -> PathBuf {
+    repo_dir.join(format!(
+        "{READ_VIEW_DIR_PREFIX}{}",
+        read_view_digest(owner_key, branch)
+    ))
+}
+
+/// The retention-lease namespace a read view's own checkout anchors under:
+/// `readview/<digest>`, keyed by the same [`read_view_digest`] that names
+/// the view's worktree directory ([`read_worktree_path`]) rather than by
+/// raw `owner_key` — so [`RepoPool::prune_read_views`] can recover a
+/// pruned view's lease namespace straight from the worktree path git
+/// reports as stale, with no separate owner registry to keep in sync.
+fn read_view_lease_namespace(owner_key: &str, branch: &str) -> String {
+    format!("readview/{}", read_view_digest(owner_key, branch))
 }
 
 /// Anchor commit file: `<repo_dir>/anchor`. Holds the commit every
@@ -1411,8 +1441,17 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
 /// the branch still exists. Only a mirror with *no* resolvable ref at all
 /// is a hard error.
 ///
-/// Holds the pool lock for the duration (registers a linked worktree and
-/// creates a directory under `repo_dir`), like [`tip_worktree`].
+/// Holds the pool lock across the resolve-and-checkout phase (registers a
+/// linked worktree and creates a directory under `repo_dir`), like
+/// [`tip_worktree`]. The lease write that follows (see below) takes the
+/// separate retain lock only after the pool lock is released, so the two
+/// locks — which the module-level docs guarantee never nest — stay that
+/// way here too.
+///
+/// Anchors the checked-out commit with its own retaining ref before
+/// returning: opening a read view is itself the commit's lease, so
+/// nothing else has to keep that fact in sync with the checkout (see
+/// [`set_read_view_lease`]).
 fn read_worktree(repo_dir: &Path, branch: &str, owner_key: &str) -> Result<PathBuf, CloneError> {
     let source = source_repo(repo_dir);
     let worktree = read_worktree_path(repo_dir, owner_key, branch);
@@ -1424,55 +1463,69 @@ fn read_worktree(repo_dir: &Path, branch: &str, owner_key: &str) -> Result<PathB
         "read_worktree: entry"
     );
 
-    let _lock = PoolLock::acquire(repo_dir)?;
+    let checkout = {
+        let _lock = PoolLock::acquire(repo_dir)?;
 
-    // Resolve the branch tip against origin so the view opens at the real
-    // upstream tip — but never let an unresolvable tip deny the manager
-    // its by-sha ledger reads (G7).
-    let checkout = match resolve_input_to_sha(&source, branch) {
-        Ok(tip) => tip,
-        Err(e) => {
-            // Fall back to a stored last-known tip: the mirror's local
-            // label for `branch` (kept present-but-not-current), else the
-            // mirror's HEAD. Either is a valid GC-rooted checkout point;
-            // the manager's actual targets are read by sha from the full
-            // ODB regardless of which commit is checked out.
-            let fallback =
-                resolve_commit(&source, branch).or_else(|_| resolve_commit(&source, "HEAD"));
-            match fallback {
-                Ok(sha) => {
-                    warn!(
-                        target: "clone_pool::read_worktree",
-                        branch = %branch,
-                        fallback = %sha,
-                        error = %e,
-                        "read_worktree: branch tip unresolvable upstream \
-                         (merged+deleted?); opening read view at fallback. \
-                         By-sha ledger/retained reads are unaffected."
-                    );
-                    sha
-                }
-                Err(fe) => {
-                    return Err(CloneError::from(io::Error::other(format!(
-                        "read_worktree: cannot resolve {branch} tip \
-                         ({e}) and no fallback ref in pool source: {fe}"
-                    ))));
+        // Resolve the branch tip against origin so the view opens at the
+        // real upstream tip — but never let an unresolvable tip deny the
+        // manager its by-sha ledger reads (G7).
+        let checkout = match resolve_input_to_sha(&source, branch) {
+            Ok(tip) => tip,
+            Err(e) => {
+                // Fall back to a stored last-known tip: the mirror's local
+                // label for `branch` (kept present-but-not-current), else
+                // the mirror's HEAD. Either is a valid GC-rooted checkout
+                // point; the manager's actual targets are read by sha from
+                // the full ODB regardless of which commit is checked out.
+                let fallback =
+                    resolve_commit(&source, branch).or_else(|_| resolve_commit(&source, "HEAD"));
+                match fallback {
+                    Ok(sha) => {
+                        warn!(
+                            target: "clone_pool::read_worktree",
+                            branch = %branch,
+                            fallback = %sha,
+                            error = %e,
+                            "read_worktree: branch tip unresolvable upstream \
+                             (merged+deleted?); opening read view at fallback. \
+                             By-sha ledger/retained reads are unaffected."
+                        );
+                        sha
+                    }
+                    Err(fe) => {
+                        return Err(CloneError::from(io::Error::other(format!(
+                            "read_worktree: cannot resolve {branch} tip \
+                             ({e}) and no fallback ref in pool source: {fe}"
+                        ))));
+                    }
                 }
             }
+        };
+
+        let worktree_str = worktree.to_string_lossy();
+        if worktree.exists() {
+            // Refresh this owner's existing read view to the current tip. A
+            // hard reset is safe — a read view holds nothing to preserve.
+            reset_to(&worktree, &checkout)?;
+        } else {
+            run_git(
+                &source,
+                &["worktree", "add", "--detach", &worktree_str, &checkout],
+            )?;
         }
+        checkout
     };
 
-    let worktree_str = worktree.to_string_lossy();
-    if worktree.exists() {
-        // Refresh this owner's existing read view to the current tip. A
-        // hard reset is safe — a read view holds nothing to preserve.
-        reset_to(&worktree, &checkout)?;
-    } else {
-        run_git(
-            &source,
-            &["worktree", "add", "--detach", &worktree_str, &checkout],
-        )?;
-    }
+    // A read view is a reader's claim on the commit it checked out, so it
+    // takes the same kind of retaining ref any other owner takes. Holding
+    // the view and keeping its objects are then one fact rather than two
+    // that can drift apart. A refresh (the worktree already existed above)
+    // replaces this view's previous lease rather than adding to it.
+    set_read_view_lease(
+        repo_dir,
+        &read_view_lease_namespace(owner_key, branch),
+        &checkout,
+    )?;
 
     info!(
         target: "clone_pool::read_worktree",
@@ -3199,6 +3252,94 @@ fn retain_commits(
     Ok(())
 }
 
+/// Anchor a read view's checkout at `sha` under `namespace`
+/// (`readview/<digest>`, see [`read_view_lease_namespace`]), replacing any
+/// lease this same view previously held for a different sha.
+///
+/// One retain-lock critical section: the new lease is written before any
+/// stale one is removed, so the view's current checkout is never
+/// momentarily unleased, and every ref left under `namespace` when this
+/// returns names `sha` — a refresh to a new tip does not leave the old
+/// tip's lease behind to accumulate across the view's lifetime.
+fn set_read_view_lease(repo_dir: &Path, namespace: &str, sha: &str) -> Result<(), CloneError> {
+    let target = source_repo(repo_dir);
+    let keep = refname::wip_ref(namespace, sha)?;
+    let prefix = refname::wip_prefix(namespace)?;
+
+    let _lock = PoolLock::acquire_retain(repo_dir)?;
+    reftxn::set_ref(&target, &keep, sha)?;
+
+    let out = Command::new("git")
+        .args(["for-each-ref", "--format=%(refname)", &prefix])
+        .current_dir(&target)
+        .output()?;
+    if !out.status.success() {
+        return Err(CloneError::from(io::Error::other(format!(
+            "git for-each-ref {prefix} in {target:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ))));
+    }
+    let stale: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != keep)
+        .map(str::to_string)
+        .collect();
+    reftxn::delete_refs(&target, &stale).map_err(CloneError::from)
+}
+
+/// Digests of every read-view worktree `git worktree list --porcelain`
+/// reports as `prunable` (an administrative entry whose checkout directory
+/// is gone) under `source`.
+///
+/// A pruned worktree's `(owner_key, branch)` identity isn't recorded
+/// anywhere once its directory is gone — [`RepoPool::prune_read_views`]
+/// has no owner registry to consult — but its *registered path* is still
+/// exactly what [`read_worktree_path`] built it as: `read-<digest>`. This
+/// recovers the digest from that path, which is also what
+/// [`read_view_lease_namespace`] keys the view's lease namespace by, so a
+/// pruned view's lease can be dropped without ever knowing its owner_key.
+fn prunable_read_view_digests(source: &Path) -> io::Result<Vec<String>> {
+    let out = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(source)
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "git worktree list --porcelain in {source:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut digests = Vec::new();
+    for block in text.split("\n\n") {
+        let mut path: Option<&str> = None;
+        let mut prunable = false;
+        for line in block.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(p);
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                prunable = true;
+            }
+        }
+        if !prunable {
+            continue;
+        }
+        let Some(name) = path
+            .and_then(|p| Path::new(p).file_name())
+            .and_then(|n| n.to_str())
+        else {
+            continue;
+        };
+        if let Some(digest) = name.strip_prefix(READ_VIEW_DIR_PREFIX) {
+            if !digest.is_empty() && digest.chars().all(|c| c.is_ascii_hexdigit()) {
+                digests.push(digest.to_string());
+            }
+        }
+    }
+    Ok(digests)
+}
+
 /// Remove all retained refs under the encoded `namespace` from the pool's
 /// mirror, in one atomic transaction: every ref goes, or none do.
 ///
@@ -4214,48 +4355,77 @@ impl RepoPool {
     /// worktrees (G9). Tip-resolve is non-fatal (G7): a deleted topic
     /// branch still yields a usable view for by-sha reads.
     ///
-    /// Pair with [`Self::reachable`] to classify a specific sha as
-    /// durably held vs not before instructing an agent to read it.
+    /// Opening the view anchors the commit it checks out with its own
+    /// retaining ref, using the same mechanism [`Self::retain_borrowed`]
+    /// does — [`Self::remove_read_view`] and [`Self::prune_read_views`]
+    /// release it, and a refresh replaces it rather than piling up a lease
+    /// per tip the view has ever held. That lease covers only the
+    /// checked-out commit: a reader that needs a *different* sha (say, one
+    /// it only learned about via [`Self::reachable`]) to remain valid takes
+    /// its own [`Self::retain_borrowed`] on that sha.
     pub fn read_worktree(&self, branch: &str, owner_key: &str) -> Result<PathBuf, CloneError> {
         read_worktree(&self.root, branch, owner_key)
     }
 
     /// Release the read view for `(branch, owner_key)` created by
-    /// [`Self::read_worktree`]: deregister it from the pool source repo and
-    /// delete the checkout. A no-op if that view was never created (or was
-    /// already released), so it is idempotent.
+    /// [`Self::read_worktree`]: deregister it from the pool source repo,
+    /// delete the checkout, and drop the view's own retention lease on the
+    /// commit it had checked out. A no-op if that view was never created
+    /// (or was already released), so it is idempotent.
     ///
     /// Read views are otherwise retained per `(owner_key, branch)` for the
     /// life of the pool; call this when a reader (e.g. a completed project)
-    /// is done so their checkouts don't accumulate. Serialized under the
-    /// pool lock — safe against a concurrent `read_worktree` for a
-    /// *different* owner, but must not run while this owner is still reading
-    /// its own view.
+    /// is done so their checkouts don't accumulate. The worktree removal is
+    /// serialized under the pool lock — safe against a concurrent
+    /// `read_worktree` for a *different* owner, but must not run while this
+    /// owner is still reading its own view; the lease drop that follows
+    /// takes the separate retain lock, after the pool lock is released.
     pub fn remove_read_view(&self, branch: &str, owner_key: &str) -> Result<(), CloneError> {
         let source = source_repo(&self.root);
         let worktree = read_worktree_path(&self.root, owner_key, branch);
-        let _lock = PoolLock::acquire(&self.root)?;
-        if source.exists() && worktree.exists() {
-            run_git(
-                &source,
-                &["worktree", "remove", "--force", &worktree.to_string_lossy()],
-            )?;
+        {
+            let _lock = PoolLock::acquire(&self.root)?;
+            if source.exists() && worktree.exists() {
+                run_git(
+                    &source,
+                    &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+                )?;
+            }
         }
-        Ok(())
+        drop_retained_refs(&self.root, &read_view_lease_namespace(owner_key, branch))
+            .map_err(CloneError::from)
     }
 
     /// Reclaim read-view worktrees whose checkout directories vanished
     /// out-of-band (crash cleanup): runs `git worktree prune` on the pool
     /// source repo, dropping the stale administrative registrations so they
-    /// don't leak. Live read views (dir still present) are untouched.
-    /// Serialized under the pool lock.
+    /// don't leak, and drops each pruned view's own retention lease along
+    /// with it. Live read views (dir still present) are untouched.
+    ///
+    /// A pruned worktree's `owner_key` isn't recorded anywhere once its
+    /// directory is gone, so its lease is recovered the same way
+    /// [`read_worktree_path`] named the worktree in the first place — from
+    /// the digest encoded in the registered worktree path itself (see
+    /// [`prunable_read_view_digests`]) — rather than through a separate
+    /// owner registry this function would otherwise have to keep in sync.
+    ///
+    /// The enumerate-and-prune step is serialized under the pool lock; each
+    /// reclaimed view's lease is then dropped under the separate retain
+    /// lock, after the pool lock is released.
     pub fn prune_read_views(&self) -> Result<(), CloneError> {
         let source = source_repo(&self.root);
         if !source.exists() {
             return Ok(());
         }
-        let _lock = PoolLock::acquire(&self.root)?;
-        run_git(&source, &["worktree", "prune"])?;
+        let digests = {
+            let _lock = PoolLock::acquire(&self.root)?;
+            let digests = prunable_read_view_digests(&source)?;
+            run_git(&source, &["worktree", "prune"])?;
+            digests
+        };
+        for digest in digests {
+            drop_retained_refs(&self.root, &format!("readview/{digest}"))?;
+        }
         Ok(())
     }
 
