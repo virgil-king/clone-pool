@@ -235,6 +235,84 @@ fn allocate_with_refname_follows_advanced_bare_upstream() {
     drop(clone);
 }
 
+/// Build a bare upstream with `main` plus one commit on each of
+/// `branches`, each commit's tree distinct from every other so a caller
+/// can tell, from the sha alone, which branch it came from. Returns the
+/// bare's path as a `String` (`RepoPool::init`/`ls-remote` take `&str`
+/// or a URL) alongside the `TempDir` guard that must stay alive for the
+/// bare to survive.
+fn upstream_with_branches(branches: &[&str]) -> (String, PathBuf, tempfile::TempDir) {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("upstream.git");
+    Command::new("git")
+        .args(["init", "--bare", "--initial-branch=main"])
+        .arg(&bare)
+        .output()
+        .unwrap();
+
+    let work = tmp.path().join("upstream-work");
+    Command::new("git")
+        .args(["clone"])
+        .arg(&bare)
+        .arg(&work)
+        .output()
+        .unwrap();
+    run_git(&work, &["config", "user.email", "test@example.com"]);
+    run_git(&work, &["config", "user.name", "Test"]);
+    run_git(&work, &["checkout", "-B", "main"]);
+    std::fs::write(work.join("README.md"), "# main\n").unwrap();
+    run_git(&work, &["add", "."]);
+    run_git(&work, &["commit", "-m", "initial"]);
+    run_git(&work, &["push", "-u", "origin", "main"]);
+
+    for &branch in branches {
+        run_git(&work, &["checkout", "-b", branch, "main"]);
+        std::fs::write(work.join(format!("{branch}.txt")), format!("{branch}\n")).unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", &format!("{branch}: distinct tip")]);
+        run_git(&work, &["push", "-u", "origin", branch]);
+    }
+
+    (bare.to_str().unwrap().to_string(), bare, tmp)
+}
+
+/// Task 8 regression for `ensure_branch`'s `FETCH_HEAD` race: two writers
+/// concurrently initializing **different** branches on the same mirror
+/// must never hand each other's commit to the wrong ref through shared
+/// fetch state. Before the fix, `ensure_branch` fetched into the shared
+/// `FETCH_HEAD` and then read it back to create the branch ref; a second
+/// thread's fetch could overwrite `FETCH_HEAD` between those two steps,
+/// so the first thread's `branch topic-a FETCH_HEAD` could create
+/// `refs/heads/topic-a` pointing at `topic-b`'s commit (or vice versa),
+/// silently and permanently — both calls report success.
+///
+/// The two `ensure_branch` calls genuinely run concurrently (real OS
+/// threads via `std::thread::scope`, not sequential calls dressed up as
+/// concurrent) against branches whose tips are distinct commits, so a
+/// misattribution is observable: each thread's returned sha must match
+/// the *same-named* branch's tip at the upstream, never the other
+/// branch's tip.
+#[test]
+fn concurrent_branch_init_never_points_a_branch_at_another_branch() {
+    let (up, bare, _g) = upstream_with_branches(&["topic-a", "topic-b"]);
+    let tmp = tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    repo.init(&up, "main").unwrap();
+
+    let (a, b) = std::thread::scope(|s| {
+        let ra = &repo;
+        let rb = &repo;
+        let ta = s.spawn(move || ra.ensure_branch("topic-a").unwrap());
+        let tb = s.spawn(move || rb.ensure_branch("topic-b").unwrap());
+        (ta.join().unwrap(), tb.join().unwrap())
+    });
+
+    let expect =
+        |br: &str| -> String { git_stdout(&bare, &["rev-parse", &format!("refs/heads/{br}")]) };
+    assert_eq!(a.as_str(), expect("topic-a"), "topic-a got its own commit");
+    assert_eq!(b.as_str(), expect("topic-b"), "topic-b got its own commit");
+}
+
 /// A hex-shaped branch name (e.g. `cafe`) is the sharper form of issue
 /// #56: nothing stops a branch from being named entirely in lowercase
 /// hex, so `"cafe"` is simultaneously a legal refname and a string
