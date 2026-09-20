@@ -72,6 +72,29 @@ fn git_stdout(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// `git commit -m <message>` with the author and committer dates pinned
+/// to a fixed instant, so a commit's sha depends only on its tree,
+/// parent, message, and identity — never on wall-clock time. A commit
+/// object embeds both timestamps, so two commits authored from identical
+/// tree/parent/identity/message inputs hash identically only when this
+/// is controlled explicitly; used where a test needs two independently
+/// authored commits to collide on the same sha.
+fn commit_with_fixed_date(dir: &Path, message: &str) {
+    let out = Command::new("git")
+        .args(["commit", "-m", message])
+        .current_dir(dir)
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git commit -m {message:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Build a bare upstream with one commit on `master` and return its
 /// path plus the SHA at `master`.
 fn make_bare_with_initial_commit(root: &Path) -> (PathBuf, String) {
@@ -263,7 +286,7 @@ fn allocate_succeeds_for_abbreviated_retain_only_commit() {
     run_git(&retain_src_dest, &["config", "user.name", "Test"]);
     std::fs::write(retain_src_dest.join("RETAIN_ONLY.txt"), "retain-only\n").unwrap();
     run_git(&retain_src_dest, &["add", "RETAIN_ONLY.txt"]);
-    run_git(&retain_src_dest, &["commit", "-m", "retain-only commit C"]);
+    commit_with_fixed_date(&retain_src_dest, "retain-only commit C");
     let sha_c = git_stdout(&retain_src_dest, &["rev-parse", "HEAD"]);
     let abbrev_c = &sha_c[..8];
     pool.retain_commits(&retain_src, "test-ns", &[Sha::new(sha_c.clone())])
@@ -308,12 +331,12 @@ fn allocate_succeeds_for_abbreviated_retain_only_commit() {
     run_git(&retain_src_2_dest, &["config", "user.name", "Test"]);
     std::fs::write(retain_src_2_dest.join("RETAIN_ONLY.txt"), "retain-only\n").unwrap();
     run_git(&retain_src_2_dest, &["add", "RETAIN_ONLY.txt"]);
-    run_git(
-        &retain_src_2_dest,
-        &["commit", "-m", "retain-only commit C"],
-    );
+    commit_with_fixed_date(&retain_src_2_dest, "retain-only commit C");
     let sha_c_2 = git_stdout(&retain_src_2_dest, &["rev-parse", "HEAD"]);
-    assert_eq!(sha_c_2, sha_c, "identical content must reproduce sha-C");
+    assert_eq!(
+        sha_c_2, sha_c,
+        "same tree/parent/identity/message/date must reproduce sha-C"
+    );
     pool2
         .retain_commits(&retain_src_2, "test-ns", &[Sha::new(sha_c_2)])
         .expect("retain_commits must succeed");
