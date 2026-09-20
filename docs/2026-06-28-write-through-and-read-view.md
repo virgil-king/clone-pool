@@ -13,15 +13,15 @@ Companion to: `2026-05-17-retained-objects.md`, `2026-05-26-storage-audit.md`,
 > **Historical design record — not current-behavior documentation.** This
 > file captures the decision and the alternatives weighed at the time; it is
 > not rewritten as the code evolves. For what the code does **now** — the
-> unified layout and its public API (`init_unified`, `record_merged`,
+> unified layout and its public API (`RepoPool::init`, `record_merged`,
 > `retain_borrowed`, `read_worktree` / `remove_read_view` / `prune_read_views`,
-> `reachable`, `is_unified`) — see `README.md` and the rustdoc. The "Settled
-> design" section immediately below is the chosen outcome; the later
+> `reachable`, `is_initialized`) — see `README.md` and the rustdoc. The
+> "Settled design" section immediately below is the chosen outcome; the later
 > "Design A" / "Design B" / `--shared` explorations are **superseded and
 > non-normative**. Some illustrative ref paths here (e.g.
-> `refs/retained/wip/<scope>/<sha>`) are aspirational: the implementation
-> anchors WIP under the caller's job namespace directly
-> (`refs/retained/<namespace>/<sha>`).
+> `refs/retained/wip/<scope>/<sha>`) are aspirational: for the ref path a
+> retained WIP commit actually anchors at, see the `refname` module's
+> rustdoc.
 
 ## Settled design (simplification audit v2)
 

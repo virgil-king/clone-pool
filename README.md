@@ -101,7 +101,7 @@ for contracts):
 ## Quickstart
 
 ```bash
-# Initialize a template from an existing local repo (or any URL).
+# Initialize a mirror from an existing local repo (or any URL).
 clone-pool add /tmp/mypool myrepo https://github.com/foo/bar.git --branch main
 # prints the resolved HEAD SHA, e.g. 3a2b1c0...
 
@@ -122,14 +122,14 @@ clone-pool status /tmp/mypool
 
 | Command | Purpose |
 |---|---|
-| `add <pool-dir> <name> <url> --branch <b>` | Create the template for a new repo in the pool. |
-| `ensure <pool-dir> <name> --branch <b>` | Ensure the template has branch `<b>` (fetches if missing). Prints the SHA. |
+| `add <pool-dir> <name> <url> --branch <b>` | Create the mirror for a new repo in the pool. |
+| `ensure <pool-dir> <name> --branch <b>` | Ensure the mirror has branch `<b>` (fetches if missing). Prints the SHA. |
 | `acquire <pool-dir> <name> <dest> --commit <sha>` | Allocate a clone at `<dest>`, checked out to `<sha>`. |
 | `release <clone-dir> <pool-dir> <name>` | Return a clone to the pool's recycled slots. Fails on dirty tracked files. |
 | `discard <clone-dir> <pool-dir> <name>` | Hard-reset and clean to throw away in-progress work. |
 | `validate <clone-dir> <pool-dir> <name> --commit <sha>` | Check the clone is clean and contains `<sha>`. Exits 1 on problems. |
-| `status <pool-dir>` | Show each template's HEAD and recycled slot count. |
-| `clean <pool-dir> [<name>]` | Remove recycled slots for one repo or all repos. Templates are kept. |
+| `status <pool-dir>` | Show each mirror's HEAD and recycled slot count. |
+| `clean <pool-dir> [<name>]` | Remove recycled slots for one repo or all repos. Mirrors are kept. |
 
 Exit codes: `0` success, `1` operation failure, `2` bad arguments.
 
@@ -187,7 +187,7 @@ Other surface highlights:
   — GitHub-style pre-merge check + atomic apply. Preflight snapshots
   upstream's current branch tip and checks fast-forward eligibility;
   push does a `--force-with-lease` compare-and-swap from the retain
-  repo to the template's `origin`. No clone allocated and no template
+  repo to the mirror's `origin`. No clone allocated and no mirror
   mutation. Concurrent mergers see `Pushed` (winner), `AlreadyAtTip`
   (same SHA), `LeaseStale` (retry after re-preflight), or
   `NotFastForward` (terminal — must rebase).
@@ -220,7 +220,7 @@ Other surface highlights:
   fetch <remote> <refspec>` against an arbitrary remote (URL, local
   path, or named remote already configured in the clone). Pairs with
   `fetch_from_template` when callers need to pull from somewhere
-  other than the template — e.g. a build sandbox fetching a PR head
+  other than the mirror — e.g. a build sandbox fetching a PR head
   ref from a fork. The method does not add/remove remotes; named-
   remote management is the caller's responsibility.
 - `AllocatedClone::status() -> Status` — structured snapshot of `git
@@ -253,7 +253,7 @@ removes them. `RepoPool::clean()` is the only built-in eviction. Call
 it after load drops, on a schedule, or at operator request.
 
 **`RepoPool::resolve(refspec)` returns the pool's local view, which
-may be stale.** Resolution tries `git rev-parse` against the template's
+may be stale.** Resolution tries `git rev-parse` against the mirror's
 local refs first; it only falls back to a fetch when the ref name isn't
 known locally. A branch the pool has seen before is reported at the SHA
 it had at last fetch, not upstream's current tip. Call
@@ -263,7 +263,7 @@ known branch; for that, allocate a clone and use `git fetch origin`
 inside it). For commit SHAs the staleness question doesn't apply — a
 SHA names one commit whatever any branch has since done. A SHA the pool
 has not seen, **including an abbreviated one**, resolves by fetching the
-history behind origin's branches and tags into the template and matching
+history behind origin's branches and tags into the mirror and matching
 against that, so any commit origin publishes resolves whether or not it
 sits at a branch tip. A refspec that resolves nowhere is reported as the
 terminal `CloneError::UnresolvableRef`, whose message names what was
@@ -278,6 +278,16 @@ all-or-nothing delete) and run `git -C <repo_dir>/pool.git gc
 --prune=now` periodically if the mirror grows large. See
 [`docs/2026-05-17-retained-objects.md`](docs/2026-05-17-retained-objects.md)
 for the full lifecycle.
+
+Run that `gc` only when no `retain_commits` / `drop_retained` /
+`record_merged` call is in flight against the same mirror: git's
+`--prune=now` can race a just-classified object (one a concurrent
+writer has anchored a ref to but whose ref transaction git's own
+object-scanning pass hasn't yet observed) and fail loudly rather than
+prune it silently. Because recycled slots hardlink objects out of the
+mirror, a `gc --prune=now` reclaims only what no live slot still
+references — expect it to free less than the mirror's on-disk growth
+would suggest while slots are in use.
 
 `RepoPool::read_worktree` writes into that same `refs/retained/wip/`
 namespace too, under a `readview/<digest>` prefix scoped to one

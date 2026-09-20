@@ -20,7 +20,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Initialize a template repo in the pool from a source URL or local path.
+    /// Initialize a repo's mirror in the pool from a source URL or local path.
     Add {
         /// Root of the pool directory.
         pool_dir: PathBuf,
@@ -33,7 +33,7 @@ enum Command {
         branch: String,
     },
 
-    /// Ensure the template has a branch, fetching it if missing. Prints the resolved SHA.
+    /// Ensure the mirror has a branch, fetching it if missing. Prints the resolved SHA.
     Ensure {
         pool_dir: PathBuf,
         name: String,
@@ -76,7 +76,7 @@ enum Command {
         commit: String,
     },
 
-    /// Show each repo's template HEAD and recycled slot count.
+    /// Show each repo's mirror HEAD and recycled slot count.
     Status { pool_dir: PathBuf },
 
     /// Remove recycled slots for a repo (or all repos if <name> omitted).
@@ -157,7 +157,7 @@ fn cmd_add(pool_dir: &Path, name: &str, url: &str, branch: &str) -> Result<(), C
     let repo = Pool::open(pool_dir).repo(name);
     if repo.is_initialized() {
         return Err(CliError::Operation(format!(
-            "template already exists for {} in {}",
+            "mirror already exists for {} in {}",
             name,
             pool_dir.display()
         )));
@@ -171,7 +171,7 @@ fn cmd_ensure(pool_dir: &Path, name: &str, branch: &str) -> Result<(), CliError>
     let repo = Pool::open(pool_dir).repo(name);
     if !repo.is_initialized() {
         return Err(CliError::Operation(format!(
-            "template does not exist for {} in {} — use `add` first",
+            "mirror does not exist for {} in {} — use `add` first",
             name,
             pool_dir.display()
         )));
@@ -185,7 +185,7 @@ fn cmd_acquire(pool_dir: &Path, name: &str, dest: &Path, commit: &str) -> Result
     let repo = Pool::open(pool_dir).repo(name);
     if !repo.is_initialized() {
         return Err(CliError::Operation(format!(
-            "template does not exist for {} in {} — use `add` first",
+            "mirror does not exist for {} in {} — use `add` first",
             name,
             pool_dir.display()
         )));

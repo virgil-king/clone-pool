@@ -1,5 +1,23 @@
 # clone-pool Storage Rework Implementation Plan
 
+> **Historical planning record — not current-behavior documentation.** This
+> plan captures the task breakdown drafted before execution; it is not
+> rewritten to match what execution found. Known respects in which it is
+> superseded:
+>
+> - The worktree/branch named below (`.worktrees/codex-review-write-through`,
+>   `review/write-through-read-view`) is not where the work landed.
+> - The `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` hooks
+>   workaround this plan mandates before every test command is unneeded: the
+>   suite isolates itself from global git hooks via `.cargo/config.toml`, and
+>   plain `cargo test` is correct.
+> - The `git update-ref --stdin -z` stdin payload this plan specifies for
+>   `reftxn.rs` (the `update\0<refname>\0...` framing) does not parse: git's
+>   `-z` protocol separates the command word from the refname with a space,
+>   not a NUL. `src/reftxn.rs` uses the working framing.
+>
+> For what the code does now, see `README.md` and the rustdoc.
+>
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Rework clone-pool's storage mechanism so the unified-mirror + write-through-ledger architecture actually holds its invariants, fixing the correctness bugs two independent reviews reproduced.
