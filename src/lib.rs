@@ -3193,12 +3193,13 @@ fn retain_commits(
     }
 
     // Validate the namespace once, up front — before any network I/O or
-    // object import runs. `wip_ref` below is called per-item only after
-    // `ensure_source_complete` may run a full deepen fetch and after
-    // `import_sha` has already landed objects into the retain repo, so
-    // deferring the check to those call sites would let an illegal
-    // namespace fail after that work, leaving unanchored objects behind
-    // and the call partially applied.
+    // object import runs — and keep the encoded prefix so the per-item
+    // ref paths below (`{wip_prefix}{sha}`) don't re-validate. Deferring
+    // this to the per-item ref-path construction would let it run only
+    // after `ensure_source_complete` may run a full deepen fetch and
+    // after `import_sha` has already landed objects into the retain
+    // repo, so an illegal namespace would fail after that work, leaving
+    // unanchored objects behind and the call partially applied.
     let wip_prefix = refname::wip_prefix(namespace)?;
 
     // Retained WIP refs land in the pool's mirror, built by
