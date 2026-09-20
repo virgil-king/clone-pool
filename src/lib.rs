@@ -614,9 +614,9 @@ fn ls_remote_branch(upstream_url: &str, branch: &str) -> io::Result<Option<Strin
 }
 
 /// Single-SHA fetch from upstream into `dir` so the ancestry check can
-/// reason about a commit that's currently only known upstream. Stores
-/// it under FETCH_HEAD (and as a reachable object); no branch ref is
-/// created in `dir`.
+/// reason about a commit that's currently only known upstream. Lands the
+/// object as a reachable object in `dir`'s store; creates no branch ref
+/// and writes no `FETCH_HEAD`.
 fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
     // `git fetch <url> <sha>` requires the server to permit fetching
     // arbitrary SHAs (uploadpack.allowAnySHA1InWant or allowReachable).
@@ -626,8 +626,8 @@ fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
     // `--no-write-fetch-head`: a by-explicit-sha object-materialization fetch.
     // Callers resolve the object by its known sha, never via FETCH_HEAD, so
     // suppressing the FETCH_HEAD write keeps this (often lock-free) fetch from
-    // racing a concurrent `ensure_branch`/allocator that reads FETCH_HEAD in
-    // the same repo.
+    // racing any concurrent writer in the same repo that reads or writes
+    // FETCH_HEAD.
     run_git(
         dir,
         &[
@@ -1040,21 +1040,45 @@ fn git_init_bare(dest: &Path) -> io::Result<()> {
 /// calling (e.g. via `ensure_pool_mirror`, which also returns the local
 /// resolution but is documented to update an existing mirror's branch
 /// pointer, or by issuing a `git fetch` themselves).
+///
+/// A missing branch is resolved to a concrete upstream oid first
+/// (`ls-remote`), then that oid is fetched by sha, then the local ref is
+/// created at it under a compare-and-swap
+/// ([`reftxn::create_ref`]). Nothing is carried between those steps in
+/// repo-wide state, so two calls racing to initialize *different*
+/// branches on the same mirror cannot hand each other's commit to the
+/// wrong ref; a losing `create_ref` re-reads the winner's value rather
+/// than overwriting it.
 fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
     let source = source_repo(repo_dir);
     let check = Command::new("git")
         .args(["rev-parse", "--verify", branch])
         .current_dir(&source)
         .output()?;
-    if !check.status.success() {
-        // The mirror is non-shallow by design (it roots the manager read
-        // view, which must `git show` arbitrary shas without a shallow
-        // boundary), so a freshly-added topic branch is fetched at full
-        // depth.
-        run_git(&source, &["fetch", "origin", branch])?;
-        run_git(&source, &["branch", branch, "FETCH_HEAD"])?;
+    if check.status.success() {
+        return resolve_commit(&source, branch);
     }
-    resolve_commit(&source, branch)
+
+    let upstream_url = template_origin_url(repo_dir)?;
+    let oid = ls_remote_branch(&upstream_url, branch)?.ok_or_else(|| {
+        unresolvable(
+            &source,
+            branch,
+            &[format!(
+                "ls-remote against origin ({upstream_url}) found no refs/heads/{branch}"
+            )],
+        )
+    })?;
+    // The mirror is non-shallow by design (it roots the manager read view,
+    // which must `git show` arbitrary shas without a shallow boundary), so
+    // a freshly-added topic branch is fetched at full depth.
+    fetch_sha_into(&source, &upstream_url, &oid)?;
+    if !reftxn::create_ref(&source, &format!("refs/heads/{branch}"), &oid)? {
+        // Another writer created `branch` first; its value is
+        // authoritative, so read it back rather than overwrite it.
+        return resolve_commit(&source, branch);
+    }
+    Ok(oid)
 }
 
 /// Build the mirror at `dest` (a bare `pool.git`): `git init --bare`,
