@@ -276,15 +276,14 @@ fn upstream_with_branches(branches: &[&str]) -> (String, PathBuf, tempfile::Temp
     (bare.to_str().unwrap().to_string(), bare, tmp)
 }
 
-/// Task 8 regression for `ensure_branch`'s `FETCH_HEAD` race: two writers
-/// concurrently initializing **different** branches on the same mirror
-/// must never hand each other's commit to the wrong ref through shared
-/// fetch state. Before the fix, `ensure_branch` fetched into the shared
-/// `FETCH_HEAD` and then read it back to create the branch ref; a second
-/// thread's fetch could overwrite `FETCH_HEAD` between those two steps,
-/// so the first thread's `branch topic-a FETCH_HEAD` could create
-/// `refs/heads/topic-a` pointing at `topic-b`'s commit (or vice versa),
-/// silently and permanently — both calls report success.
+/// Two writers concurrently initializing **different** branches on the
+/// same mirror must not share fetch state, so each branch ref lands at
+/// its own upstream commit and never at another branch's commit.
+/// `ensure_branch` resolves a missing branch to a concrete upstream oid,
+/// fetches that oid directly, and creates the ref under a
+/// compare-and-swap; nothing is carried between those steps in
+/// repo-wide state, so two threads resolving different branches cannot
+/// hand each other the wrong commit.
 ///
 /// The two `ensure_branch` calls genuinely run concurrently (real OS
 /// threads via `std::thread::scope`, not sequential calls dressed up as
