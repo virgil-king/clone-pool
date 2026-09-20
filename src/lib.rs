@@ -1384,10 +1384,12 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
 /// checked-out state. The worktree is a view only: it is never registered
 /// as an allocation, retained, or returned as a writable clone.
 ///
-/// Holds the pool lock for the duration. The operation registers a
-/// linked worktree in the mirror's git metadata and creates a directory
-/// under `repo_dir`, so it is serialized against itself and against the
-/// other structural pool mutators.
+/// Resolves the branch tip against origin before taking the pool lock,
+/// since that resolution is origin network I/O. Only the local worktree
+/// checkout holds the pool lock: it registers a linked worktree in the
+/// mirror's git metadata and creates a directory under `repo_dir`, so that
+/// step is serialized against itself and against the other structural
+/// pool mutators.
 fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
     let template = source_repo(repo_dir);
     let worktree = tip_worktree_path(repo_dir, branch);
@@ -1399,16 +1401,19 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
         "tip_worktree: entry"
     );
 
-    let _lock = PoolLock::acquire(repo_dir)?;
-
     // Resolve the branch tip against origin, so the worktree reflects the
     // real upstream tip rather than the template's branch label (which the
     // pool keeps present-but-not-current — it lands objects but never
     // advances `refs/heads/*`). `resolve_input_to_sha` ls-remotes origin
     // for the authoritative sha, then a sha-direct fetch lands the objects
     // without touching `refs/heads/*` or `FETCH_HEAD`, preserving the
-    // resolver's lock-free, race-safe property.
+    // resolver's lock-free, race-safe property. This runs before the pool
+    // lock is taken: it is origin network I/O, and the pool lock otherwise
+    // serializes every allocation in the pool, so holding it across a
+    // network round-trip would stall all of them on this one resolution.
     let tip = resolve_input_to_sha(&template, branch)?;
+
+    let _lock = PoolLock::acquire(repo_dir)?;
 
     if worktree.exists() {
         // Refresh the existing worktree to the current tip. A hard reset
@@ -1465,12 +1470,16 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
 /// the branch still exists. Only a mirror with *no* resolvable ref at all
 /// is a hard error.
 ///
-/// Holds the pool lock across the resolve-and-checkout phase (registers a
-/// linked worktree and creates a directory under `repo_dir`), like
-/// [`tip_worktree`]. The lease write that follows (see below) takes the
-/// separate retain lock only after the pool lock is released, so the two
-/// locks — which the module-level docs guarantee never nest — stay that
-/// way here too.
+/// Resolves the branch tip against origin *before* taking the pool lock:
+/// that resolution does origin network I/O (an `ls-remote`, and on a miss
+/// a sha-direct fetch), and the pool lock otherwise serializes every
+/// allocation in the pool — holding it across a network round-trip would
+/// stall all of them on this one read view. Only the local worktree
+/// checkout (registering a linked worktree and creating a directory under
+/// `repo_dir`) holds the pool lock. The lease write that follows (see
+/// below) takes the separate retain lock only after the pool lock is
+/// released, so the two locks — which the module-level docs guarantee
+/// never nest — stay that way here too.
 ///
 /// Anchors the checked-out commit with its own retaining ref before
 /// returning: opening a read view is itself the commit's lease, so
@@ -1494,44 +1503,51 @@ fn read_worktree(repo_dir: &Path, branch: &str, owner_key: &str) -> Result<PathB
         "read_worktree: entry"
     );
 
-    let checkout = {
-        let _lock = PoolLock::acquire(repo_dir)?;
-
-        // Resolve the branch tip against origin so the view opens at the
-        // real upstream tip — but never let an unresolvable tip deny the
-        // manager its by-sha ledger reads (G7).
-        let checkout = match resolve_input_to_sha(&source, branch) {
-            Ok(tip) => tip,
-            Err(e) => {
-                // Fall back to a stored last-known tip: the mirror's local
-                // label for `branch` (kept present-but-not-current), else
-                // the mirror's HEAD. Either is a valid GC-rooted checkout
-                // point; the manager's actual targets are read by sha from
-                // the full ODB regardless of which commit is checked out.
-                let fallback =
-                    resolve_commit(&source, branch).or_else(|_| resolve_commit(&source, "HEAD"));
-                match fallback {
-                    Ok(sha) => {
-                        warn!(
-                            target: "clone_pool::read_worktree",
-                            branch = %branch,
-                            fallback = %sha,
-                            error = %e,
-                            "read_worktree: branch tip unresolvable upstream \
-                             (merged+deleted?); opening read view at fallback. \
-                             By-sha ledger/retained reads are unaffected."
-                        );
-                        sha
-                    }
-                    Err(fe) => {
-                        return Err(CloneError::from(io::Error::other(format!(
-                            "read_worktree: cannot resolve {branch} tip \
-                             ({e}) and no fallback ref in pool source: {fe}"
-                        ))));
-                    }
+    // Resolve the branch tip against origin so the view opens at the real
+    // upstream tip — but never let an unresolvable tip deny the manager its
+    // by-sha ledger reads (G7). This does origin network I/O
+    // (`resolve_input_to_sha` ls-remotes and, on a miss, fetches), so it
+    // runs before the pool lock is taken: the lock serializes local
+    // claim/structural work across the whole pool, and holding it across a
+    // network round-trip to origin would stall every allocation in the pool
+    // on this one resolution.
+    let checkout = match resolve_input_to_sha(&source, branch) {
+        Ok(tip) => tip,
+        Err(e) => {
+            // Fall back to a stored last-known tip: the mirror's local
+            // label for `branch` (kept present-but-not-current), else
+            // the mirror's HEAD. Either is a valid GC-rooted checkout
+            // point; the manager's actual targets are read by sha from
+            // the full ODB regardless of which commit is checked out.
+            // Both candidates are local-only lookups, so this fallback
+            // needs no lock either.
+            let fallback =
+                resolve_commit(&source, branch).or_else(|_| resolve_commit(&source, "HEAD"));
+            match fallback {
+                Ok(sha) => {
+                    warn!(
+                        target: "clone_pool::read_worktree",
+                        branch = %branch,
+                        fallback = %sha,
+                        error = %e,
+                        "read_worktree: branch tip unresolvable upstream \
+                         (merged+deleted?); opening read view at fallback. \
+                         By-sha ledger/retained reads are unaffected."
+                    );
+                    sha
+                }
+                Err(fe) => {
+                    return Err(CloneError::from(io::Error::other(format!(
+                        "read_worktree: cannot resolve {branch} tip \
+                         ({e}) and no fallback ref in pool source: {fe}"
+                    ))));
                 }
             }
-        };
+        }
+    };
+
+    {
+        let _lock = PoolLock::acquire(repo_dir)?;
 
         let worktree_str = worktree.to_string_lossy();
         if worktree.exists() {
@@ -1544,8 +1560,7 @@ fn read_worktree(repo_dir: &Path, branch: &str, owner_key: &str) -> Result<PathB
                 &["worktree", "add", "--detach", &worktree_str, &checkout],
             )?;
         }
-        checkout
-    };
+    }
 
     // A read view is a reader's claim on the commit it checked out, so it
     // takes the same kind of retaining ref any other owner takes. Holding
@@ -9702,6 +9717,145 @@ mod tests {
         assert!(
             clone_dir.exists(),
             "reuse_at must not rename the clone directory",
+        );
+    }
+
+    /// `read_worktree` must release the pool lock *before* resolving the
+    /// branch tip against origin: that resolution is what does origin
+    /// network I/O (`resolve_input_to_sha`'s ls-remote and, on a miss, its
+    /// sha-direct fetch), and the pool lock otherwise serializes every
+    /// allocation in the pool, so holding it across that round-trip would
+    /// stall all of them on one manager opening a read view.
+    ///
+    /// Proven the same way as `reuse_at_drops_lock_before_fetch_phase`:
+    /// install a `packObjectsHook` that sleeps for a fixed window when the
+    /// pool's origin serves a fetch, advance origin past the mirror's
+    /// locally-known tip so resolution is forced down the fetch path (the
+    /// slow hook fires), run `read_worktree` in a worker thread, and probe
+    /// the pool lock with `flock(LOCK_EX|LOCK_NB)` from the test thread
+    /// while the worker runs. If resolution held the lock, the lock would
+    /// be busy for the whole sleep window and nearly every probe would
+    /// fail; with resolution hoisted above the lock, probes succeed for
+    /// the overwhelming majority of the run.
+    #[test]
+    fn read_worktree_drops_lock_before_resolve_phase() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = Arc::new(init_mirror(tmp.path(), "repo", &source));
+        let branch = source_default_branch(&source);
+
+        // A pack-objects hook that sleeps only when the served repo
+        // carries the sentinel. `packObjectsHook` is honored solely from
+        // protected configuration, so we deliver it via GIT_CONFIG_GLOBAL
+        // (an env file is protected scope). The hook runs with cwd = the
+        // served git dir; `source` is bare, so it *is* its own git dir and
+        // the sentinel lives at its root.
+        let hook = tmp.path().join("slow-pack-hook.sh");
+        fs::write(
+            &hook,
+            "#!/bin/sh\nif [ -f \"$(pwd)/slow-fetch-sentinel\" ]; then sleep 2; fi\nexec \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let global_cfg = tmp.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            format!("[uploadpack]\n\tpackObjectsHook = {}\n", hook.display()),
+        )
+        .unwrap();
+        let sentinel = source.join("slow-fetch-sentinel");
+        fs::write(&sentinel, b"").unwrap();
+        // RAII guard: clear GIT_CONFIG_GLOBAL on scope exit, including on a
+        // panic. A leaked GIT_CONFIG_GLOBAL points at a hook script inside
+        // the about-to-be-dropped tempdir, after which every other test's
+        // smart `git fetch` in this process fails.
+        struct GitConfigGlobalGuard;
+        impl Drop for GitConfigGlobalGuard {
+            fn drop(&mut self) {
+                std::env::remove_var("GIT_CONFIG_GLOBAL");
+            }
+        }
+        std::env::set_var("GIT_CONFIG_GLOBAL", &global_cfg);
+        let _git_config_guard = GitConfigGlobalGuard;
+
+        // Advance origin by a commit so the mirror's cached tip is stale
+        // and `read_worktree`'s resolve step must fetch the new commit —
+        // driving it through the slow hook.
+        let work = tmp.path().join("source-work");
+        fs::write(work.join("advance.txt"), "advance").unwrap();
+        run_git(&work, &["add", "."]).unwrap();
+        run_git(&work, &["commit", "--no-verify", "-m", "advance"]).unwrap();
+        run_git(&work, &["push"]).unwrap();
+        let new_commit = Arc::new(head_commit(&work));
+
+        // Run read_worktree in a worker, released by a barrier so the test
+        // thread starts probing at the same moment.
+        let barrier = Arc::new(Barrier::new(2));
+        let rd_worker = Arc::clone(&rd);
+        let branch_worker = branch.clone();
+        let b = Arc::clone(&barrier);
+        let worker = thread::spawn(move || {
+            b.wait();
+            read_worktree(&rd_worker, &branch_worker, "owner-1")
+        });
+
+        // Separate fd on the pool lock for non-blocking probing.
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path(&rd))
+            .unwrap();
+
+        barrier.wait();
+
+        let mut probes_total: u32 = 0;
+        let mut probes_succeeded: u32 = 0;
+        let probe_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            // SAFETY: `probe` owns the fd for the call's duration.
+            let ret = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            probes_total += 1;
+            if ret == 0 {
+                probes_succeeded += 1;
+                let _ = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+            }
+            if worker.is_finished() {
+                break;
+            }
+            if Instant::now() > probe_deadline {
+                panic!("read_worktree worker did not finish within 15s");
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+
+        let worktree = worker.join().unwrap().unwrap();
+        // GIT_CONFIG_GLOBAL is cleared by `_git_config_guard` on scope exit
+        // (panic-safe), so it is not removed inline here.
+
+        let success_rate = (probes_succeeded as f64) / (probes_total.max(1) as f64);
+        assert!(
+            success_rate > 0.5,
+            "pool lock was observed busy on {}/{} probes ({:.1}%) while \
+             read_worktree resolved the branch tip against origin. That \
+             resolution must run lock-free, so the lock should be free for \
+             nearly the whole window.",
+            probes_total - probes_succeeded,
+            probes_total,
+            (1.0 - success_rate) * 100.0,
+        );
+
+        // Sanity: read_worktree actually landed at the new commit.
+        assert_eq!(
+            head_commit(&worktree),
+            *new_commit,
+            "read_worktree must check out the resolved origin tip",
         );
     }
 
