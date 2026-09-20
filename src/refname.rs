@@ -14,8 +14,8 @@
 //! freely recursive. Encoding is injective, so a namespace round-trips.
 //!
 //! A component is also refused when git cannot put it in a ref name
-//! (contains `..`, starts with `.`, ends with `.lock`, or contains a
-//! space or one of `~^:?*[\` or an ASCII control character), since
+//! (contains `..` or `@{`, starts with `.`, ends with `.lock`, or contains
+//! a space or one of `~^:?*[\` or an ASCII control character), since
 //! producing a legal ref path is this module's entire job.
 
 use std::io;
@@ -26,6 +26,7 @@ pub(crate) const MERGED_PREFIX: &str = "refs/retained/merged/";
 /// Reject a component git cannot put in a ref name.
 fn check_legal_component(namespace: &str, component: &str) -> Result<(), io::Error> {
     let illegal = component.contains("..")
+        || component.contains("@{")
         || component.starts_with('.')
         || component.ends_with(".lock")
         || component.chars().any(|c| {
@@ -158,6 +159,7 @@ mod tests {
             "a[b",
             "a\\b",
             "a\tb",
+            "feature@{0}",
         ] {
             assert!(encode_namespace(ns).is_err(), "{ns:?} must be refused");
         }

@@ -26,12 +26,20 @@
 //! Coordination uses two distinct advisory file locks (the details below
 //! are a high-level overview; the exact mechanics remain internal):
 //!
-//! - **Pool lock** (`lock` file): held only during the *claim* phase of an
-//!   allocation — initializing the anchor, writing the allocation record,
-//!   and reserving a slot (either renaming a recycled slot into place or
-//!   deciding to fresh-clone). It is released before the slow git work, so
-//!   clone materialization (fetch / clone / reset / clean) runs lock-free
-//!   and concurrent allocations proceed in parallel.
+//! - **Pool lock** (`lock` file): serializes structural mutation of a
+//!   repo's pool state. For [`RepoPool::allocate`] it is held only during
+//!   the *claim* phase — initializing the anchor, writing the allocation
+//!   record, and reserving a slot (either renaming a recycled slot into
+//!   place or deciding to fresh-clone) — and released before the slow git
+//!   work, so clone materialization (fetch / clone / reset / clean) runs
+//!   lock-free and concurrent allocations proceed in parallel. It is also
+//!   held by a pool's first-ever mirror build (a full, non-shallow origin
+//!   fetch, taken only while no mirror yet exists to observe lock-free)
+//!   and by the local worktree checkout step of [`RepoPool::tip_worktree`]
+//!   and [`RepoPool::read_worktree`] — registering a linked worktree and
+//!   creating a directory under the repo root. Both worktree calls resolve
+//!   the target tip against origin *before* taking the lock, so that
+//!   network round-trip never holds it.
 //! - **Retain lock** (`retained.lock` file): a separate lock guarding
 //!   structural mutations of the mirror's retained refs. It is
 //!   deliberately kept distinct from the pool lock — they lock different
@@ -192,7 +200,15 @@ fn read_worktree_path(repo_dir: &Path, owner_key: &str, branch: &str) -> PathBuf
 /// pruned view's lease namespace straight from the worktree path git
 /// reports as stale, with no separate owner registry to keep in sync.
 fn read_view_lease_namespace(owner_key: &str, branch: &str) -> String {
-    format!("readview/{}", read_view_digest(owner_key, branch))
+    read_view_lease_namespace_for_digest(&read_view_digest(owner_key, branch))
+}
+
+/// [`read_view_lease_namespace`] for a digest already in hand (e.g. one
+/// [`prunable_read_view_digests`] recovered from a worktree path), so
+/// callers that don't have the original `(owner_key, branch)` pair still
+/// spell the `readview/<digest>` namespace the same one way.
+fn read_view_lease_namespace_for_digest(digest: &str) -> String {
+    format!("readview/{digest}")
 }
 
 /// Anchor commit file: `<repo_dir>/anchor`. Holds the commit every
@@ -3099,20 +3115,17 @@ fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
         run_git(clone_dir, &["fetch", template_str])?;
         // Still missing? The commit may be a retained WIP commit that
-        // only lives in the bare retain repo. Fetch it by SHA (lands
+        // only lives in the bare retain repo — the same `pool.git`
+        // mirror `template` already points at. Fetch it by SHA (lands
         // under FETCH_HEAD without creating any refs/retained ref in the
-        // clone; reset_to pins it as reachable from HEAD).
-        if !has_commit(clone_dir, new_commit)? {
-            let retain_repo = source_repo(repo_dir);
-            if retain_repo.exists() && has_commit(&retain_repo, new_commit)? {
-                let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
-                })?;
-                run_git(
-                    clone_dir,
-                    &["fetch", "--no-tags", retain_repo_str, new_commit],
-                )?;
-            }
+        // clone; reset_to pins it as reachable from HEAD). `git fetch`'s
+        // want line requires a complete object id, so canonicalize a
+        // possibly-abbreviated `new_commit` against the mirror first —
+        // an abbreviation sent over the wire fails with "couldn't find
+        // remote ref", matching the sibling fetch-by-sha sites.
+        if !has_commit(clone_dir, new_commit)? && has_commit(&template, new_commit)? {
+            let full_sha = canonicalize_commit(&template, new_commit)?;
+            run_git(clone_dir, &["fetch", "--no-tags", template_str, &full_sha])?;
         }
     }
     reset_to(clone_dir, new_commit)?;
@@ -3178,6 +3191,15 @@ fn retain_commits(
     if retain_shas.is_empty() {
         return Ok(());
     }
+
+    // Validate the namespace once, up front — before any network I/O or
+    // object import runs. `wip_ref` below is called per-item only after
+    // `ensure_source_complete` may run a full deepen fetch and after
+    // `import_sha` has already landed objects into the retain repo, so
+    // deferring the check to those call sites would let an illegal
+    // namespace fail after that work, leaving unanchored objects behind
+    // and the call partially applied.
+    let wip_prefix = refname::wip_prefix(namespace)?;
 
     // Retained WIP refs land in the pool's mirror, built by
     // `RepoPool::init`. The mirror carries the `origin` remote a later
@@ -3267,11 +3289,7 @@ fn retain_commits(
             // no-op, so this stays idempotent.
             Retention::AlreadyPresent(sha) => {
                 let sha_str = sha.as_str();
-                reftxn::set_ref(
-                    &retain_repo,
-                    &refname::wip_ref(namespace, sha_str)?,
-                    sha_str,
-                )?;
+                reftxn::set_ref(&retain_repo, &format!("{wip_prefix}{sha_str}"), sha_str)?;
             }
             // Fetch the commit object from `clone_dir` into the bare
             // retain repo, then anchor it under the encoded namespace so
@@ -3286,11 +3304,7 @@ fn retain_commits(
             Retention::NeedsImport(sha) => {
                 let sha_str = sha.as_str();
                 import_sha(&retain_repo, clone_dir, sha_str)?;
-                reftxn::set_ref(
-                    &retain_repo,
-                    &refname::wip_ref(namespace, sha_str)?,
-                    sha_str,
-                )?;
+                reftxn::set_ref(&retain_repo, &format!("{wip_prefix}{sha_str}"), sha_str)?;
             }
         }
     }
@@ -4498,7 +4512,7 @@ impl RepoPool {
             digests
         };
         for digest in digests {
-            drop_retained_refs(&self.root, &format!("readview/{digest}"))?;
+            drop_retained_refs(&self.root, &read_view_lease_namespace_for_digest(&digest))?;
         }
         Ok(())
     }
