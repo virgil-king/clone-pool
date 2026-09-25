@@ -1,7 +1,8 @@
 # clone-pool — Session Ownership & Agent Plugin — Design (v2)
 
 Date: 2026-09-13
-Status: approved
+Status: approved; plugin ownership model and Codex scope revised by
+`2026-09-24-per-agent-ownership-and-codex.md`
 
 ## Summary
 

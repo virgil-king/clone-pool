@@ -224,20 +224,21 @@ those errors.
 ## Session ownership & the agent plugin
 
 `acquire --session <id>` / `release --session <id>` record and clear a
-durable ownership entry (one JSON file per session under
+durable ownership entry (one JSON file per owner id under
 `$CLONE_POOL_STATE_DIR`, default `~/.clone-pool/sessions`), so a later
-process can ask `clone-pool sessions <id>` what that session still owns.
+process can ask `clone-pool sessions <id>` what that owner still holds.
 This is unrelated to `RepoPool::reclaim_orphans_in`'s process-PID-based
-crash recovery — a session id doesn't correspond to one OS process.
+crash recovery — an owner id doesn't correspond to one OS process. A
+record outlives an agent that is killed before releasing; list it with
+`clone-pool sessions <id>`, then `release` the clone, or delete its
+directory and the record is pruned on the next read.
 
-`plugin/` bundles this into a Claude Code plugin (also loadable by the
-ChatGPT Codex app) that teaches an agent this workflow via a skill, and
-enforces it with a `Stop` hook that blocks the agent from ending its
-current turn while it still owns an unreleased clone. Install it locally
-with `/plugin marketplace add <path-to-this-repo>` then `/plugin install
-clone-pool@clone-pool` in Claude Code, or `--plugin-dir
-<path-to-this-repo>/plugin` for ad-hoc local testing. See
-`plugin/skills/using-clone-pool/SKILL.md`.
+`plugin/` bundles this into an agent plugin for Claude Code and Codex: a
+skill teaching the acquire/commit/release workflow, plus hooks that give
+every agent (and every subagent) its own owner id and block each one from
+finishing while it still owns an unreleased clone. See
+[`plugin/README.md`](plugin/README.md) for how it works and how to install
+it.
 
 ## Caveats
 
