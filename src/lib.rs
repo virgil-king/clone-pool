@@ -786,30 +786,34 @@ fn ensure_source_complete(source: &Path) -> io::Result<()> {
 /// [`ensure_source_complete`]). This also verifies the result: a fetch of a
 /// bare sha updates no ref, so git's own connectivity check does not run,
 /// and a source incomplete in a way no shallow probe sees would otherwise
-/// hand `mirror` a history it cannot walk. The walk covers only what the
-/// import added — it stops at commits already on the mirror's branches — so
-/// its cost follows the import, not the size of the pool.
+/// hand `mirror` a history it cannot walk ([`verify_walkable`]).
 fn import_sha(mirror: &Path, source: &Path, sha: &str) -> io::Result<()> {
     let source_str = source
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 source path"))?;
     fetch_sha_into(mirror, source_str, sha)?;
+    verify_walkable(mirror, sha)
+}
+
+/// Verify `mirror` holds `sha`'s whole history — every commit, tree and
+/// blob — before a ref anchors it.
+///
+/// The walk stops at anything a ref already reaches (`--not --all`):
+/// origin's branches, retained work, the merge ledger and read-view leases
+/// were each complete when anchored, so only the history new since then is
+/// read. A sha some ref already anchors therefore walks nothing, and one
+/// just imported walks only what the import brought. A commit whose
+/// ancestor is missing — left by a failed import, or brought by a source
+/// incomplete in a way no shallow probe sees — fails here.
+fn verify_walkable(mirror: &Path, sha: &str) -> io::Result<()> {
     run_git(
         mirror,
-        &[
-            "rev-list",
-            "--objects",
-            "--quiet",
-            sha,
-            "--not",
-            "--branches",
-            "--remotes",
-        ],
+        &["rev-list", "--objects", "--quiet", sha, "--not", "--all"],
     )
     .map_err(|e| {
         io::Error::other(format!(
-            "importing {sha} from {source:?} left the mirror with an incomplete \
-             history, so it cannot be retained: {e}"
+            "the mirror holds an incomplete history for {sha}, so it cannot be \
+             retained: {e}"
         ))
     })
 }
@@ -3482,43 +3486,48 @@ fn retain_commits(
         ensure_source_complete(clone_dir)?;
     }
 
-    // Serialize structural mutation of the retain repo against concurrent
-    // retain_commits / drop_retained_refs. Every import below fetches from
-    // the now-complete *local* `clone_dir` into the *local* mirror, so the
-    // lock is never held across network I/O.
-    let _lock = PoolLock::acquire_retain(repo_dir)?;
-
+    // Land and verify every sha's history before anchoring any, with no
+    // lock held: fetching objects and walking them write no ref, so they
+    // need no ordering against other retain-namespace operations, and
+    // holding the lock across them would stall every one of those (and a
+    // `prune_read_views` waiting on it under the pool lock). Each fetch is
+    // from the now-complete *local* `clone_dir` into the *local* mirror.
+    //
+    // An already-present sha is verified too. Presence proves only that the
+    // object exists: it may be the debris of an import that failed
+    // verification, whose ancestor never arrived, and anchoring it on the
+    // strength of its presence would let a retry succeed where the import
+    // failed. One that some ref already anchors verifies without walking.
+    // A failure here (transport, disk, corruption, or an undeepenable
+    // shallow source surfaced earlier by `ensure_source_complete`) surfaces
+    // as `Err` rather than silently dropping a commit the caller asked to
+    // retain — if `retain_commits` succeeds, the listed present commits are
+    // archived.
+    let mut anchor = Vec::with_capacity(plan.len());
     for item in &plan {
         match item {
             Retention::SkipAbsent => {}
-            // Anchor the sha under THIS namespace whenever the object is
-            // already in the retain target. Presence proves only that the
-            // object exists — it may be dangling, or anchored solely by a
-            // *different* namespace whose owner is free to drop it — so
-            // skipping without creating the caller's own ref would leave
-            // the caller believing it holds a commit that another owner's
-            // teardown can reclaim. `update-ref` to the same value is a
-            // no-op, so this stays idempotent.
             Retention::AlreadyPresent(sha) => {
-                let sha_str = sha.as_str();
-                reftxn::set_ref(&retain_repo, &format!("{wip_prefix}{sha_str}"), sha_str)?;
+                verify_walkable(&retain_repo, sha.as_str())?;
+                anchor.push(*sha);
             }
-            // Fetch the commit object from `clone_dir` into the bare
-            // retain repo, then anchor it under the encoded namespace so
-            // git's GC can't reclaim it. Fetching (rather than accepting
-            // a push) keeps the mirror's completeness a property this
-            // side controls: a failure here (transport, disk, corruption,
-            // or an undeepenable shallow source surfaced earlier by
-            // `ensure_source_complete`) surfaces as `Err` rather than
-            // silently dropping a commit the caller asked to retain — the
-            // contract stays honest: if `retain_commits` succeeds, the
-            // listed present commits are archived.
             Retention::NeedsImport(sha) => {
-                let sha_str = sha.as_str();
-                import_sha(&retain_repo, clone_dir, sha_str)?;
-                reftxn::set_ref(&retain_repo, &format!("{wip_prefix}{sha_str}"), sha_str)?;
+                import_sha(&retain_repo, clone_dir, sha.as_str())?;
+                anchor.push(*sha);
             }
         }
+    }
+
+    // Anchor each sha under THIS namespace, even one some other namespace
+    // already holds: that owner is free to drop its own, so without a ref of
+    // its own the caller would believe it holds a commit another teardown
+    // can reclaim. `update-ref` to the same value is a no-op, so this stays
+    // idempotent. The retain lock orders these writes against a concurrent
+    // drop of the namespace.
+    let _lock = PoolLock::acquire_retain(repo_dir)?;
+    for sha in anchor {
+        let sha_str = sha.as_str();
+        reftxn::set_ref(&retain_repo, &format!("{wip_prefix}{sha_str}"), sha_str)?;
     }
 
     Ok(())
@@ -10278,5 +10287,67 @@ mod import_tests {
         let err =
             import_sha(&mirror, &source, &wip).expect_err("an import missing c2 must be refused");
         assert!(format!("{err}").contains("incomplete"), "{err}");
+    }
+
+    /// A commit left in the mirror by an import that failed verification —
+    /// present, but with an ancestor missing — is not "already retained".
+    /// `retain_commits` must verify it like any import rather than anchor
+    /// it on the strength of its presence, or a retry after the failed
+    /// import would succeed and report a history the mirror cannot walk.
+    #[test]
+    fn retain_commits_refuses_a_present_commit_whose_history_is_incomplete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-q", "-b", "main"]).unwrap();
+        commit(&work, "c1");
+        let upstream = tmp.path().join("upstream.git");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                work.to_str().unwrap(),
+                upstream.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let repo_dir = tmp.path().join("pool").join("r");
+        ensure_pool_mirror(&repo_dir, upstream.to_str().unwrap(), "main").unwrap();
+        let mirror = source_repo(&repo_dir);
+
+        // Upstream moves on by two commits; a shallow clone holds only the
+        // newest, plus a WIP commit on top.
+        commit(&work, "c2");
+        commit(&work, "c3");
+        run_git(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]).unwrap();
+        let source = tmp.path().join("source");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                &format!("file://{}", upstream.display()),
+                source.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let wip = commit(&source, "wip");
+
+        // The debris a failed import leaves: the objects landed, c2 did not.
+        fetch_sha_into(&mirror, source.to_str().unwrap(), &wip).unwrap();
+        assert!(
+            has_commit(&mirror, &wip).unwrap(),
+            "fixture: debris is present"
+        );
+
+        let err = retain_commits(&source, &repo_dir, "job", &[Sha::new(wip.clone())])
+            .expect_err("a present commit with a missing ancestor must not be anchored");
+        assert!(format!("{err}").contains("incomplete"), "{err}");
+        let anchored = ref_exists_at(&mirror, &refname::wip_ref("job", &wip).unwrap()).unwrap();
+        assert!(!anchored, "no ref may anchor the debris");
     }
 }
