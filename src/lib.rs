@@ -46,9 +46,13 @@
 //!   namespace's refs and then write based on what they read, which git's
 //!   per-ref transactions cannot order. The merged ledger does not take
 //!   it: its entries are named by their own sha and never dropped. It is
-//!   deliberately kept distinct from the pool lock — they lock different
-//!   files and never nest — and is held only across local work, never
-//!   across network I/O.
+//!   deliberately kept distinct from the pool lock and is held only across
+//!   local work, never across network I/O.
+//!
+//! The two nest in one place only — pruning read views takes the retain
+//! lock while holding the pool lock — and always in that order: no code
+//! takes the pool lock while holding the retain lock, so they cannot
+//! deadlock.
 //!
 //! # Example
 //!
@@ -145,8 +149,8 @@ fn sanitize_branch_component(branch: &str) -> String {
 }
 
 /// Directory-name prefix for a read-view worktree (see
-/// [`read_worktree_path`]): `read-<digest>`. [`prunable_read_view_digests`]
-/// strips this prefix back off to recover a pruned view's digest.
+/// [`read_worktree_path`]): `read-<digest>`. [`live_read_view_digests`]
+/// strips this prefix back off to recover each live view's digest.
 const READ_VIEW_DIR_PREFIX: &str = "read-";
 
 /// Stable digest identifying a `(owner_key, branch)` read view: FNV-1a/64
@@ -207,13 +211,16 @@ fn read_view_lease_namespace(owner_key: &str, branch: &str) -> String {
     read_view_lease_namespace_for_digest(&read_view_digest(owner_key, branch))
 }
 
-/// [`read_view_lease_namespace`] for a digest already in hand (e.g. one
-/// [`prunable_read_view_digests`] recovered from a worktree path), so
+/// [`read_view_lease_namespace`] for a digest already in hand, so
 /// callers that don't have the original `(owner_key, branch)` pair still
 /// spell the `readview/<digest>` namespace the same one way.
 fn read_view_lease_namespace_for_digest(digest: &str) -> String {
-    format!("readview/{digest}")
+    format!("{READ_VIEW_LEASE_NAMESPACE}/{digest}")
 }
+
+/// The top-level retain namespace every read view's lease lives under
+/// (`readview/<digest>`; see [`read_view_lease_namespace`]).
+const READ_VIEW_LEASE_NAMESPACE: &str = "readview";
 
 /// Anchor commit file: `<repo_dir>/anchor`. Holds the commit every
 /// released clone must contain.
@@ -239,8 +246,8 @@ fn lock_path(repo_dir: &Path) -> PathBuf {
 ///
 /// Deliberately distinct from [`lock_path`]: retain operations run
 /// *without* the pool lock so they can overlap [`allocate`]'s lock-free
-/// finishing phase, and a separate lock keeps retain-vs-retain
-/// coordination from ever nesting with the pool lock.
+/// finishing phase. Where both are held, the pool lock is taken first
+/// (see [`PoolLock`]).
 fn retain_lock_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("retained.lock")
 }
@@ -250,8 +257,10 @@ fn retain_lock_path(repo_dir: &Path) -> PathBuf {
 /// The pool variant ([`PoolLock::acquire`]) is taken by [`allocate`],
 /// [`release`], and [`clean_clones`] to serialize their scan-and-rename
 /// work; the retain variant ([`PoolLock::acquire_retain`]) serializes
-/// structural mutation of the mirror's retained refs. They lock
-/// different files and never nest. Advisory locking — same-host only,
+/// operations on retain namespaces. They lock different files. When both
+/// are held — only [`RepoPool::prune_read_views`] does — the pool lock is
+/// taken first; nothing takes the pool lock while holding the retain lock,
+/// so the pair cannot deadlock. Advisory locking — same-host only,
 /// not NFS-safe. Released automatically on drop (including process
 /// death, since it's tied to the underlying file descriptor).
 struct PoolLock {
@@ -1616,20 +1625,17 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
 /// checkout (registering a linked worktree and creating a directory under
 /// `repo_dir`) holds the pool lock. The lease write that follows (see
 /// below) takes the separate retain lock only after the pool lock is
-/// released, so the two locks — which the module-level docs guarantee
-/// never nest — stay that way here too.
+/// released.
 ///
 /// Anchors the checked-out commit with its own retaining ref before
 /// returning: opening a read view is itself the commit's lease, so
 /// nothing else has to keep that fact in sync with the checkout (see
 /// [`set_read_view_lease`]). The write happens *after* the checkout, not
-/// before: taking the retain lock while the pool lock above is still held
-/// would nest the two locks the module docs guarantee never nest, and
-/// acquiring the retain lock, releasing it, then reacquiring the pool
-/// lock to check out would only trade that hazard for a window where a
-/// concurrent caller could remove the not-yet-checked-out worktree out
-/// from under this call. Checking out first and leasing after is the one
-/// ordering that avoids both.
+/// before: leasing first, then taking the pool lock to check out, would
+/// open a window where a concurrent caller could remove the
+/// not-yet-checked-out worktree out from under this call. A live view's
+/// lease is never swept in between: [`RepoPool::prune_read_views`] treats a
+/// lease as stale only when no live checkout stands behind it.
 fn read_worktree(repo_dir: &Path, branch: &str, owner_key: &str) -> Result<PathBuf, CloneError> {
     let source = source_repo(repo_dir);
     let worktree = read_worktree_path(repo_dir, owner_key, branch);
@@ -3510,18 +3516,22 @@ fn set_read_view_lease(repo_dir: &Path, namespace: &str, sha: &str) -> Result<()
     reftxn::delete_refs(&target, &stale).map_err(CloneError::from)
 }
 
-/// Digests of every read-view worktree `git worktree list --porcelain`
-/// reports as `prunable` (an administrative entry whose checkout directory
-/// is gone) under `source`.
-///
-/// A pruned worktree's `(owner_key, branch)` identity isn't recorded
-/// anywhere once its directory is gone — [`RepoPool::prune_read_views`]
-/// has no owner registry to consult — but its *registered path* is still
-/// exactly what [`read_worktree_path`] built it as: `read-<digest>`. This
-/// recovers the digest from that path, which is also what
-/// [`read_view_lease_namespace`] keys the view's lease namespace by, so a
-/// pruned view's lease can be dropped without ever knowing its owner_key.
-fn prunable_read_view_digests(source: &Path) -> io::Result<Vec<String>> {
+/// Whether `s` has the shape [`read_view_digest`] produces: 16 lowercase
+/// hex digits.
+fn is_read_view_digest(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Digests of every read view that is live under `source`: registered with
+/// git as a worktree (`git worktree list --porcelain`), not marked
+/// prunable, and with its checkout directory present. A view's digest is
+/// recovered from its registered path, which [`read_worktree_path`] built
+/// as `read-<digest>` — the same digest [`read_view_lease_namespace`] keys
+/// its lease by — so no owner registry is needed to tell which leases are
+/// still in use.
+fn live_read_view_digests(source: &Path) -> io::Result<std::collections::HashSet<String>> {
     let out = Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .current_dir(source)
@@ -3533,7 +3543,7 @@ fn prunable_read_view_digests(source: &Path) -> io::Result<Vec<String>> {
         )));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut digests = Vec::new();
+    let mut digests = std::collections::HashSet::new();
     for block in text.split("\n\n") {
         let mut path: Option<&str> = None;
         let mut prunable = false;
@@ -3544,19 +3554,19 @@ fn prunable_read_view_digests(source: &Path) -> io::Result<Vec<String>> {
                 prunable = true;
             }
         }
-        if !prunable {
-            continue;
-        }
-        let Some(name) = path
-            .and_then(|p| Path::new(p).file_name())
-            .and_then(|n| n.to_str())
-        else {
+        let Some(path) = path.map(Path::new) else {
             continue;
         };
-        if let Some(digest) = name.strip_prefix(READ_VIEW_DIR_PREFIX) {
-            if !digest.is_empty() && digest.chars().all(|c| c.is_ascii_hexdigit()) {
-                digests.push(digest.to_string());
-            }
+        if prunable || !path.is_dir() {
+            continue;
+        }
+        if let Some(digest) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(READ_VIEW_DIR_PREFIX))
+            .filter(|d| is_read_view_digest(d))
+        {
+            digests.insert(digest.to_string());
         }
     }
     Ok(digests)
@@ -4656,51 +4666,45 @@ impl RepoPool {
             .map_err(CloneError::from)
     }
 
-    /// Reclaim read-view worktrees whose checkout directories vanished
-    /// out-of-band (crash cleanup): runs `git worktree prune` on the pool
-    /// source repo, dropping the stale administrative registrations so they
-    /// don't leak, and drops each pruned view's own retention lease along
-    /// with it. Live read views (dir still present) are untouched.
+    /// Reclaim read views whose checkout directories vanished out-of-band
+    /// (crash cleanup): runs `git worktree prune` on the pool source repo,
+    /// dropping stale administrative registrations so they don't leak, and
+    /// deletes every read-view lease with no live view behind it. Live read
+    /// views (checkout present) and their leases are untouched.
     ///
-    /// A pruned worktree's `owner_key` isn't recorded anywhere once its
-    /// directory is gone, so its lease is recovered the same way
-    /// [`read_worktree_path`] named the worktree in the first place — from
-    /// the digest encoded in the registered worktree path itself (see
-    /// [`prunable_read_view_digests`]) — rather than through a separate
-    /// owner registry this function would otherwise have to keep in sync.
+    /// Stale leases are found from the leases themselves — each is keyed by
+    /// the digest that also names its view's directory — against the set of
+    /// live views, not from the registrations being pruned. So a lease a
+    /// previous call failed to delete, after its registration was already
+    /// gone, is still found and reclaimed by the next call, and all stale
+    /// leases go in one atomic transaction.
     ///
-    /// The enumerate-and-prune step is serialized under the pool lock; each
-    /// reclaimed view's lease is then dropped under the separate retain
-    /// lock, after the pool lock is released.
-    ///
-    /// This is three steps, not one critical section: snapshot which
-    /// worktrees `git worktree list` reports prunable, run `git worktree
-    /// prune`, then drop each snapshotted digest's lease. If the *same*
-    /// `(owner_key, branch)` is reopened via `read_worktree` in the window
-    /// between the snapshot and the prune, `git worktree prune` can remove
-    /// that fresh registration — a hazard `git worktree prune` already has
-    /// on its own — and, because this function now also acts on the
-    /// snapshot, the lease-drop step that follows widens the consequence:
-    /// not just the freshly (re)registered worktree disappearing, but its
-    /// freshly written lease ref being deleted too, leaving its checkout
-    /// unanchored. Closing this would need a lock scope spanning the `git
-    /// worktree prune` subprocess call itself, which this function does not
-    /// attempt.
+    /// Runs under the pool lock, taking the retain lock inside it (the one
+    /// place the two nest, always in that order; no code takes the pool lock
+    /// while holding the retain lock). Holding the pool lock throughout
+    /// keeps [`Self::read_worktree`] from registering a view between the
+    /// live-set snapshot and the lease deletion, so a view reopened
+    /// concurrently never has its fresh lease swept.
     pub fn prune_read_views(&self) -> Result<(), CloneError> {
         let source = source_repo(&self.root);
         if !source.exists() {
             return Ok(());
         }
-        let digests = {
-            let _lock = PoolLock::acquire(&self.root)?;
-            let digests = prunable_read_view_digests(&source)?;
-            run_git(&source, &["worktree", "prune"])?;
-            digests
-        };
-        for digest in digests {
-            drop_retained_refs(&self.root, &read_view_lease_namespace_for_digest(&digest))?;
-        }
-        Ok(())
+        let _pool = PoolLock::acquire(&self.root)?;
+        run_git(&source, &["worktree", "prune"])?;
+        let live = live_read_view_digests(&source)?;
+        let _retain = PoolLock::acquire_retain(&self.root)?;
+        let prefix = refname::wip_prefix(READ_VIEW_LEASE_NAMESPACE)?;
+        let stale: Vec<String> = list_refs(&source, "%(refname)", &prefix)?
+            .into_iter()
+            .filter(|r| {
+                r.strip_prefix(&prefix)
+                    .and_then(|rest| rest.split_once(",/"))
+                    .map(|(digest, _)| is_read_view_digest(digest) && !live.contains(digest))
+                    .unwrap_or(false)
+            })
+            .collect();
+        reftxn::delete_refs(&source, &stale).map_err(CloneError::from)
     }
 
     /// Record `sha` in the durable merged-sha ledger

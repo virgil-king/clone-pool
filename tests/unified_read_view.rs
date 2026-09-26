@@ -1032,3 +1032,43 @@ fn dropping_a_namespace_with_a_corrupt_ref_reports_failure() {
         "a failed drop removes nothing"
     );
 }
+
+/// A lease `prune_read_views` failed to delete is still reclaimed by the
+/// next call. Cleanup is found from the leases themselves — a read-view
+/// lease with no live checkout behind it is stale — not from worktree
+/// registrations, which the first call has already pruned by then.
+#[test]
+fn a_lease_prune_failed_to_delete_is_reclaimed_on_retry() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
+    let view = repo.read_worktree("main", "owner").unwrap();
+    let mirror = repo.source_path();
+    let leases = |m: &std::path::Path| {
+        git(
+            m,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/retained/wip/readview,/",
+            ],
+        )
+    };
+    let lease = leases(&mirror);
+    assert!(!lease.is_empty(), "opening the view wrote its lease");
+
+    // The checkout vanishes, and the lease's deletion is blocked.
+    std::fs::remove_dir_all(&view).unwrap();
+    let blocked = mirror.join(format!("{}.lock", lease.trim()));
+    std::fs::write(&blocked, b"").unwrap();
+    assert!(
+        repo.prune_read_views().is_err(),
+        "a blocked lease delete is reported"
+    );
+
+    std::fs::remove_file(&blocked).unwrap();
+    repo.prune_read_views().unwrap();
+
+    assert_eq!(leases(&mirror), "", "the retry reclaims the leftover lease");
+}
