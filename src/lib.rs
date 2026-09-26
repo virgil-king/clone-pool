@@ -1126,6 +1126,25 @@ fn ensure_pool_mirror(
     source_url: &str,
     branch: &str,
 ) -> Result<String, CloneError> {
+    // A pool in the legacy two-repo layout is not one this version reads.
+    // Building a mirror beside it would strand whatever its retain repo holds
+    // and leave its `tip-*` worktrees shadowing the mirror's own.
+    for legacy in ["template", "retained.git"] {
+        let path = repo_dir.join(legacy);
+        if path.exists() {
+            return Err(CloneError::Other(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} is a pool in clone-pool's legacy two-repo layout (found {}), which \
+                     this version does not read. Delete {} — discarding anything its \
+                     retain repo holds — and run init again to rebuild it.",
+                    repo_dir.display(),
+                    path.display(),
+                    repo_dir.display(),
+                ),
+            )));
+        }
+    }
     let mirror = mirror_dir(repo_dir);
     if !mirror.is_dir() {
         // Serialize under the pool lock: the build-into-tmp + publish rename
@@ -4346,9 +4365,14 @@ impl RepoPool {
     /// Initialize this repo: build the non-shallow bare mirror
     /// (`<repo_dir>/pool.git/`) for `branch`, which holds the origin
     /// tips, the retained-WIP refs, and the durable merged ledger, and
-    /// which fresh slots clone from and read views root in. Returns the
-    /// branch's resolved SHA. Idempotent: on an existing pool it just
-    /// ensures `branch`.
+    /// which fresh slots clone from and read views root in. Returns
+    /// upstream's current tip of `branch`. Idempotent: on an existing pool
+    /// it just ensures `branch` (see [`Self::ensure_branch`]).
+    ///
+    /// Refuses a pool directory in clone-pool's legacy two-repo layout (a
+    /// `template/` checkout beside a `retained.git/` retain repo), building
+    /// nothing: this version does not read that layout, and the error says
+    /// to delete the directory and run `init` again to rebuild it.
     pub fn init(&self, source_url: &str, branch: &str) -> Result<Sha, CloneError> {
         ensure_pool_mirror(&self.root, source_url, branch).map(Sha::new)
     }
