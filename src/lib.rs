@@ -720,9 +720,12 @@ fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
 /// false-positive.
 ///
 /// Errors if `source` is shallow and cannot be deepened (e.g. it has no
-/// reachable `origin`): proceeding anyway would silently hand a later
-/// import a partial history, which is exactly what this function exists
-/// to prevent.
+/// reachable `origin`), or is *still* shallow after deepening: a successful
+/// `fetch --unshallow` only completes `source` when its own `origin` is
+/// complete, and a shallow origin leaves it bounded by that origin's own
+/// boundary. Proceeding in either case would silently hand a later import
+/// a partial history, which is exactly what this function exists to
+/// prevent.
 ///
 /// This performs a full-history fetch against `source`'s own `origin`
 /// when `source` is shallow, so callers must run it *before* taking any
@@ -737,21 +740,51 @@ fn ensure_source_complete(source: &Path) -> io::Result<()> {
             "{source:?} is shallow and could not be deepened via its origin remote, \
              so it cannot be imported completely: {e}"
         ))
-    })
+    })?;
+    let still_shallow = git_output(source, &["rev-parse", "--is-shallow-repository"])?;
+    if still_shallow.trim() == "true" {
+        return Err(io::Error::other(format!(
+            "{source:?} is still shallow after deepening via its origin remote — that \
+             origin is itself shallow — so it cannot be imported completely"
+        )));
+    }
+    Ok(())
 }
 
 /// Bring `sha` and its full ancestry from `source` into `mirror`.
 ///
 /// `mirror` is a fetch target only: nothing ever pushes into it, so
 /// fetching is what keeps its completeness a property this side controls.
-/// Assumes `source` is already complete (see [`ensure_source_complete`]),
-/// which callers must arrange first — importing from a still-shallow
-/// `source` would silently hand `mirror` a partial history.
+/// Callers arrange for `source` to be complete first (see
+/// [`ensure_source_complete`]). This also verifies the result: a fetch of a
+/// bare sha updates no ref, so git's own connectivity check does not run,
+/// and a source incomplete in a way no shallow probe sees would otherwise
+/// hand `mirror` a history it cannot walk. The walk covers only what the
+/// import added — it stops at commits already on the mirror's branches — so
+/// its cost follows the import, not the size of the pool.
 fn import_sha(mirror: &Path, source: &Path, sha: &str) -> io::Result<()> {
     let source_str = source
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 source path"))?;
-    fetch_sha_into(mirror, source_str, sha)
+    fetch_sha_into(mirror, source_str, sha)?;
+    run_git(
+        mirror,
+        &[
+            "rev-list",
+            "--objects",
+            "--quiet",
+            sha,
+            "--not",
+            "--branches",
+            "--remotes",
+        ],
+    )
+    .map_err(|e| {
+        io::Error::other(format!(
+            "importing {sha} from {source:?} left the mirror with an incomplete \
+             history, so it cannot be retained: {e}"
+        ))
+    })
 }
 
 /// `git merge-base --is-ancestor` in `dir`. Returns `true` if `ancestor`
@@ -10027,5 +10060,83 @@ mod tests {
             "the restore failure must still be reported to the \
              operator alongside the finishing error, got {err}",
         );
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    fn commit(dir: &Path, msg: &str) -> String {
+        run_git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                msg,
+            ],
+        )
+        .unwrap();
+        git_output(dir, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    /// `import_sha` refuses to hand the mirror a history it cannot walk,
+    /// independently of how the source came to be incomplete. The source
+    /// here is shallow and never deepened — the case `ensure_source_complete`
+    /// guards before import — so this proves the import's own check, which
+    /// also covers incompleteness no shallow probe can see.
+    #[test]
+    fn import_sha_refuses_a_history_the_mirror_cannot_walk() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-q", "-b", "main"]).unwrap();
+        let c1 = commit(&work, "c1");
+        commit(&work, "c2");
+        commit(&work, "c3");
+
+        // The mirror holds only c1.
+        let mirror = tmp.path().join("mirror.git");
+        run_git(
+            tmp.path(),
+            &["init", "-q", "--bare", mirror.to_str().unwrap()],
+        )
+        .unwrap();
+        run_git(
+            &mirror,
+            &[
+                "fetch",
+                "-q",
+                work.to_str().unwrap(),
+                &format!("{c1}:refs/heads/main"),
+            ],
+        )
+        .unwrap();
+
+        // A shallow source holding only c3, plus a new commit on top.
+        let source = tmp.path().join("source");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                &format!("file://{}", work.display()),
+                source.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let wip = commit(&source, "wip");
+
+        let err =
+            import_sha(&mirror, &source, &wip).expect_err("an import missing c2 must be refused");
+        assert!(format!("{err}").contains("incomplete"), "{err}");
     }
 }

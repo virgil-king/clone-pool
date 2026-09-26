@@ -511,6 +511,68 @@ fn retaining_from_a_shallow_clone_leaves_the_mirror_complete() {
     );
 }
 
+/// Deepening a shallow source only completes it when the source's own
+/// `origin` is complete. Here the caller's clone is shallow against an
+/// origin that is itself shallow, so `fetch --unshallow` succeeds yet leaves
+/// the clone missing `c2`, a commit the mirror has never seen either.
+/// `retain_commits` must refuse rather than import a history the mirror
+/// cannot walk: no ref, and no object, for the sha.
+#[test]
+fn retaining_from_a_clone_whose_origin_is_also_shallow_fails_loudly() {
+    let (_tmp_up, upstream, work, _main_tip) = upstream_with_main();
+    let up = upstream.to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    repo.init(up, Some("main")).unwrap();
+
+    // Upstream moves two commits past the mirror: c2 exists only upstream.
+    std::fs::write(work.join("file2"), "2\n").unwrap();
+    common::add_and_commit(&work, "c2: past mirror init");
+    std::fs::write(work.join("file3"), "3\n").unwrap();
+    common::add_and_commit(&work, "c3: past mirror init");
+    git(&work, &["push", "origin", "main"]);
+
+    // A shallow middle repo (holding only c3), and the caller's clone,
+    // shallow against it.
+    let middle = tmp.path().join("middle");
+    let caller = tmp.path().join("caller");
+    for (src, dest) in [
+        (format!("file://{up}"), &middle),
+        (format!("file://{}", middle.display()), &caller),
+    ] {
+        let out = Command::new("git")
+            .args(["clone", "--depth", "1", &src])
+            .arg(dest)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            dest.join(".git/shallow").exists(),
+            "fixture must be shallow"
+        );
+    }
+    std::fs::write(caller.join("f"), "x").unwrap();
+    let sha = Sha::new(common::add_and_commit(&caller, "wip"));
+
+    let clone =
+        clone_pool::testing::allocated_clone_for_tests(caller.clone(), repo.root().to_path_buf());
+    let err = repo
+        .retain_commits(&clone, "job", std::slice::from_ref(&sha))
+        .expect_err("a source that stays shallow after deepening must be refused");
+    assert!(format!("{err}").contains("shallow"), "{err}");
+
+    assert_eq!(repo.reachable(&sha).unwrap(), Reachable::NotHeld);
+    let obj_check = Command::new("git")
+        .args(["cat-file", "-e", sha.as_str()])
+        .current_dir(repo.source_path())
+        .output()
+        .unwrap();
+    assert!(
+        !obj_check.status.success(),
+        "no object must be imported for a refused import"
+    );
+}
+
 /// A shallow source that cannot be deepened (no reachable `origin`) must
 /// fail `retain_commits` loudly rather than importing a partial history:
 /// the mirror gains no ref and no object for the sha.
