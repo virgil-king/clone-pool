@@ -838,7 +838,7 @@ fn alternates_value(objects: &Path) -> io::Result<String> {
 /// object store until the whole fetch has.
 ///
 /// The fetch lands in a quarantine — a fresh directory under
-/// `<git-dir>/clone-pool-incoming/`, outside the object store, with the
+/// `<common-dir>/clone-pool-incoming/`, outside the object store, with the
 /// store as a read-only alternate — as a single pack ([`PACK_ONLY`]). With
 /// `verify` set, that sha's history is then walked (down to anything a ref
 /// already reaches, `--not --all`) and must be complete. Only then do the
@@ -854,9 +854,19 @@ fn alternates_value(objects: &Path) -> io::Result<String> {
 /// The quarantine is removed however the call ends; one left by a process
 /// that died is swept by the next call ([`sweep_stale_quarantines`]).
 fn quarantined_fetch(repo: &Path, fetch_args: &[&str], verify: Option<&str>) -> io::Result<()> {
-    let git_dir = PathBuf::from(git_output(repo, &["rev-parse", "--absolute-git-dir"])?);
-    let objects = git_dir.join("objects");
-    let root = git_dir.join("clone-pool-incoming");
+    // The shared store and common directory, not the git directory: in a
+    // linked worktree the git directory holds no object store of its own.
+    // `rev-parse` may print these relative to `repo`.
+    let git_path = |args: &[&str]| -> io::Result<PathBuf> {
+        let path = PathBuf::from(git_output(repo, args)?);
+        Ok(if path.is_absolute() {
+            path
+        } else {
+            repo.join(path)
+        })
+    };
+    let objects = git_path(&["rev-parse", "--git-path", "objects"])?;
+    let root = git_path(&["rev-parse", "--git-common-dir"])?.join("clone-pool-incoming");
     std::fs::create_dir_all(&root)?;
     sweep_stale_quarantines(&root);
     let quarantine = Quarantine::create(&root)?;
@@ -904,27 +914,34 @@ struct Quarantine {
 }
 
 impl Quarantine {
-    /// Create one under `root`. It is built under a `.new` name, locked,
-    /// and only then renamed into view, so a sweep never sees a quarantine
-    /// before its lock is held.
+    /// Create one under `root`. The lock file is created under a temporary
+    /// name, locked, and only then renamed to `owner.lock` — a lock belongs
+    /// to the file, which a rename keeps — so every `owner.lock` a sweep can
+    /// find is locked from the moment it appears.
     fn create(root: &Path) -> io::Result<Self> {
-        let name = unique_suffix();
-        let building = root.join(format!("{name}.new"));
-        std::fs::create_dir_all(building.join("pack"))?;
-        let owner = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(building.join("owner.lock"))?;
-        // SAFETY: flock on a file descriptor this function owns.
-        if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            let err = io::Error::last_os_error();
-            let _ = std::fs::remove_dir_all(&building);
-            return Err(err);
+        let dir = root.join(unique_suffix());
+        std::fs::create_dir_all(dir.join("pack"))?;
+        let quarantine = |dir: &Path| -> io::Result<File> {
+            let staging = dir.join("owner.lock.tmp");
+            let owner = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&staging)?;
+            // SAFETY: flock on a file descriptor this function owns.
+            if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            std::fs::rename(&staging, dir.join("owner.lock"))?;
+            Ok(owner)
+        };
+        match quarantine(&dir) {
+            Ok(owner) => Ok(Self { dir, _owner: owner }),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e)
+            }
         }
-        let dir = root.join(name);
-        std::fs::rename(&building, &dir)?;
-        Ok(Self { dir, _owner: owner })
     }
 }
 
@@ -934,18 +951,29 @@ impl Drop for Quarantine {
     }
 }
 
+#[cfg(test)]
+impl Quarantine {
+    /// The directory and the lock-holding handle, without removing the
+    /// directory — as a crashed owner leaves it.
+    fn into_parts(self) -> (PathBuf, File) {
+        let me = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `me` is never dropped, so each field is read exactly once.
+        unsafe { (std::ptr::read(&me.dir), std::ptr::read(&me._owner)) }
+    }
+}
+
 /// Remove every quarantine under `root` whose owner is gone: its
-/// `owner.lock` can be locked, so no live process holds it. Best-effort —
-/// a quarantine is invisible to git, so one left behind costs disk only.
+/// `owner.lock` can be locked, so no live process holds it. An `owner.lock`
+/// is locked from the moment it appears (see [`Quarantine::create`]), so a
+/// live quarantine is never mistaken for a dead one; one with no
+/// `owner.lock` yet is left alone. Best-effort — a quarantine is invisible
+/// to git, so one left behind costs disk only.
 fn sweep_stale_quarantines(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.filter_map(|e| e.ok()) {
         let dir = entry.path();
-        if dir.extension().is_some_and(|x| x == "new") {
-            continue;
-        }
         let Ok(owner) = std::fs::OpenOptions::new()
             .write(true)
             .open(dir.join("owner.lock"))
@@ -961,8 +989,9 @@ fn sweep_stale_quarantines(root: &Path) {
 
 /// Move every object a quarantine received into `objects`: packs (each
 /// `.idx` last, since git discovers a pack by its index) and any loose
-/// objects. An object already present is left as it is — same name, same
-/// content.
+/// objects. Each move is [`move_no_replace`], so a file already in the
+/// store — same name, therefore same content — is never swapped for a new
+/// inode that a concurrent hardlink copy of the store would reject.
 fn migrate_quarantined_objects(incoming: &Path, objects: &Path) -> io::Result<()> {
     let mut pack_files: Vec<PathBuf> = std::fs::read_dir(incoming.join("pack"))?
         .map(|e| e.map(|e| e.path()))
@@ -972,10 +1001,7 @@ fn migrate_quarantined_objects(incoming: &Path, objects: &Path) -> io::Result<()
     std::fs::create_dir_all(&pack_dir)?;
     for from in pack_files {
         if let Some(name) = from.file_name() {
-            let to = pack_dir.join(name);
-            if !to.exists() {
-                std::fs::rename(&from, &to)?;
-            }
+            move_no_replace(&from, &pack_dir.join(name))?;
         }
     }
     for entry in std::fs::read_dir(incoming)? {
@@ -989,13 +1015,25 @@ fn migrate_quarantined_objects(incoming: &Path, objects: &Path) -> io::Result<()
         std::fs::create_dir_all(&dest)?;
         for obj in std::fs::read_dir(entry.path())? {
             let obj = obj?;
-            let to = dest.join(obj.file_name());
-            if !to.exists() {
-                std::fs::rename(obj.path(), &to)?;
-            }
+            move_no_replace(&obj.path(), &dest.join(obj.file_name()))?;
         }
     }
     Ok(())
+}
+
+/// Move `from` to `to` unless `to` already exists, never replacing it: a
+/// hard link (which fails if `to` exists) and then removal of `from`. A
+/// `to` that already exists is taken as done — object and pack names follow
+/// their content. A plain rename would atomically swap an existing `to` for
+/// a new inode, and a concurrent clone that had just hardlinked the old one
+/// would then fail its "hardlink different from source" check.
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::remove_file(from)
 }
 
 /// A name no other call in any process will pick: pid, time, and a
@@ -10595,5 +10633,68 @@ mod import_tests {
             .status()
             .unwrap();
         assert!(seen.success(), "the store behind a `:` path is visible");
+    }
+
+    /// A fetch into a linked worktree lands in the store the worktree
+    /// shares with its main repo. Clones may be worktrees (`adopt` accepts
+    /// a `.git` file), and a worktree's own git directory holds no object
+    /// store of its own.
+    #[test]
+    fn a_quarantined_fetch_into_a_linked_worktree_lands_in_the_shared_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "-q", "-b", "main"]).unwrap();
+        commit(&origin, "c1");
+        let main = tmp.path().join("main");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                main.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let wt = tmp.path().join("wt");
+        run_git(
+            &main,
+            &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+        )
+        .unwrap();
+        let new = commit(&origin, "c2");
+
+        fetch_sha_into(&wt, origin.to_str().unwrap(), &new).unwrap();
+
+        assert!(
+            has_commit(&wt, &new).unwrap(),
+            "the worktree sees the fetched commit"
+        );
+        assert!(
+            has_commit(&main, &new).unwrap(),
+            "it is in the shared store"
+        );
+    }
+
+    /// The sweep leaves a quarantine alone while its owner is alive — the
+    /// lock is held from the moment `owner.lock` exists — and removes it
+    /// once the owner is gone.
+    #[test]
+    fn the_sweep_spares_a_live_quarantine_and_reclaims_a_dead_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("clone-pool-incoming");
+        std::fs::create_dir_all(&root).unwrap();
+        let live = Quarantine::create(&root).unwrap();
+        let dir = live.dir.clone();
+
+        sweep_stale_quarantines(&root);
+        assert!(dir.exists(), "a live quarantine survives the sweep");
+
+        // A dead owner: its handle closes without the directory going.
+        let (kept, owner) = live.into_parts();
+        drop(owner);
+        sweep_stale_quarantines(&root);
+        assert!(!kept.exists(), "a dead owner's quarantine is swept");
     }
 }
