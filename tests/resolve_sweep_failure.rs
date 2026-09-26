@@ -5,8 +5,8 @@
 //! drop, a full disk — nothing established that the commit does not exist,
 //! so allocation must report a retryable error, not the terminal
 //! `UnresolvableRef` that tells a caller to give up on a valid commit. A
-//! `git` wrapper on `PATH` fails only the sweep's fetch (the one carrying
-//! `--refmap=`).
+//! `git` wrapper on `PATH` fails every `fetch`: for an abbreviated sha the
+//! sweep is the only fetch `allocate` makes before resolving it.
 //!
 //! It lives in its own test binary because it changes `PATH` for the whole
 //! process.
@@ -62,7 +62,7 @@ fn allocate_reports_a_failed_sweep_as_retryable() {
         format!(
             "#!/bin/sh\n\
              for a in \"$@\"; do\n\
-               if [ \"$a\" = --refmap= ]; then\n\
+               if [ \"$a\" = fetch ]; then\n\
                  echo 'fatal: injected sweep failure' >&2; exit 128\n\
                fi\n\
              done\n\

@@ -843,8 +843,8 @@ fn alternates_value(objects: &Path) -> io::Result<String> {
 /// history of every sha in `verify` — the tips the fetch was for — is then
 /// walked (down to anything a ref already reaches, `--not --all`) and must
 /// be complete: no source, origin included, is taken to be complete on
-/// trust. A tip that moved between being listed and being fetched fails the
-/// walk too, as a retryable error. Only then do the
+/// trust. Callers fetch by those same ids, so what lands is exactly what
+/// was walked. Only then do the
 /// new objects move into the store, by atomic renames, each pack's index
 /// last — the way git's receive-pack quarantines a push. Two things follow:
 ///
@@ -2580,14 +2580,15 @@ fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
     // Chunked so a repository with a very large ref count cannot overflow
     // the argument list. Ordinary repositories sweep in a single fetch.
     //
-    // `--refmap=` (empty) stops git's opportunistic update of
-    // `refs/remotes/origin/*` for the branches named: the sweep wants their
-    // objects, not their refs, and writing no ref leaves nothing for
-    // concurrent sweeps to contend over (`cannot lock ref`).
+    // Each chunk fetches the listed *shas*, not the ref names, and walks
+    // exactly those: what lands is what was walked, even if a ref moves
+    // after the listing. (A server may refuse a sha that stopped being a tip
+    // in between; that fails the sweep, retryably.) Fetching by id also
+    // writes no ref, so concurrent sweeps have nothing to contend over.
     for chunk in refs.chunks(256) {
-        let mut args: Vec<&str> = vec!["--no-tags", "--no-write-fetch-head", "--refmap=", "origin"];
-        args.extend(chunk.iter().map(|(_, name)| name.as_str()));
         let tips: Vec<&str> = chunk.iter().map(|(sha, _)| sha.as_str()).collect();
+        let mut args: Vec<&str> = vec!["--no-tags", "--no-write-fetch-head", "origin"];
+        args.extend_from_slice(&tips);
         quarantined_fetch(template, &args, &tips)?;
     }
     Ok(refs.len())
