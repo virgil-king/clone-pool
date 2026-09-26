@@ -129,7 +129,7 @@ fn init_refuses_a_legacy_pool_before_asking_the_source_anything() {
 }
 
 /// A pool that already has a mirror beside a leftover legacy `template/` —
-/// the shape an init over a legacy pool used to leave behind — is refused
+/// the shape an init that builds beside a legacy pool leaves — is refused
 /// too, rather than re-ensured as if it were a clean unified pool.
 #[test]
 fn init_refuses_a_mirror_left_beside_a_legacy_template() {

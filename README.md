@@ -261,8 +261,9 @@ when the branch first landed and never advanced, so it can trail
 upstream's current tip indefinitely. When you need the current tip, use
 the SHA `RepoPool::ensure_branch(branch)` returns: it always asks origin
 and lands that commit in the mirror. For commit SHAs the staleness
-question doesn't apply — a SHA names one commit whatever any branch has since done. A SHA the pool
-has not seen, **including an abbreviated one**, resolves by fetching the
+question doesn't apply — a SHA names one commit whatever any branch has
+since done. A SHA the pool has not seen, **including an abbreviated
+one**, resolves by fetching the
 history behind origin's branches and tags into the mirror and matching
 against that, so any commit origin publishes resolves whether or not it
 sits at a branch tip. A refspec that resolves nowhere is reported as the
