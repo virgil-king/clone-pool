@@ -62,8 +62,20 @@ under its own umbrella directory `<pool>/<name>/`:
     ├── allocated/         # JSON record per live allocation
     ├── read-<digest>/     # detached read-view worktrees, one per (owner, branch)
     ├── anchor             # commit every released clone must contain
-    └── lock               # flock target for serializing allocate/release/clean
+    ├── lock               # flock target for serializing allocate/release/clean
+    └── retained.lock      # flock target for serializing retain-namespace operations
 ```
+
+Two locks, never nested. `lock` serializes the clone-slot directory
+moves, which git ref transactions cannot express. `retained.lock`
+serializes operations on retain namespaces — `retain_commits`,
+`retain_borrowed`, `drop_retained`, and a read view's lease — because
+some of them read a namespace's refs and then write based on what they
+read: a drop lists a namespace and deletes that list, and a read view
+swaps its old lease for a new one. Git's per-ref transactions keep each
+write atomic but cannot stop a ref added between the read and the write.
+The merged ledger takes neither lock: its entries are named by their own
+sha, written once, and never dropped.
 
 Allocating a clone moves a slot from `clones/` to your destination path
 (or fresh-clones from the mirror if no slots are free) and checks out

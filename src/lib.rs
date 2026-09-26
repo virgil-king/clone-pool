@@ -40,11 +40,15 @@
 //!   creating a directory under the repo root. Both worktree calls resolve
 //!   the target tip against origin *before* taking the lock, so that
 //!   network round-trip never holds it.
-//! - **Retain lock** (`retained.lock` file): a separate lock guarding
-//!   structural mutations of the mirror's retained refs. It is
+//! - **Retain lock** (`retained.lock` file): a separate lock serializing
+//!   operations on retain namespaces — retaining, borrowing, dropping, and
+//!   swapping a read view's lease — because some of them read a
+//!   namespace's refs and then write based on what they read, which git's
+//!   per-ref transactions cannot order. The merged ledger does not take
+//!   it: its entries are named by their own sha and never dropped. It is
 //!   deliberately kept distinct from the pool lock — they lock different
-//!   files and never nest — and is held only across local structural
-//!   mutations, never across network I/O.
+//!   files and never nest — and is held only across local work, never
+//!   across network I/O.
 //!
 //! # Example
 //!
@@ -222,8 +226,17 @@ fn lock_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("lock")
 }
 
-/// Retain-repo lock file: `<repo_dir>/retained.lock`. flock target that
-/// serializes structural mutations of the mirror's retained refs.
+/// Retain-namespace lock file: `<repo_dir>/retained.lock`. flock target
+/// that serializes operations on retain namespaces — [`retain_commits`],
+/// [`retain_borrowed`], [`drop_retained_refs`] and a read view's lease
+/// replacement. Some of these read a namespace's refs and then write based
+/// on what they read (a drop lists and deletes; a lease swap deletes the
+/// old lease and creates the new one), and git's per-ref transactions keep
+/// each write atomic but cannot order a ref added between the read and the
+/// write. The merged ledger ([`record_merged`]) does not take it: ledger
+/// entries are named by their own sha, written once and never dropped, so
+/// no namespace operation can observe or remove them.
+///
 /// Deliberately distinct from [`lock_path`]: retain operations run
 /// *without* the pool lock so they can overlap [`allocate`]'s lock-free
 /// finishing phase, and a separate lock keeps retain-vs-retain
@@ -3545,10 +3558,9 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
         )));
     }
 
-    // Phase 1 (lock-free): G4 fetch-if-absent. Network I/O must never run
-    // under the retain lock; git's object DB tolerates a concurrent
-    // retain writer, and the ancestry-free sha-direct fetch can't perturb
-    // another caller's refs.
+    // G4 fetch-if-absent. Git's object DB tolerates a concurrent retain
+    // writer, and the ancestry-free sha-direct fetch can't perturb another
+    // caller's refs.
     // Probe with `unwrap_or(false)`: a probe error (e.g. `cat-file -e` on a
     // malformed object name) is treated as "not confirmed present", so we
     // fall through to the fetch attempt rather than propagating a retryable
@@ -3587,9 +3599,10 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
         }
     }
 
-    // Phase 2 (locked): write the durable ledger ref. `update-ref` to the
-    // same value is a no-op, so the write is idempotent under replay.
-    let _lock = PoolLock::acquire_retain(repo_dir)?;
+    // Write the durable ledger ref. It is named by `sha` itself and only
+    // ever set to `sha`, so a concurrent writer can only write the same
+    // value, `update-ref` to that value is a no-op under replay, and no
+    // namespace operation can reach it — it needs no lock.
     reftxn::set_ref(&target, &refname::merged_ref(sha), sha).map_err(CloneError::from)
 }
 
