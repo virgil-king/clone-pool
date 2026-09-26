@@ -707,6 +707,15 @@ fn default_branch(upstream_url: &str) -> Result<String, CloneError> {
         })
 }
 
+/// Leading `git` arguments for every fetch into the mirror: land what
+/// arrives as one pack, never as loose objects. git writes a pack under a
+/// temporary name and renames it only once complete, so an interrupted
+/// fetch — a full disk, a killed process — leaves nothing behind. Loose
+/// objects are written one at a time, commits first, so the same
+/// interruption would leave a commit whose tree or blobs never arrived: a
+/// commit the mirror appears to hold but cannot walk.
+const PACK_ONLY: [&str; 4] = ["-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1"];
+
 /// Single-SHA fetch from upstream into `dir` so the ancestry check can
 /// reason about a commit that's currently only known upstream. Lands the
 /// object as a reachable object in `dir`'s store; creates no branch ref
@@ -722,15 +731,10 @@ fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
     // suppressing the FETCH_HEAD write keeps this (often lock-free) fetch from
     // racing any concurrent writer in the same repo that reads or writes
     // FETCH_HEAD.
-    run_git(
+    quarantined_fetch(
         dir,
-        &[
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            upstream_url,
-            sha,
-        ],
+        &["--no-tags", "--no-write-fetch-head", upstream_url, sha],
+        None,
     )
 }
 
@@ -784,81 +788,175 @@ fn ensure_source_complete(source: &Path) -> io::Result<()> {
 /// Callers arrange for `source` to be complete first (see
 /// [`ensure_source_complete`]), but a source can be incomplete in ways no
 /// shallow probe sees, and a fetch of a bare sha updates no ref, so git's
-/// own connectivity check does not run. So the fetch lands in a quarantine:
-/// a fresh object directory inside the mirror's object store, with that
-/// store as a read-only alternate. The history is walked there, and only if
-/// every object is present do the new objects move into the mirror — the
-/// way git's own receive-pack quarantines a push. A refused import leaves
-/// nothing behind.
+/// own connectivity check does not run. So the fetch goes through
+/// [`quarantined_fetch`] with verification: the history is walked in the
+/// quarantine, and a refused import leaves nothing behind.
 ///
 /// That keeps the mirror's invariant: every object in it arrived with its
-/// whole history, so a sha the mirror holds is complete. Callers' clones —
-/// the sources that can be incomplete — reach the mirror only through this
-/// quarantine. Everything else is fetched from origin, which is complete:
-/// `init`'s ref fetch, which git checks for connectivity, fails outright
-/// against a shallow origin, so no pool exists over one.
+/// whole history, so a sha the mirror holds is complete. It rests on:
 ///
-/// The walk stops at anything a ref already reaches (`--not --all`); below
-/// that, it covers history back to the nearest anchored ancestor — recorded
-/// merges and retained work bound it in practice. A corrupt or dangling ref
-/// anywhere in the mirror fails the walk, like any other ref git cannot
-/// read.
+/// - Every fetch clone-pool makes into the mirror going through
+///   [`quarantined_fetch`], so none lands partially. Callers' clones — the
+///   sources that can be incomplete — are also walked; origin's fetches are
+///   not, because origin is complete: `init`'s ref fetch, which git checks
+///   for connectivity, fails outright against a shallow origin. An origin
+///   that later became shallow would go undetected.
+/// - Nothing else writing into the store. Read views and tip worktrees are
+///   worktrees of the mirror and share it; they are read-only, and a caller
+///   who fetched inside one would bypass the quarantine.
 fn import_sha(mirror: &Path, source: &Path, sha: &str) -> io::Result<()> {
     let source_str = source
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 source path"))?;
-    // Ask git where the object store is rather than assume a bare layout.
-    let objects =
-        PathBuf::from(git_output(mirror, &["rev-parse", "--absolute-git-dir"])?).join("objects");
-    let incoming = objects.join(format!("incoming-{}", unique_suffix()));
-    std::fs::create_dir_all(incoming.join("pack"))?;
-    let _cleanup = RemoveDirOnDrop(incoming.clone());
-    let quarantined = |args: &[&str], operation: &'static str| -> io::Result<()> {
+    quarantined_fetch(
+        mirror,
+        &["--no-tags", "--no-write-fetch-head", source_str, sha],
+        Some(sha),
+    )
+    .map_err(|e| {
+        io::Error::other(format!(
+            "importing {sha} from {source:?} failed, and nothing was imported: {e}"
+        ))
+    })
+}
+
+/// `objects` as one entry of `GIT_ALTERNATE_OBJECT_DIRECTORIES`: that
+/// variable is a `:`-separated list, so the path is written in git's
+/// C-style double quotes, which git reads back as a single entry whatever
+/// it contains.
+fn alternates_value(objects: &Path) -> io::Result<String> {
+    let path = objects
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 object store path"))?;
+    Ok(format!(
+        "\"{}\"",
+        path.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// Run `git fetch <fetch_args>` into `repo` so that nothing reaches its
+/// object store until the whole fetch has.
+///
+/// The fetch lands in a quarantine — a fresh directory under
+/// `<git-dir>/clone-pool-incoming/`, outside the object store, with the
+/// store as a read-only alternate — as a single pack ([`PACK_ONLY`]). With
+/// `verify` set, that sha's history is then walked (down to anything a ref
+/// already reaches, `--not --all`) and must be complete. Only then do the
+/// new objects move into the store, by atomic renames, each pack's index
+/// last — the way git's receive-pack quarantines a push. Two things follow:
+///
+/// - A fetch that fails, is refused, or is killed partway leaves nothing in
+///   the store: no commit whose tree or blobs never arrived.
+/// - The store never holds a file that is still being written. Fresh
+///   clones copy it with hardlinks while other work runs, and a temporary
+///   pack or index changing mid-copy fails the clone.
+///
+/// The quarantine is removed however the call ends; one left by a process
+/// that died is swept by the next call ([`sweep_stale_quarantines`]).
+fn quarantined_fetch(repo: &Path, fetch_args: &[&str], verify: Option<&str>) -> io::Result<()> {
+    let git_dir = PathBuf::from(git_output(repo, &["rev-parse", "--absolute-git-dir"])?);
+    let objects = git_dir.join("objects");
+    let root = git_dir.join("clone-pool-incoming");
+    std::fs::create_dir_all(&root)?;
+    sweep_stale_quarantines(&root);
+    let quarantine = Quarantine::create(&root)?;
+    let alternates = alternates_value(&objects)?;
+    let run = |args: &[&str], operation: &'static str| -> io::Result<()> {
         let out = run_git_logged(
             Command::new("git")
                 .args(args)
-                .current_dir(mirror)
-                .env("GIT_OBJECT_DIRECTORY", &incoming)
-                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects),
+                .current_dir(repo)
+                .env("GIT_OBJECT_DIRECTORY", &quarantine.dir)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alternates),
             operation,
-            Some(mirror),
+            Some(repo),
         )?;
         if out.status.success() {
             Ok(())
         } else {
             Err(io::Error::other(format!(
-                "git {args:?} in quarantine for {mirror:?} failed: {}",
+                "git {args:?} in quarantine for {repo:?} failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             )))
         }
     };
-    // `unpackLimit=1` keeps every fetched object in one pack, so the move
-    // below is a few renames; loose objects are still moved if any appear.
-    quarantined(
-        &[
-            "-c",
-            "fetch.unpackLimit=1",
-            "-c",
-            "transfer.unpackLimit=1",
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            source_str,
-            sha,
-        ],
-        "fetch",
-    )?;
-    quarantined(
-        &["rev-list", "--objects", "--quiet", sha, "--not", "--all"],
-        "rev_list",
-    )
-    .map_err(|e| {
-        io::Error::other(format!(
-            "importing {sha} from {source:?} would leave the mirror with an incomplete \
-             history, so nothing was imported: {e}"
-        ))
-    })?;
-    migrate_quarantined_objects(&incoming, &objects)
+    let mut args = PACK_ONLY.to_vec();
+    args.push("fetch");
+    args.extend_from_slice(fetch_args);
+    run(&args, "fetch")?;
+    if let Some(sha) = verify {
+        run(
+            &["rev-list", "--objects", "--quiet", sha, "--not", "--all"],
+            "rev_list",
+        )
+        .map_err(|e| io::Error::other(format!("the history of {sha} would be incomplete: {e}")))?;
+    }
+    migrate_quarantined_objects(&quarantine.dir, &objects)
+}
+
+/// A quarantine directory owned by this process: its `owner.lock` is held
+/// with `flock` for as long as the value lives, and the directory is
+/// removed when it is dropped. The lock lets [`sweep_stale_quarantines`]
+/// tell a quarantine still in use from one whose owner died.
+struct Quarantine {
+    dir: PathBuf,
+    _owner: File,
+}
+
+impl Quarantine {
+    /// Create one under `root`. It is built under a `.new` name, locked,
+    /// and only then renamed into view, so a sweep never sees a quarantine
+    /// before its lock is held.
+    fn create(root: &Path) -> io::Result<Self> {
+        let name = unique_suffix();
+        let building = root.join(format!("{name}.new"));
+        std::fs::create_dir_all(building.join("pack"))?;
+        let owner = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(building.join("owner.lock"))?;
+        // SAFETY: flock on a file descriptor this function owns.
+        if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let err = io::Error::last_os_error();
+            let _ = std::fs::remove_dir_all(&building);
+            return Err(err);
+        }
+        let dir = root.join(name);
+        std::fs::rename(&building, &dir)?;
+        Ok(Self { dir, _owner: owner })
+    }
+}
+
+impl Drop for Quarantine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Remove every quarantine under `root` whose owner is gone: its
+/// `owner.lock` can be locked, so no live process holds it. Best-effort —
+/// a quarantine is invisible to git, so one left behind costs disk only.
+fn sweep_stale_quarantines(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let dir = entry.path();
+        if dir.extension().is_some_and(|x| x == "new") {
+            continue;
+        }
+        let Ok(owner) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("owner.lock"))
+        else {
+            continue;
+        };
+        // SAFETY: flock on a file descriptor this function owns.
+        if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 /// Move every object a quarantine received into `objects`: packs (each
@@ -913,16 +1011,6 @@ fn unique_suffix() -> String {
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )
-}
-
-/// Removes a directory tree when dropped — a quarantine is gone whether the
-/// import succeeded, failed, or panicked.
-struct RemoveDirOnDrop(PathBuf);
-
-impl Drop for RemoveDirOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 /// `git merge-base --is-ancestor` in `dir`. Returns `true` if `ancestor`
@@ -1390,11 +1478,17 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
     // Disable auto-gc up front — before any object lands — so the mirror is
     // never repacked out from under a borrowing slot or read worktree.
     run_git(dest, &["config", "gc.auto", "0"])?;
+    // Nor any other automatic maintenance: it writes working files inside
+    // the object store, which fresh clones copy with hardlinks while other
+    // work runs, and a file appearing or changing mid-copy fails the clone.
+    run_git(dest, &["config", "maintenance.auto", "false"])?;
     run_git(dest, &["remote", "add", "origin", source_url])?;
     // Non-shallow fetch: lands the objects + `refs/remotes/origin/<branch>`
     // via origin's default tracking refspec; the tip is read from that ref,
     // never from `FETCH_HEAD`.
-    run_git(dest, &["fetch", "--no-tags", "origin", branch])?;
+    let mut fetch = PACK_ONLY.to_vec();
+    fetch.extend(["fetch", "--no-tags", "origin", branch]);
+    run_git(dest, &fetch)?;
     let tip = resolve_commit(dest, &format!("refs/remotes/origin/{branch}"))?;
     run_git(dest, &["update-ref", &format!("refs/heads/{branch}"), &tip])?;
     run_git(
@@ -1988,16 +2082,7 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
                 sha = %sha,
                 "template ODB lacks sha; fetching by sha (--no-write-fetch-head)"
             );
-            if let Err(e) = run_git(
-                template,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "origin",
-                    &sha,
-                ],
-            ) {
+            if let Err(e) = fetch_sha_into(template, "origin", &sha) {
                 warn!(
                     target: "clone_pool::resolve",
                     input = %input,
@@ -2077,16 +2162,7 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
             input = %input,
             "input is a full object id; fetching it directly (--no-write-fetch-head)"
         );
-        match run_git(
-            template,
-            &[
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "origin",
-                input,
-            ],
-        ) {
+        match fetch_sha_into(template, "origin", input) {
             Ok(()) => {
                 if let Ok(sha) = canonicalize_commit(template, input) {
                     info!(
@@ -2376,15 +2452,9 @@ fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
     // objects, not their refs, and writing no ref leaves nothing for
     // concurrent sweeps to contend over (`cannot lock ref`).
     for chunk in refnames.chunks(256) {
-        let mut args: Vec<&str> = vec![
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--refmap=",
-            "origin",
-        ];
+        let mut args: Vec<&str> = vec!["--no-tags", "--no-write-fetch-head", "--refmap=", "origin"];
         args.extend(chunk.iter().map(String::as_str));
-        run_git(template, &args)?;
+        quarantined_fetch(template, &args, None)?;
     }
     Ok(refnames.len())
 }
@@ -10499,5 +10569,31 @@ mod import_tests {
         retain_commits(&complete, &repo_dir, "job", &[Sha::new(wip.clone())]).unwrap();
         run_git(&mirror, &["rev-list", "--objects", "--quiet", &wip]).unwrap();
         assert_no_quarantine_left(&mirror);
+    }
+
+    /// The alternates value clone-pool builds names the store even when its
+    /// path contains `:`, the separator of `GIT_ALTERNATE_OBJECT_DIRECTORIES`:
+    /// with it, git sees an object that exists only in that store.
+    #[test]
+    fn the_alternates_value_survives_a_colon_in_the_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("po:ol").join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        let sha = commit(&repo, "c1");
+        let empty = tmp.path().join("empty-objects");
+        std::fs::create_dir_all(&empty).unwrap();
+
+        let seen = Command::new("git")
+            .args(["cat-file", "-e", &sha])
+            .current_dir(&repo)
+            .env("GIT_OBJECT_DIRECTORY", &empty)
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                alternates_value(&repo.join(".git").join("objects")).unwrap(),
+            )
+            .status()
+            .unwrap();
+        assert!(seen.success(), "the store behind a `:` path is visible");
     }
 }

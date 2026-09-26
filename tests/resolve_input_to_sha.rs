@@ -1068,3 +1068,105 @@ fn a_name_resolves_to_the_ref_git_finds_under_refs() {
     let _clone = pool.allocate(&dest, "pull/1/head").unwrap();
     assert_eq!(git_stdout(&dest, &["rev-parse", "HEAD"]), sha_pr);
 }
+
+/// Loose objects in `mirror`'s store — ones outside any pack.
+fn loose_objects(mirror: &Path) -> Vec<String> {
+    let objects = mirror.join("objects");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&objects).unwrap().filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            for obj in std::fs::read_dir(entry.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+            {
+                found.push(format!("{name}{}", obj.file_name().to_string_lossy()));
+            }
+        }
+    }
+    found
+}
+
+/// Every fetch into the mirror lands as one pack, never as loose objects.
+/// git writes a pack under a temporary name and renames it only once it is
+/// complete, so a fetch killed partway — a full disk, a timeout — leaves
+/// nothing; loose objects are written one at a time, commits first, so the
+/// same interruption would leave a commit whose tree or blobs never
+/// arrived. Covered here: the mirror build, a branch landed by
+/// `ensure_branch`, a full sha and an abbreviated one resolved from origin.
+#[test]
+fn every_fetch_into_the_mirror_lands_as_a_pack() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    let mirror = pool.source_path();
+    assert_eq!(
+        loose_objects(&mirror),
+        Vec::<String>::new(),
+        "after the mirror build"
+    );
+
+    let tip = advance_bare_one_commit(&bare, &sha_a, "b\n");
+    assert_eq!(pool.ensure_branch("master").unwrap().as_str(), tip);
+    assert_eq!(
+        loose_objects(&mirror),
+        Vec::<String>::new(),
+        "after ensure_branch"
+    );
+
+    let full = commit_only_at(&bare, &tip, "refs/heads/other", "c\n");
+    assert_eq!(pool.resolve(&full).unwrap().as_str(), full);
+    assert_eq!(
+        loose_objects(&mirror),
+        Vec::<String>::new(),
+        "after resolving a full sha"
+    );
+
+    let abbrev = commit_only_at(&bare, &tip, "refs/heads/another", "d\n");
+    assert_eq!(pool.resolve(&abbrev[..12]).unwrap().as_str(), abbrev);
+    assert_eq!(
+        loose_objects(&mirror),
+        Vec::<String>::new(),
+        "after the sweep"
+    );
+}
+
+/// The mirror never runs git's automatic maintenance. Maintenance writes
+/// working files (`maintenance.lock`, bitmap scratch files) inside the
+/// object store, and fresh clones copy that store with hardlinks while
+/// other work runs: a file that appears or changes mid-copy fails the clone.
+#[test]
+fn the_mirror_has_automatic_maintenance_off() {
+    let tmp = tempdir().unwrap();
+    let (bare, _) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    assert_eq!(
+        git_stdout(
+            &pool.source_path(),
+            &["config", "--get", "maintenance.auto"]
+        ),
+        "false"
+    );
+}
+
+/// A quarantine whose owner is gone — its lock free, as after a crash — is
+/// removed by the next fetch into the mirror, so crashes do not leak disk.
+#[test]
+fn a_quarantine_left_by_a_dead_owner_is_swept() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    let stale = pool.source_path().join("clone-pool-incoming").join("stale");
+    std::fs::create_dir_all(stale.join("pack")).unwrap();
+    std::fs::write(stale.join("owner.lock"), b"").unwrap();
+    std::fs::write(stale.join("pack").join("tmp_pack_left"), b"junk").unwrap();
+
+    let tip = advance_bare_one_commit(&bare, &sha_a, "b\n");
+    assert_eq!(pool.resolve(&tip).unwrap().as_str(), tip);
+
+    assert!(!stale.exists(), "the stale quarantine is swept");
+}

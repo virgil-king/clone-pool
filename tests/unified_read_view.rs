@@ -1160,3 +1160,22 @@ fn borrows_into_overlapping_namespaces_all_land() {
         }
     }
 }
+
+/// A pool directory whose path contains `:` works: the import quarantine
+/// names the mirror's object store in `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+/// a `:`-separated list, so the path is quoted there.
+#[test]
+fn a_pool_path_containing_a_colon_retains() {
+    let (_tmp_up, upstream, _work, main_tip) = upstream_with_main();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path().join("po:ol")).repo("r");
+    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
+    let dest = tmp.path().join("clone");
+    let clone = repo.allocate(&dest, main_tip.as_str()).unwrap();
+    std::fs::write(dest.join("f"), "x\n").unwrap();
+    let wip = Sha::new(common::add_and_commit(&dest, "wip"));
+
+    repo.retain_commits(&clone, "job", std::slice::from_ref(&wip))
+        .unwrap();
+    assert_eq!(repo.reachable(&wip).unwrap(), Reachable::Held);
+}
