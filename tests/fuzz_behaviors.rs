@@ -261,6 +261,14 @@ fn retain_survives_release_and_reallocation() {
     c.release().unwrap();
     repo.clean().unwrap();
     assert_eq!(repo.recycled_slot_count().unwrap(), 0);
+    // A retaining ref — not a loose object that happens to linger — is what
+    // keeps X: it is Held, and it survives a pruning GC of the mirror. This
+    // test is the only user of the pool, so the GC runs quiescent.
+    assert_eq!(repo.reachable(&x).unwrap(), clone_pool::Reachable::Held);
+    git(
+        &repo.root().join("pool.git"),
+        &["gc", "--quiet", "--prune=now"],
+    );
     assert_eq!(
         repo.resolve(&x).unwrap(),
         x,

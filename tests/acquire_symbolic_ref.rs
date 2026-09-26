@@ -310,6 +310,14 @@ fn concurrent_branch_init_never_points_a_branch_at_another_branch() {
         |br: &str| -> String { git_stdout(&bare, &["rev-parse", &format!("refs/heads/{br}")]) };
     assert_eq!(a.as_str(), expect("topic-a"), "topic-a got its own commit");
     assert_eq!(b.as_str(), expect("topic-b"), "topic-b got its own commit");
+    let mirror = repo.source_path();
+    for br in ["topic-a", "topic-b"] {
+        assert_eq!(
+            git_stdout(&mirror, &["rev-parse", &format!("refs/heads/{br}")]),
+            expect(br),
+            "the mirror's {br} label points at {br}'s own commit"
+        );
+    }
 }
 
 /// A hex-shaped branch name (e.g. `cafe`) is the sharper form of issue

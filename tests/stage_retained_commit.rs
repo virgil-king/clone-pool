@@ -203,12 +203,9 @@ fn stage_retained_commit_returns_false_when_retain_lacks_commit() {
         .allocate(&working_dest, &sha_a)
         .expect("allocate(working) must succeed");
 
-    // Fabricate a plausible-looking SHA the retain repo does not have.
-    // Empty retain repo (we never called retain_commits) — the helper
-    // also treats a missing retain repo as Ok(false), but to keep this
-    // test about the "retain exists, lacks commit" semantics we seed
-    // retain with an unrelated commit first by yielding a no-op
-    // retain on an empty commit list.
+    // Fabricate a plausible-looking SHA the pool's mirror does not have.
+    // `init` built the mirror, so this exercises "mirror present, commit
+    // absent" rather than a missing mirror.
     let bogus_sha = "0000000000000000000000000000000000000001";
     assert!(!has_commit(&working_dest, bogus_sha));
 

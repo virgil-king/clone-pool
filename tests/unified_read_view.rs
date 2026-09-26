@@ -412,12 +412,30 @@ fn a_nested_namespace_cannot_collide_with_the_merged_ledger() {
 
     // A namespace that names the ledger prefix and a sha under it must
     // coexist with that sha's own ledger entry.
+    let ns = format!("merged/{}", base.as_str());
     repo.record_merged(&base).unwrap();
-    assert!(repo
-        .retain_borrowed(&format!("merged/{}", base.as_str()), &base)
-        .is_ok());
+    assert!(
+        repo.retain_borrowed(&ns, &base).unwrap(),
+        "the caller ref is created, not refused"
+    );
     repo.record_merged(&base).unwrap();
-    assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
+    assert!(
+        repo.retain_reachable_in_namespace(&ns, &base).unwrap(),
+        "the caller's ref exists beside the ledger entry"
+    );
+    let ledger = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            &format!("refs/retained/merged/{}", base.as_str()),
+        ])
+        .current_dir(repo.source_path())
+        .output()
+        .unwrap();
+    assert!(
+        ledger.status.success(),
+        "the ledger entry is intact: {ledger:?}"
+    );
 }
 
 /// `drop_retained` deletes every ref under a namespace in one transaction:
@@ -442,7 +460,12 @@ fn dropping_a_namespace_reports_failure_instead_of_half_deleting() {
     let err = repo.drop_retained("job").unwrap_err();
     assert!(format!("{err}").contains("none were removed"), "{err}");
     std::fs::remove_file(&blocked).unwrap();
-    assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
+    for ns in ["job/a", "job/b"] {
+        assert!(
+            repo.retain_reachable_in_namespace(ns, &base).unwrap(),
+            "{ns} survives the failed drop"
+        );
+    }
 }
 
 /// Retaining from a caller's shallow clone must not hand the mirror a
@@ -623,17 +646,8 @@ fn retaining_from_an_undeepenable_shallow_clone_fails_loudly() {
     // No partial import: the mirror holds neither the object nor a ref
     // for it.
     let mirror = repo.source_path();
-    let ref_check = Command::new("git")
-        .args([
-            "rev-parse",
-            "--verify",
-            &format!("refs/retained/wip/job/{sha}"),
-        ])
-        .current_dir(&mirror)
-        .output()
-        .unwrap();
     assert!(
-        !ref_check.status.success(),
+        !repo.retain_reachable_in_namespace("job", &sha).unwrap(),
         "no ref must be created for a failed import"
     );
     let obj_check = Command::new("git")
