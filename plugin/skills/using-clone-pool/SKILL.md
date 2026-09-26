@@ -1,13 +1,13 @@
 ---
 name: using-clone-pool
-description: This skill should be used when an agent (in Claude Code or Codex, main agent or subagent) needs its own isolated, ADDITIONAL scratch git working copy to make changes in without touching its real checkout - e.g. to test a change, build in a sandbox, or give a parallel worker its own copy - and clone-pool is available on PATH. Do not use this to re-acquire a working directory an external orchestrator (e.g. curia) already handed you, and never share one clone between agents. Also use this skill when a Stop or SubagentStop hook blocks you from finishing because a clone-pool clone is still acquired: it explains how to commit or discard changes and release the clone.
+description: This skill should be used when an agent (in Claude Code or Codex, main agent or subagent) needs its own isolated, ADDITIONAL scratch git working copy to make changes in without touching its real checkout - e.g. to test a change, build in a sandbox, or give a parallel worker its own copy - and clone-pool is available on PATH. Do not use this to re-acquire a working directory an external orchestrator already handed you, and never share one clone between agents. Also use this skill when a Stop or SubagentStop hook blocks you from finishing because a clone-pool clone is still acquired: it explains how to commit or discard changes and release the clone.
 ---
 
 Use `clone-pool` to get a disposable, commit-addressed git clone to work in, then release it back to the pool when done. You cannot finish (end your turn, or as a subagent, return your result) while you still own an unreleased clone — release promptly, not at the end of a long task, to avoid getting blocked later.
 
 ## When NOT to use this
 
-If your current working directory was already handed to you by an external orchestrator (for example, a `curia`-orchestrated implementer agent's working directory is already a clone-pool allocation the orchestrator acquired and will release itself), do not `clone-pool acquire` anything for that directory — it is not yours to acquire, and doing so is redundant. This skill is for an *additional* scratch clone beyond whatever you were already given, not a substitute for it.
+If your current working directory was already handed to you by an external orchestrator (it may already be a clone-pool allocation the orchestrator acquired and will release itself), do not `clone-pool acquire` anything for that directory — it is not yours to acquire, and doing so is redundant. This skill is for an *additional* scratch clone beyond whatever you were already given, not a substitute for it.
 
 ## Your owner id
 
@@ -25,7 +25,7 @@ Every clone is owned by exactly one agent. The plugin's hooks put your owner id 
 
 ## Finding the pool
 
-Use the pool directory and repo name your environment gives you — a curia task session, for example, gets them from `sth inspect`. Never invent a pool location: a pool is only reused (and its recycled slots only pay off) when every agent uses the same one. If you haven't been given a pool, ask rather than creating one.
+Use the pool directory and repo name your context gives you. Never invent a pool location: a pool is only reused (and its recycled slots only pay off) when every agent uses the same one. If you haven't been given a pool, ask rather than creating one.
 
 ## Bootstrap a pool (once per repo)
 

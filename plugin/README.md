@@ -54,9 +54,9 @@ subagent still holds a clone — is never blocked by a subagent's clones.
   outstanding clones and the exact release command on stderr, when that
   owner id has any. It never releases or discards anything itself.
 - Sessions that never run `clone-pool acquire --session` — including
-  curia-orchestrated implementers, whose working clone curia's
-  orchestrator allocates and releases through the library — have no
-  records, so the stop hooks never block them.
+  agents whose working clone an orchestrator allocates and releases
+  through the library — have no records, so the stop hooks never block
+  them.
 
 ## Install
 
