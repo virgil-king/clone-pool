@@ -880,6 +880,20 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
     Err(err)
 }
 
+/// A `git` command for a probe that reads git's stderr as a signal (see
+/// [`list_refs`]): every `GIT_TRACE*` variable is removed from its
+/// environment, since tracing writes to stderr and would otherwise make an
+/// operator's `GIT_TRACE=1` look like an unreadable ref.
+fn git_untraced() -> Command {
+    let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_TRACE") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 /// `git for-each-ref --format=<format> <prefix>` in `dir`, as one trimmed
 /// line per ref.
 ///
@@ -890,9 +904,11 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
 /// then report success over a ref it never deleted, or a probe report "not
 /// held" for a sha a broken ref still names. Any stderr output therefore
 /// fails the listing; its presence, not its wording, is what is checked, so
-/// this does not depend on git's locale or message text.
+/// this does not depend on git's locale or message text. It runs with git's
+/// tracing switched off ([`git_untraced`]), whose output would otherwise
+/// land on the same stderr.
 fn list_refs(dir: &Path, format: &str, prefix: &str) -> io::Result<Vec<String>> {
-    let out = Command::new("git")
+    let out = git_untraced()
         .args(["for-each-ref", &format!("--format={format}"), prefix])
         .current_dir(dir)
         .output()?;
@@ -954,7 +970,7 @@ fn ref_exists_for(dir: &Path, sha: &str, prefix: &str) -> io::Result<bool> {
 /// `Err`, because "we could not tell" must stay distinguishable from "it is
 /// gone".
 fn ref_exists_at(dir: &Path, refname: &str) -> io::Result<bool> {
-    let output = Command::new("git")
+    let output = git_untraced()
         .args(["rev-parse", "--verify", "--quiet", refname])
         .current_dir(dir)
         .output()?;
