@@ -2128,8 +2128,19 @@ fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
     );
     // Chunked so a repository with a very large ref count cannot overflow
     // the argument list. Ordinary repositories sweep in a single fetch.
+    //
+    // `--refmap=` (empty) stops git's opportunistic update of
+    // `refs/remotes/origin/*` for the branches named: the sweep wants their
+    // objects, not their refs, and writing no ref leaves nothing for
+    // concurrent sweeps to contend over (`cannot lock ref`).
     for chunk in refnames.chunks(256) {
-        let mut args: Vec<&str> = vec!["fetch", "--no-tags", "--no-write-fetch-head", "origin"];
+        let mut args: Vec<&str> = vec![
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "origin",
+        ];
         args.extend(chunk.iter().map(String::as_str));
         run_git(template, &args)?;
     }
@@ -3605,8 +3616,8 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
     // Probe with `unwrap_or(false)`: a probe error (e.g. `cat-file -e` on a
     // malformed object name) is treated as "not confirmed present", so we
     // fall through to the fetch attempt rather than propagating a retryable
-    // `Other`. The object's real presence is re-confirmed after the fetch;
-    // a genuinely unrecordable sha then surfaces as terminal below.
+    // `Other`. The object's real presence is re-confirmed after the fetch,
+    // where only a definite absence is terminal.
     if !has_commit(&target, sha).unwrap_or(false) {
         let upstream = template_origin_url(repo_dir)?;
         // Two failure modes, classified differently so a transient blip
@@ -3629,7 +3640,18 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
                  origin failed (retryable): {e}"
             ))));
         }
-        if !has_commit(&target, sha).unwrap_or(false) {
+        // After the fetch, only a definite "absent" is terminal: a probe
+        // that fails establishes nothing, so it surfaces as retryable.
+        let landed = has_commit(&target, sha).map_err(|e| {
+            CloneError::Other(io::Error::new(
+                e.kind(),
+                format!(
+                    "record_merged: could not confirm merged sha {sha} after fetching it \
+                     from origin (retryable): {e}"
+                ),
+            ))
+        })?;
+        if !landed {
             return Err(CloneError::UnresolvableRef {
                 refspec: sha.to_string(),
                 details: format!(

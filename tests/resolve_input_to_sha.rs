@@ -979,3 +979,30 @@ fn resolve_with_a_malformed_mirror_config_is_retryable_not_unresolvable() {
         "a malformed config is not proof the name is absent: {err:?}"
     );
 }
+
+/// The sweep that resolves an abbreviated sha fetches origin's branches for
+/// their objects only; it writes no ref in the mirror. A sweep that also
+/// advanced `refs/remotes/origin/*` would contend for those refs' locks with
+/// every concurrent sweep — `cannot lock ref` — and fail a resolution that
+/// has nothing to do with them.
+#[test]
+fn resolving_an_abbreviated_sha_moves_no_ref_in_the_mirror() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    let mirror = pool.source_path();
+    let refs_before = git_stdout(&mirror, &["for-each-ref"]);
+
+    // Advance upstream, then resolve the new tip by abbreviation — only the
+    // sweep can find it.
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "b\n");
+    let got = pool.resolve(&sha_b[..12]).unwrap();
+
+    assert_eq!(got.as_str(), sha_b);
+    assert_eq!(
+        git_stdout(&mirror, &["for-each-ref"]),
+        refs_before,
+        "the sweep must land objects without moving any ref"
+    );
+}

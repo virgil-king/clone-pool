@@ -393,7 +393,7 @@ fn worker(worker_id: usize, seed: u64, iters: usize, shared: Arc<Shared>) {
                 let err = repo
                     .resolve("definitely-not-a-real-ref-xyz")
                     .expect_err("bogus ref must not resolve");
-                assert!(!err.is_retryable(), "UnresolvableRef is terminal");
+                assert!(!err.is_retryable(), "UnresolvableRef is terminal: {err:?}");
                 assert!(!err.to_string().is_empty(), "error has a Display message");
             }
             7 => {
