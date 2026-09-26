@@ -778,44 +778,151 @@ fn ensure_source_complete(source: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Bring `sha` and its full ancestry from `source` into `mirror`.
+/// Bring `sha` and its full ancestry from `source` into `mirror` — or, if
+/// `source` cannot supply all of it, nothing at all.
 ///
-/// `mirror` is a fetch target only: nothing ever pushes into it, so
-/// fetching is what keeps its completeness a property this side controls.
 /// Callers arrange for `source` to be complete first (see
-/// [`ensure_source_complete`]). This also verifies the result: a fetch of a
-/// bare sha updates no ref, so git's own connectivity check does not run,
-/// and a source incomplete in a way no shallow probe sees would otherwise
-/// hand `mirror` a history it cannot walk ([`verify_walkable`]).
+/// [`ensure_source_complete`]), but a source can be incomplete in ways no
+/// shallow probe sees, and a fetch of a bare sha updates no ref, so git's
+/// own connectivity check does not run. So the fetch lands in a quarantine:
+/// a fresh object directory inside the mirror's object store, with that
+/// store as a read-only alternate. The history is walked there, and only if
+/// every object is present do the new objects move into the mirror — the
+/// way git's own receive-pack quarantines a push. A refused import leaves
+/// nothing behind.
+///
+/// That keeps the mirror's invariant: every object in it arrived with its
+/// whole history, so a sha the mirror holds is complete. Callers' clones —
+/// the sources that can be incomplete — reach the mirror only through this
+/// quarantine. Everything else is fetched from origin, which is complete:
+/// `init`'s ref fetch, which git checks for connectivity, fails outright
+/// against a shallow origin, so no pool exists over one.
+///
+/// The walk stops at anything a ref already reaches (`--not --all`); below
+/// that, it covers history back to the nearest anchored ancestor — recorded
+/// merges and retained work bound it in practice. A corrupt or dangling ref
+/// anywhere in the mirror fails the walk, like any other ref git cannot
+/// read.
 fn import_sha(mirror: &Path, source: &Path, sha: &str) -> io::Result<()> {
     let source_str = source
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 source path"))?;
-    fetch_sha_into(mirror, source_str, sha)?;
-    verify_walkable(mirror, sha)
-}
-
-/// Verify `mirror` holds `sha`'s whole history — every commit, tree and
-/// blob — before a ref anchors it.
-///
-/// The walk stops at anything a ref already reaches (`--not --all`):
-/// origin's branches, retained work, the merge ledger and read-view leases
-/// were each complete when anchored, so only the history new since then is
-/// read. A sha some ref already anchors therefore walks nothing, and one
-/// just imported walks only what the import brought. A commit whose
-/// ancestor is missing — left by a failed import, or brought by a source
-/// incomplete in a way no shallow probe sees — fails here.
-fn verify_walkable(mirror: &Path, sha: &str) -> io::Result<()> {
-    run_git(
-        mirror,
+    // Ask git where the object store is rather than assume a bare layout.
+    let objects =
+        PathBuf::from(git_output(mirror, &["rev-parse", "--absolute-git-dir"])?).join("objects");
+    let incoming = objects.join(format!("incoming-{}", unique_suffix()));
+    std::fs::create_dir_all(incoming.join("pack"))?;
+    let _cleanup = RemoveDirOnDrop(incoming.clone());
+    let quarantined = |args: &[&str], operation: &'static str| -> io::Result<()> {
+        let out = run_git_logged(
+            Command::new("git")
+                .args(args)
+                .current_dir(mirror)
+                .env("GIT_OBJECT_DIRECTORY", &incoming)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects),
+            operation,
+            Some(mirror),
+        )?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "git {args:?} in quarantine for {mirror:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+    };
+    // `unpackLimit=1` keeps every fetched object in one pack, so the move
+    // below is a few renames; loose objects are still moved if any appear.
+    quarantined(
+        &[
+            "-c",
+            "fetch.unpackLimit=1",
+            "-c",
+            "transfer.unpackLimit=1",
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            source_str,
+            sha,
+        ],
+        "fetch",
+    )?;
+    quarantined(
         &["rev-list", "--objects", "--quiet", sha, "--not", "--all"],
+        "rev_list",
     )
     .map_err(|e| {
         io::Error::other(format!(
-            "the mirror holds an incomplete history for {sha}, so it cannot be \
-             retained: {e}"
+            "importing {sha} from {source:?} would leave the mirror with an incomplete \
+             history, so nothing was imported: {e}"
         ))
-    })
+    })?;
+    migrate_quarantined_objects(&incoming, &objects)
+}
+
+/// Move every object a quarantine received into `objects`: packs (each
+/// `.idx` last, since git discovers a pack by its index) and any loose
+/// objects. An object already present is left as it is — same name, same
+/// content.
+fn migrate_quarantined_objects(incoming: &Path, objects: &Path) -> io::Result<()> {
+    let mut pack_files: Vec<PathBuf> = std::fs::read_dir(incoming.join("pack"))?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<io::Result<_>>()?;
+    pack_files.sort_by_key(|p| p.extension().is_some_and(|x| x == "idx"));
+    let pack_dir = objects.join("pack");
+    std::fs::create_dir_all(&pack_dir)?;
+    for from in pack_files {
+        if let Some(name) = from.file_name() {
+            let to = pack_dir.join(name);
+            if !to.exists() {
+                std::fs::rename(&from, &to)?;
+            }
+        }
+    }
+    for entry in std::fs::read_dir(incoming)? {
+        let entry = entry?;
+        let fan = entry.file_name();
+        let fan = fan.to_string_lossy();
+        if fan.len() != 2 || !fan.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let dest = objects.join(&*fan);
+        std::fs::create_dir_all(&dest)?;
+        for obj in std::fs::read_dir(entry.path())? {
+            let obj = obj?;
+            let to = dest.join(obj.file_name());
+            if !to.exists() {
+                std::fs::rename(obj.path(), &to)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A name no other call in any process will pick: pid, time, and a
+/// per-process counter.
+fn unique_suffix() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// Removes a directory tree when dropped — a quarantine is gone whether the
+/// import succeeded, failed, or panicked.
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// `git merge-base --is-ancestor` in `dir`. Returns `true` if `ancestor`
@@ -3495,12 +3602,9 @@ fn retain_commits(
     // `prune_read_views` waiting on it under the pool lock). Each fetch is
     // from the now-complete *local* `clone_dir` into the *local* mirror.
     //
-    // An already-present sha is verified too. Presence proves only that the
-    // object exists: it may be the debris of an import that failed
-    // verification, whose ancestor never arrived, and anchoring it on the
-    // strength of its presence would let a retry succeed where the import
-    // failed. One that some ref already anchors verifies without walking.
-    // A failure here (transport, disk, corruption, or an undeepenable
+    // An already-present sha needs no import: every object in the mirror
+    // arrived with its whole history (see `import_sha`'s quarantine), so
+    // presence means complete. A failure here (transport, disk, corruption, or an undeepenable
     // shallow source surfaced earlier by `ensure_source_complete`) surfaces
     // as `Err` rather than silently dropping a commit the caller asked to
     // retain — if `retain_commits` succeeds, the listed present commits are
@@ -3509,10 +3613,7 @@ fn retain_commits(
     for item in &plan {
         match item {
             Retention::SkipAbsent => {}
-            Retention::AlreadyPresent(sha) => {
-                verify_walkable(&retain_repo, sha.as_str())?;
-                anchor.push(*sha);
-            }
+            Retention::AlreadyPresent(sha) => anchor.push(*sha),
             Retention::NeedsImport(sha) => {
                 import_sha(&retain_repo, clone_dir, sha.as_str())?;
                 anchor.push(*sha);
@@ -3773,11 +3874,8 @@ fn retain_borrowed(repo_dir: &Path, namespace: &str, sha: &str) -> Result<bool, 
     if !target.exists() || !has_commit(&target, sha)? {
         return Ok(false);
     }
-    // Presence alone does not make a sha borrowable: the debris of an
-    // import that failed verification is present too, with an ancestor
-    // missing. A base a sibling really retained is already anchored, so
-    // this walks nothing; it runs before the lock since it writes no ref.
-    verify_walkable(&target, sha)?;
+    // Present means complete: every object in the mirror arrived with its
+    // whole history (see `import_sha`'s quarantine).
     let _lock = PoolLock::acquire_retain(repo_dir)?;
     reftxn::set_ref(&target, &refname, sha)?;
     Ok(true)
@@ -4771,8 +4869,7 @@ impl RepoPool {
     /// so a dependent job holds its own ref on a base a sibling produced,
     /// surviving the producer's teardown drop. `Ok(true)` if anchored,
     /// `Ok(false)` if the object isn't present (a precondition violation —
-    /// the base was never retained). Errors when the sha is present but its
-    /// history is incomplete in the mirror. Unlike [`Self::retain_commits`],
+    /// the base was never retained). Unlike [`Self::retain_commits`],
     /// it transfers no objects and needs no working clone.
     pub fn retain_borrowed(&self, namespace: &str, sha: &Sha) -> Result<bool, CloneError> {
         check_caller_namespace(namespace)?;
@@ -10302,15 +10399,35 @@ mod import_tests {
         let err =
             import_sha(&mirror, &source, &wip).expect_err("an import missing c2 must be refused");
         assert!(format!("{err}").contains("incomplete"), "{err}");
+        assert!(
+            !has_commit(&mirror, &wip).unwrap(),
+            "a refused import leaves nothing in the mirror"
+        );
+        assert_no_quarantine_left(&mirror);
     }
 
-    /// A commit left in the mirror by an import that failed verification —
-    /// present, but with an ancestor missing — is not "already retained".
-    /// `retain_commits` must verify it like any import rather than anchor
-    /// it on the strength of its presence, or a retry after the failed
-    /// import would succeed and report a history the mirror cannot walk.
+    /// No `incoming-*` quarantine directory survives an import, whatever
+    /// its outcome.
+    fn assert_no_quarantine_left(mirror: &Path) {
+        let objects =
+            PathBuf::from(git_output(mirror, &["rev-parse", "--absolute-git-dir"]).unwrap())
+                .join("objects");
+        let left: Vec<_> = std::fs::read_dir(objects)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("incoming-"))
+            .collect();
+        assert!(left.is_empty(), "quarantine left behind: {left:?}");
+    }
+
+    /// After an import is refused, the same commit retains cleanly from a
+    /// clone that does hold its whole history. A refused import that left
+    /// its objects behind would make the commit look already present, and
+    /// the retry would then be judged on those leftovers instead of on the
+    /// complete clone offered now.
     #[test]
-    fn retain_commits_refuses_a_present_commit_whose_history_is_incomplete() {
+    fn a_refused_import_does_not_block_a_retry_from_a_complete_clone() {
         let tmp = tempfile::TempDir::new().unwrap();
         let work = tmp.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
@@ -10331,13 +10448,12 @@ mod import_tests {
         let repo_dir = tmp.path().join("pool").join("r");
         ensure_pool_mirror(&repo_dir, upstream.to_str().unwrap(), "main").unwrap();
         let mirror = source_repo(&repo_dir);
-
-        // Upstream moves on by two commits; a shallow clone holds only the
-        // newest, plus a WIP commit on top.
         commit(&work, "c2");
         commit(&work, "c3");
         run_git(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]).unwrap();
-        let source = tmp.path().join("source");
+
+        // An incomplete source (shallow: c3 only) with a WIP commit on top.
+        let shallow = tmp.path().join("shallow");
         run_git(
             tmp.path(),
             &[
@@ -10346,76 +10462,32 @@ mod import_tests {
                 "--depth",
                 "1",
                 &format!("file://{}", upstream.display()),
-                source.to_str().unwrap(),
+                shallow.to_str().unwrap(),
             ],
         )
         .unwrap();
-        let wip = commit(&source, "wip");
-
-        // The debris a failed import leaves: the objects landed, c2 did not.
-        fetch_sha_into(&mirror, source.to_str().unwrap(), &wip).unwrap();
+        let wip = commit(&shallow, "wip");
         assert!(
-            has_commit(&mirror, &wip).unwrap(),
-            "fixture: debris is present"
+            import_sha(&mirror, &shallow, &wip).is_err(),
+            "fixture: import refused"
         );
 
-        let err = retain_commits(&source, &repo_dir, "job", &[Sha::new(wip.clone())])
-            .expect_err("a present commit with a missing ancestor must not be anchored");
-        assert!(format!("{err}").contains("incomplete"), "{err}");
-        let anchored = ref_exists_at(&mirror, &refname::wip_ref("job", &wip).unwrap()).unwrap();
-        assert!(!anchored, "no ref may anchor the debris");
-    }
-
-    /// `retain_borrowed` anchors a sha a sibling already retained, and
-    /// presence alone does not prove that: the debris of an import that
-    /// failed verification is present too, with an ancestor missing.
-    /// Borrowing it must fail rather than anchor a history the mirror
-    /// cannot walk.
-    #[test]
-    fn retain_borrowed_refuses_a_present_commit_whose_history_is_incomplete() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let work = tmp.path().join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        run_git(&work, &["init", "-q", "-b", "main"]).unwrap();
-        commit(&work, "c1");
-        let upstream = tmp.path().join("upstream.git");
+        // A complete clone that also holds the WIP commit.
+        let complete = tmp.path().join("complete");
         run_git(
             tmp.path(),
             &[
                 "clone",
                 "-q",
-                "--bare",
-                work.to_str().unwrap(),
                 upstream.to_str().unwrap(),
+                complete.to_str().unwrap(),
             ],
         )
         .unwrap();
-        let repo_dir = tmp.path().join("pool").join("r");
-        ensure_pool_mirror(&repo_dir, upstream.to_str().unwrap(), "main").unwrap();
-        let mirror = source_repo(&repo_dir);
-        commit(&work, "c2");
-        commit(&work, "c3");
-        run_git(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]).unwrap();
-        let source = tmp.path().join("source");
-        run_git(
-            tmp.path(),
-            &[
-                "clone",
-                "-q",
-                "--depth",
-                "1",
-                &format!("file://{}", upstream.display()),
-                source.to_str().unwrap(),
-            ],
-        )
-        .unwrap();
-        let wip = commit(&source, "wip");
-        fetch_sha_into(&mirror, source.to_str().unwrap(), &wip).unwrap();
+        run_git(&complete, &["fetch", "-q", shallow.to_str().unwrap(), &wip]).unwrap();
 
-        let got = retain_borrowed(&repo_dir, "dependent", &wip);
-        assert!(got.is_err(), "debris must not be borrowed: {got:?}");
-        let anchored =
-            ref_exists_at(&mirror, &refname::wip_ref("dependent", &wip).unwrap()).unwrap();
-        assert!(!anchored, "no ref may anchor the debris");
+        retain_commits(&complete, &repo_dir, "job", &[Sha::new(wip.clone())]).unwrap();
+        run_git(&mirror, &["rev-list", "--objects", "--quiet", &wip]).unwrap();
+        assert_no_quarantine_left(&mirror);
     }
 }
