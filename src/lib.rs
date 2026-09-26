@@ -853,6 +853,39 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
     Err(err)
 }
 
+/// `git for-each-ref --format=<format> <prefix>` in `dir`, as one trimmed
+/// line per ref.
+///
+/// A listing that git could not complete is an error, not a shorter list.
+/// `for-each-ref` skips a ref it cannot read (a corrupt loose ref file, say)
+/// with a warning on stderr and still exits 0, so an exit-code check alone
+/// would hand callers a listing silently missing that ref — and a drop would
+/// then report success over a ref it never deleted, or a probe report "not
+/// held" for a sha a broken ref still names. Any stderr output therefore
+/// fails the listing; its presence, not its wording, is what is checked, so
+/// this does not depend on git's locale or message text.
+fn list_refs(dir: &Path, format: &str, prefix: &str) -> io::Result<Vec<String>> {
+    let out = Command::new("git")
+        .args(["for-each-ref", &format!("--format={format}"), prefix])
+        .current_dir(dir)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() || !stderr.trim().is_empty() {
+        return Err(io::Error::other(format!(
+            "git for-each-ref {prefix} in {dir:?} did not list every ref: status={:?} \
+             stderr={}",
+            out.status,
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 /// Whether a ref under `prefix` in `dir` points directly at `sha`.
 ///
 /// Retention is recorded by a ref *at* the sha (see [`refname::wip_ref`] and
@@ -873,19 +906,9 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
 /// caller deciding whether work was lost needs to tell a permanent miss
 /// from a retry.
 fn ref_exists_for(dir: &Path, sha: &str, prefix: &str) -> io::Result<bool> {
-    let output = Command::new("git")
-        .args(["for-each-ref", "--format=%(objectname)", prefix])
-        .current_dir(dir)
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "git for-each-ref {prefix} in {dir:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|l| l.trim() == sha))
+    Ok(list_refs(dir, "%(objectname)", prefix)?
+        .iter()
+        .any(|l| l == sha))
 }
 
 /// Whether `refname` — a fully-specified ref path, such as one built by
@@ -896,11 +919,13 @@ fn ref_exists_for(dir: &Path, sha: &str, prefix: &str) -> io::Result<bool> {
 /// with the number of refs anywhere in `dir`, so it is the right primitive
 /// for an unbounded namespace like the merged ledger.
 ///
-/// `git rev-parse --verify --quiet` exits `1` for "no such ref" — the same
-/// exit-code convention [`has_commit`] relies on for `git cat-file -e` — so
-/// that is reported as a clean `Ok(false)`, not an error. Any other exit
-/// (bad repo config, an unreadable repo, a killed subprocess) is `Err`,
-/// because "we could not tell" must stay distinguishable from "it is gone".
+/// `git rev-parse --verify --quiet` exits `1` silently for "no such ref" —
+/// the same exit-code convention [`has_commit`] relies on for `git cat-file
+/// -e` — so that is reported as a clean `Ok(false)`, not an error. It also
+/// exits `1` for a ref it cannot read, but warns on stderr; that, and any
+/// other exit (bad repo config, an unreadable repo, a killed subprocess), is
+/// `Err`, because "we could not tell" must stay distinguishable from "it is
+/// gone".
 fn ref_exists_at(dir: &Path, refname: &str) -> io::Result<bool> {
     let output = Command::new("git")
         .args(["rev-parse", "--verify", "--quiet", refname])
@@ -909,7 +934,11 @@ fn ref_exists_at(dir: &Path, refname: &str) -> io::Result<bool> {
     if output.status.success() {
         return Ok(true);
     }
-    if output.status.code() == Some(1) {
+    // `--quiet` keeps a clean miss silent, so exit 1 with nothing on
+    // stderr is "no such ref". Exit 1 *with* stderr is git skipping a ref
+    // it could not read ("ignoring broken ref"): the ref may well exist, so
+    // that is an error, not a miss.
+    if output.status.code() == Some(1) && output.stderr.iter().all(u8::is_ascii_whitespace) {
         return Ok(false);
     }
     Err(io::Error::other(format!(
@@ -3069,16 +3098,8 @@ fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
 /// lock; deletions are best-effort scoped to refs under `refs/retained/`,
 /// nothing else is touched.
 fn strip_retained_refs(clone_dir: &Path) -> io::Result<()> {
-    let listing = git_output(
-        clone_dir,
-        &["for-each-ref", "--format=%(refname)", "refs/retained"],
-    )?;
-    for refname in listing.lines() {
-        let refname = refname.trim();
-        if refname.is_empty() {
-            continue;
-        }
-        run_git(clone_dir, &["update-ref", "-d", refname])?;
+    for refname in list_refs(clone_dir, "%(refname)", "refs/retained")? {
+        run_git(clone_dir, &["update-ref", "-d", &refname])?;
     }
     Ok(())
 }
@@ -3447,21 +3468,9 @@ fn set_read_view_lease(repo_dir: &Path, namespace: &str, sha: &str) -> Result<()
     let _lock = PoolLock::acquire_retain(repo_dir)?;
     reftxn::set_ref(&target, &keep, sha)?;
 
-    let out = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname)", &prefix])
-        .current_dir(&target)
-        .output()?;
-    if !out.status.success() {
-        return Err(CloneError::from(io::Error::other(format!(
-            "git for-each-ref {prefix} in {target:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ))));
-    }
-    let stale: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && *l != keep)
-        .map(str::to_string)
+    let stale: Vec<String> = list_refs(&target, "%(refname)", &prefix)?
+        .into_iter()
+        .filter(|l| *l != keep)
         .collect();
     reftxn::delete_refs(&target, &stale).map_err(CloneError::from)
 }
@@ -3550,23 +3559,7 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
     // ran, so without the lock that ref would survive the drop.
     let _lock = PoolLock::acquire_retain(repo_dir)?;
 
-    let out = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname)", &prefix])
-        .current_dir(&retain_repo)
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "git for-each-ref {:?} failed: {}",
-            retain_repo,
-            String::from_utf8_lossy(&out.stderr)
-        )));
-    }
-    let refs: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect();
+    let refs = list_refs(&retain_repo, "%(refname)", &prefix)?;
     reftxn::delete_refs(&retain_repo, &refs)
 }
 

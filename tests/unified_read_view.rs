@@ -953,3 +953,82 @@ fn a_failed_probe_is_an_error_not_a_verdict_of_not_held() {
     std::fs::write(repo.source_path().join("config"), "[core\nbroken").unwrap();
     assert!(repo.reachable(&base).is_err(), "probe failure must surface");
 }
+
+/// Overwrite the loose ref file for `refname` in `mirror` with bytes that
+/// are not an object id — a corrupt ref git will skip with a warning.
+fn corrupt_ref(mirror: &std::path::Path, refname: &str) {
+    let path = mirror.join(refname);
+    assert!(
+        path.exists(),
+        "fixture ref must be loose: {}",
+        path.display()
+    );
+    std::fs::write(&path, "not-an-object-id\n").unwrap();
+}
+
+/// A corrupt merged-ledger entry is not proof the sha is unheld:
+/// `reachable` must report that it could not tell, not `NotHeld`.
+#[test]
+fn reachable_errors_on_a_corrupt_ledger_ref() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    let base = repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
+    repo.record_merged(&base).unwrap();
+    corrupt_ref(
+        &repo.source_path(),
+        &format!("refs/retained/merged/{}", base.as_str()),
+    );
+
+    let got = repo.reachable(&base);
+    assert!(
+        got.is_err(),
+        "a corrupt ledger ref must not read as NotHeld: {got:?}"
+    );
+}
+
+/// A corrupt retained-WIP ref is not proof the sha is unheld either.
+#[test]
+fn reachable_errors_on_a_corrupt_wip_ref() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    let base = repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
+    repo.retain_borrowed("job", &base).unwrap();
+    corrupt_ref(
+        &repo.source_path(),
+        &format!("refs/retained/wip/job,/{}", base.as_str()),
+    );
+
+    let got = repo.reachable(&base);
+    assert!(
+        got.is_err(),
+        "a corrupt WIP ref must not read as NotHeld: {got:?}"
+    );
+}
+
+/// `drop_retained` must not report success over a namespace holding a ref
+/// it could not read: a skipped broken ref is neither deleted nor reported.
+#[test]
+fn dropping_a_namespace_with_a_corrupt_ref_reports_failure() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    let base = repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
+    repo.retain_borrowed("job/a", &base).unwrap();
+    repo.retain_borrowed("job/b", &base).unwrap();
+    corrupt_ref(
+        &repo.source_path(),
+        &format!("refs/retained/wip/job,/b,/{}", base.as_str()),
+    );
+
+    let got = repo.drop_retained("job");
+    assert!(
+        got.is_err(),
+        "a drop that skipped a broken ref must not succeed"
+    );
+    assert!(
+        repo.retain_reachable_in_namespace("job/a", &base).unwrap(),
+        "a failed drop removes nothing"
+    );
+}
