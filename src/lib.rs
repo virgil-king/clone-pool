@@ -993,7 +993,8 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
 
 /// A `git` command for a probe that reads git's stderr as a signal (see
 /// [`list_refs`]): every `GIT_TRACE*` variable is removed from its
-/// environment, since tracing writes to stderr and would otherwise make an
+/// environment and trace2 is switched off even where git's config switches
+/// it on, since tracing writes to stderr and would otherwise make an
 /// operator's `GIT_TRACE=1` look like an unreadable ref.
 fn git_untraced() -> Command {
     let mut cmd = Command::new("git");
@@ -1001,6 +1002,11 @@ fn git_untraced() -> Command {
         if key.to_string_lossy().starts_with("GIT_TRACE") {
             cmd.env_remove(key);
         }
+    }
+    // Trace2 can also be switched on in git's config (`trace2.normalTarget`
+    // and friends); these variables override the config and turn it off.
+    for key in ["GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"] {
+        cmd.env(key, "0");
     }
     cmd
 }
@@ -2432,8 +2438,9 @@ fn ls_remote_all_refnames(template: &Path) -> io::Result<Vec<String>> {
 /// # Refname-vs-tag precedence
 ///
 /// Only a ref named exactly by `input` counts: `refs/heads/<input>`, then
-/// `refs/tags/<input>`, then `input` itself when it is a fully-qualified
-/// refname or `HEAD`. A ref that merely ends in `input` — which
+/// `refs/tags/<input>`, then `refs/<input>` (git's own rule, so a
+/// forge-style `pull/1/head` names `refs/pull/1/head`), then `input` itself
+/// when it is a fully-qualified refname or `HEAD`. A ref that merely ends in `input` — which
 /// `ls-remote`'s tail matching also lists — is ignored, so `foo` never
 /// resolves to `team/foo`. Branch before tag is the typical caller intent
 /// for `target_branch`-style inputs: a branch named `v1.0` beats a tag
@@ -2464,6 +2471,9 @@ fn ls_remote_lookup(template: &Path, input: &str) -> io::Result<Option<String>> 
         format!("refs/heads/{input}"),
         format!("refs/tags/{input}^{{}}"),
         format!("refs/tags/{input}"),
+        // Git's own `refs/<name>` rule: `pull/1/head` is `refs/pull/1/head`.
+        format!("refs/{input}^{{}}"),
+        format!("refs/{input}"),
     ];
     if input.starts_with("refs/") || input == "HEAD" {
         candidates.push(deref_pattern.clone());

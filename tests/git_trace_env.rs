@@ -46,6 +46,12 @@ fn routine_operations_succeed_with_git_tracing_on() {
         std::env::set_var("GIT_TRACE2", "1");
         std::env::set_var("GIT_TRACE_PERFORMANCE", "1");
     }
+    // Tracing can also be switched on in git's config rather than the
+    // environment.
+    let global = tmp.path().join("trace.gitconfig");
+    std::fs::write(&global, "[trace2]\n\tnormalTarget = 2\n").unwrap();
+    // SAFETY: as above.
+    unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", &global) };
 
     let unknown = Sha::new("0000000000000000000000000000000000000001");
     assert_eq!(repo.reachable(&unknown).unwrap(), Reachable::NotHeld);

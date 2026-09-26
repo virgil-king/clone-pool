@@ -1051,3 +1051,20 @@ fn a_full_sha_reachable_only_from_a_non_branch_ref_resolves() {
     let got = pool.resolve(&sha_pr).unwrap();
     assert_eq!(got.as_str(), sha_pr);
 }
+
+/// Git resolves a name under `refs/` too — `pull/1/head` is
+/// `refs/pull/1/head` — so a forge-style name for a ref outside branches
+/// and tags resolves exactly as it does in `git fetch`.
+#[test]
+fn a_name_resolves_to_the_ref_git_finds_under_refs() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    let sha_pr = commit_only_at(&bare, &sha_a, "refs/pull/1/head", "pr\n");
+
+    assert_eq!(pool.resolve("pull/1/head").unwrap().as_str(), sha_pr);
+    let dest = tmp.path().join("clone");
+    let _clone = pool.allocate(&dest, "pull/1/head").unwrap();
+    assert_eq!(git_stdout(&dest, &["rev-parse", "HEAD"]), sha_pr);
+}
