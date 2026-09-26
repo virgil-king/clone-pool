@@ -1119,3 +1119,41 @@ fn the_readview_namespace_is_reserved_for_read_views() {
         "the live view's lease survives"
     );
 }
+
+/// Concurrent `retain_borrowed` calls into overlapping namespaces all land.
+/// The overlap is the sharpest one: `proj` and `proj/<sha>` anchoring the
+/// same sha, whose unencoded ref paths would be `…/proj/<sha>` and
+/// `…/proj/<sha>/<sha>` — one a file where the other needs a directory,
+/// which git refuses. Each pair runs on real threads released together.
+#[test]
+fn concurrent_borrows_into_overlapping_namespaces_all_land() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    let base = repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
+
+    for round in 0..10 {
+        let parent = format!("proj{round}");
+        let child = format!("{parent}/{}", base.as_str());
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|s| {
+            let ta = s.spawn(|| {
+                barrier.wait();
+                repo.retain_borrowed(&parent, &base)
+            });
+            let tb = s.spawn(|| {
+                barrier.wait();
+                repo.retain_borrowed(&child, &base)
+            });
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+        assert!(matches!(a, Ok(true)), "round {round} parent: {a:?}");
+        assert!(matches!(b, Ok(true)), "round {round} child: {b:?}");
+        for ns in [&parent, &child] {
+            assert!(
+                repo.retain_reachable_in_namespace(ns, &base).unwrap(),
+                "round {round}: {ns} holds its own ref"
+            );
+        }
+    }
+}

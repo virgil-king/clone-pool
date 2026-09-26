@@ -1304,7 +1304,9 @@ fn ensure_pool_mirror(
             }
             build_mirror(&tmp, source_url, branch)?;
             std::fs::rename(&tmp, &mirror)?;
-            return resolve_commit(&mirror, branch);
+            // Local-only: the build just set this branch, and the pool lock
+            // is still held, so nothing here may reach for origin.
+            return canonicalize_commit(&mirror, branch).map_err(CloneError::from);
         }
     }
     // An existing mirror: report upstream's current tip. `ensure_branch`
@@ -1449,7 +1451,9 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
             "allocate: pool lock held; entering claim phase"
         );
         if read_pool_anchor(repo_dir)?.is_none() {
-            let head = resolve_commit(&template, "HEAD")?;
+            // Local-only: the mirror's own HEAD, read under the pool lock,
+            // which must never wait on origin.
+            let head = canonicalize_commit(&template, "HEAD")?;
             write_pool_anchor(repo_dir, &head)?;
         }
         // Reserve the destination first so a crash during materialization
@@ -1683,8 +1687,8 @@ fn read_worktree(repo_dir: &Path, branch: &str, owner_key: &str) -> Result<PathB
             // the full ODB regardless of which commit is checked out.
             // Both candidates are local-only lookups, so this fallback
             // needs no lock either.
-            let fallback =
-                resolve_commit(&source, branch).or_else(|_| resolve_commit(&source, "HEAD"));
+            let fallback = canonicalize_commit(&source, branch)
+                .or_else(|_| canonicalize_commit(&source, "HEAD"));
             match fallback {
                 Ok(sha) => {
                     warn!(
