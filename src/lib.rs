@@ -2545,10 +2545,10 @@ fn stderr_summary(text: &str) -> String {
 ///
 /// # Why it is invisible to concurrent allocators
 ///
-/// Each refname is fetched as a **source-only** refspec — `origin
-/// <refname>` with no `:<destination>` — so git updates no local ref, and
-/// `--no-write-fetch-head` suppresses the one file such a fetch would
-/// otherwise write. That keeps the two invariants clone-pool's lock-free
+/// Each listed tip is fetched by its object id — `origin <oid>`, with no
+/// destination ref — through [`quarantined_fetch`], so git updates no local
+/// ref, `--no-write-fetch-head` suppresses the one file such a fetch would
+/// otherwise write, and the history walked is exactly the history fetched. That keeps the two invariants clone-pool's lock-free
 /// Phase 2 rests on: `refs/heads/*` is never moved (a concurrent
 /// allocator resolving a different branch would race it) and `FETCH_HEAD`
 /// is never written (a concurrent resolve of a different input would race
