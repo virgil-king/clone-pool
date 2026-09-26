@@ -926,20 +926,18 @@ fn ref_exists_at(dir: &Path, refname: &str) -> io::Result<bool> {
 /// 1. Local `git rev-parse --verify <refspec>^{commit}` — succeeds for full
 ///    SHAs, branches and tags already present in the repo, and `HEAD`. This
 ///    path works even when no `origin` remote is configured (local-only repos).
-/// 2. If local resolution fails, `git fetch origin <refspec>` is attempted.
-///    This refreshes moving refs (branches, tags) from the upstream.
-/// 3. After a successful fetch, local rev-parse is retried — the fetch updates
-///    `FETCH_HEAD`, but individual branch refs may or may not be advanced
-///    depending on the fetch refspec. We rely on a second local rev-parse
-///    rather than `FETCH_HEAD` so that the logic is uniform.
-/// 4. Still unresolved, and `refspec` is not something `git fetch` can name:
-///    the objects are swept in from every branch and tag origin advertises
-///    ([`deepen_template_from_origin_refs`]) and local rev-parse is retried
-///    once more. This is the step that resolves an **abbreviated** commit id,
-///    which is a prefix git can only match against a local object store and
-///    can never be sent over the wire — step 2's fetch of one necessarily
-///    fails with `couldn't find remote ref`, whether or not the commit exists.
-/// 5. If everything fails, returns a terminal [`CloneError::UnresolvableRef`]
+/// 2. If local resolution fails, origin is asked what `refspec` names
+///    ([`ls_remote_lookup`]: a branch first, then a tag or other advertised
+///    ref, annotated tags peeled to their commit), and exactly that oid is
+///    fetched and returned. The oid travels in the call itself, never through
+///    the repo-wide `FETCH_HEAD`, so a concurrent fetch into the same repo
+///    cannot swap another caller's answer in.
+/// 3. Still unresolved: the objects are swept in from every branch and tag
+///    origin advertises ([`deepen_template_from_origin_refs`]) and local
+///    rev-parse is retried once more. This is the step that resolves an
+///    **abbreviated** commit id, which is a prefix git can only match against
+///    a local object store and can never be sent over the wire.
+/// 4. If everything fails, returns a terminal [`CloneError::UnresolvableRef`]
 ///    naming the ref, listing what was tried, and stating what to supply
 ///    instead.
 ///
@@ -951,10 +949,12 @@ fn ref_exists_at(dir: &Path, refname: &str) -> io::Result<bool> {
 ///
 /// Failure modes:
 /// - Ref doesn't exist locally *and* origin isn't configured (local-only repo)
-///   → clear error mentioning both attempts.
-/// - Ref doesn't exist locally *and* doesn't exist on origin → clear error
-///   mentioning both attempts.
-/// - Network / origin error → clear error with context.
+///   → terminal `UnresolvableRef` mentioning every attempt.
+/// - Ref doesn't exist locally *and* origin, asked, has no such ref or commit
+///   → terminal `UnresolvableRef` mentioning every attempt.
+/// - Origin configured but unreachable, or the repo unreadable (a malformed
+///   config, say) → a retryable `CloneError::Other`: nothing established that
+///   the name is absent.
 fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
     // Step 1: try local resolution first.  Works for full SHAs, local branches,
     // tags, HEAD, and any ref already cached locally.  Does not require a
@@ -967,53 +967,51 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
         return Ok(sha);
     }
 
-    // Step 2: local resolution failed — attempt a fetch from origin.  This is
-    // best-effort: local-only repos (no origin configured) or offline
-    // environments will see the fetch fail, which is fine — we fall through to
-    // a clear error rather than propagating the fetch failure directly.
-    let fetch_attempted = git_output(dir, &["fetch", "origin", refspec]).is_ok();
-
-    // Step 3: retry local resolution.  The fetch (if it succeeded) updates
-    // FETCH_HEAD and remote tracking refs (e.g. refs/remotes/origin/<branch>)
-    // but does not automatically create a local branch.  We try both the
-    // original refspec and FETCH_HEAD so that branch refs that only exist
-    // upstream are also resolved correctly after a successful fetch.
-    if fetch_attempted {
-        if let Ok(sha) = canonicalize_commit(dir, refspec) {
-            return Ok(sha);
+    // Step 2: ask origin what `refspec` names — a branch, then a tag or
+    // other advertised ref (see [`ls_remote_lookup`]) — and fetch exactly
+    // that oid. The answer is the oid origin reported, carried in this call
+    // rather than read back from `FETCH_HEAD`, which every fetch into this
+    // repo overwrites. An origin that is configured but cannot be asked is
+    // an error, not a miss: nothing here proves the name absent.
+    // Operational failures below say what could not be resolved and that
+    // retrying may succeed, rather than passing git's stderr through bare.
+    let could_not_ask = |e: io::Error| {
+        CloneError::Other(io::Error::new(
+            e.kind(),
+            format!(
+                "cannot resolve {refspec:?} in {}: origin could not be asked, so the \
+                 name's absence is not established (retryable): {e}",
+                dir.display()
+            ),
+        ))
+    };
+    let mut tried = vec!["canonicalized against the local object store (no match)".to_string()];
+    match ls_remote_lookup(dir, refspec).map_err(could_not_ask)? {
+        Some(oid) => {
+            if !has_commit(dir, &oid)? {
+                fetch_sha_into(dir, "origin", &oid).map_err(could_not_ask)?;
+            }
+            return canonicalize_commit(dir, &oid).map_err(CloneError::from);
         }
-        // Fallback: resolve through FETCH_HEAD — the exact SHA the upstream
-        // reported for this ref.
-        if let Ok(sha) = git_output(dir, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"]) {
-            return Ok(sha);
-        }
+        None => tried.push(format!(
+            "asked origin for a branch or tag named {refspec:?} (none, or no origin \
+             remote is configured)"
+        )),
     }
 
-    let mut tried = vec![
-        "canonicalized against the local object store (no match)".to_string(),
-        format!(
-            "fetched {refspec:?} from origin as a ref ({})",
-            if fetch_attempted {
-                "succeeded, but the ref still does not resolve"
-            } else {
-                "failed: no such ref, no origin remote, or origin unreachable"
-            },
-        ),
-    ];
-
-    // Step 4: sweep origin's branches and tags into the local object store
+    // Step 3: sweep origin's branches and tags into the local object store
     // and canonicalize once more. An abbreviated commit id lands here every
     // time: step 2 asked origin for a *ref* by that name, which an
-    // abbreviation never is, so its failure says nothing about whether the
+    // abbreviation never is, so its miss says nothing about whether the
     // commit exists. With the objects local, `rev-parse` can match the
     // prefix.
-    match deepen_template_from_origin_refs(dir) {
-        Ok(0) => tried.push(
+    match deepen_template_from_origin_refs(dir).map_err(could_not_ask)? {
+        0 => tried.push(
             "swept origin's branches and tags (origin advertises none, or no origin \
              remote is configured)"
                 .to_string(),
         ),
-        Ok(n) => {
+        n => {
             if let Ok(sha) = canonicalize_commit(dir, refspec) {
                 return Ok(sha);
             }
@@ -1022,10 +1020,6 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
                  advertises, then re-canonicalized (still no match)"
             ));
         }
-        Err(e) => tried.push(format!(
-            "swept origin's branches and tags (failed: {})",
-            stderr_summary(&e.to_string())
-        )),
     }
 
     // Everything failed. The diagnostic names the ref, the repo, every step
@@ -1187,9 +1181,10 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
     run_git(dest, &["config", "gc.auto", "0"])?;
     run_git(dest, &["remote", "add", "origin", source_url])?;
     // Non-shallow fetch: lands the objects + `refs/remotes/origin/<branch>`
-    // via origin's default tracking refspec, and FETCH_HEAD at the tip.
+    // via origin's default tracking refspec; the tip is read from that ref,
+    // never from `FETCH_HEAD`.
     run_git(dest, &["fetch", "--no-tags", "origin", branch])?;
-    let tip = resolve_commit(dest, "FETCH_HEAD")?;
+    let tip = resolve_commit(dest, &format!("refs/remotes/origin/{branch}"))?;
     run_git(dest, &["update-ref", &format!("refs/heads/{branch}"), &tip])?;
     run_git(
         dest,
@@ -2143,28 +2138,19 @@ fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
 
 /// Every branch and tag refname `origin` advertises, via
 /// `git ls-remote --refs --heads --tags origin` (a pure read that writes
-/// nothing locally). An unconfigured or unreachable origin yields an
-/// empty list rather than an error, matching [`ls_remote_first_match`]'s
-/// no-origin handling: a template with no upstream can still serve
-/// commits its own object store already holds.
+/// nothing locally). An unconfigured origin yields an empty list, matching
+/// [`ls_remote_first_match`]'s no-origin handling: a template with no
+/// upstream can still serve commits its own object store already holds.
+/// An origin that is configured but cannot be asked is an error — an
+/// empty list would read as "origin has nothing", which it has not said.
 fn ls_remote_all_refnames(template: &Path) -> io::Result<Vec<String>> {
-    if git_output(template, &["config", "--get", "remote.origin.url"]).is_err() {
+    if !origin_configured(template)? {
         return Ok(Vec::new());
     }
-    let stdout = match git_output(
+    let stdout = git_output(
         template,
         &["ls-remote", "--refs", "--heads", "--tags", "origin"],
-    ) {
-        Ok(out) => out,
-        Err(e) => {
-            debug!(
-                target: "clone_pool::resolve",
-                error = %e,
-                "ls_remote_all_refnames: origin unreachable; sweeping nothing"
-            );
-            return Ok(Vec::new());
-        }
-    };
+    )?;
     Ok(stdout
         .lines()
         .filter_map(parse_ls_remote_line)
@@ -2267,6 +2253,28 @@ fn ls_remote_best_match(
     }
 }
 
+/// Whether `dir` has an `origin` remote, by `git config --get
+/// remote.origin.url`'s exit code — git's stable API for the question:
+/// 0 is set, 1 is unset. Any other outcome (a malformed config file, say)
+/// is an error, never "unset": reading it as "no origin" would let a
+/// resolver report a name as terminally unresolvable on the strength of a
+/// repository it could not even read.
+fn origin_configured(dir: &Path) -> io::Result<bool> {
+    let out = Command::new("git")
+        .args(["config", "--get", "remote.origin.url"])
+        .current_dir(dir)
+        .output()?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(io::Error::other(format!(
+            "git config --get remote.origin.url in {dir:?} failed: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+    }
+}
+
 /// Result of an `ls-remote --exit-code` invocation.
 enum LsRemoteStatus {
     /// Exit 0: at least one ref matched.
@@ -2298,7 +2306,7 @@ fn run_ls_remote(template: &Path, patterns: &[&str]) -> io::Result<(LsRemoteStat
     // templates, exotic setups), short-circuit to `NoOrigin` so the
     // resolver can still serve commits already present in the template
     // ODB.
-    if git_output(template, &["config", "--get", "remote.origin.url"]).is_err() {
+    if !origin_configured(template)? {
         return Ok((LsRemoteStatus::NoOrigin, String::new()));
     }
 
@@ -8635,9 +8643,14 @@ mod tests {
         assert_eq!(resolved, original_sha);
 
         // The new SHA from upstream is not in the clone and origin is broken,
-        // so every resolution attempt fails. The error must name the ref, say
-        // what was tried, and state the correction.
+        // so nothing can establish whether it exists: the error is
+        // retryable, not a terminal "unresolvable", and still names the ref
+        // and what went wrong.
         let err = resolve_commit(&clone, &new_sha).unwrap_err();
+        assert!(
+            err.is_retryable(),
+            "a broken origin proves nothing absent: {err:?}"
+        );
         let msg = format!("{err}");
         assert!(
             msg.contains(&new_sha),
@@ -8648,8 +8661,8 @@ mod tests {
             "error should say what it could not do; got: {msg}"
         );
         assert!(
-            msg.contains("Supply a branch name, a tag, or a full commit SHA"),
-            "error should state the correction to make; got: {msg}"
+            msg.contains("origin could not be asked"),
+            "error should say why the name could not be resolved; got: {msg}"
         );
     }
 

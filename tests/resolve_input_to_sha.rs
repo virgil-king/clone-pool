@@ -933,3 +933,49 @@ fn an_input_that_resolves_nowhere_says_what_to_supply_instead() {
         "the message must state the correction to make; got: {msg}",
     );
 }
+
+/// `resolve` reports "this name resolves nowhere" as the terminal
+/// `UnresolvableRef` only once origin has actually answered. When origin
+/// cannot be asked — here it has become unreachable — the same miss is a
+/// retryable error, because a later attempt may well succeed.
+#[test]
+fn resolve_with_an_unreachable_origin_is_retryable_not_unresolvable() {
+    let tmp = tempdir().unwrap();
+    let (bare, _) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    std::fs::rename(&bare, tmp.path().join("moved-away.git")).unwrap();
+
+    let err = pool
+        .resolve("never-local")
+        .expect_err("an unknown name with no reachable origin cannot resolve");
+
+    assert!(
+        err.is_retryable(),
+        "an unreachable origin is not proof the name is absent: {err:?}"
+    );
+}
+
+/// A malformed repository config is an operational fault, not an answer:
+/// it must not be mistaken for "no origin configured" and reported as the
+/// terminal `UnresolvableRef`.
+#[test]
+fn resolve_with_a_malformed_mirror_config_is_retryable_not_unresolvable() {
+    let tmp = tempdir().unwrap();
+    let (bare, _) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    let config = pool.source_path().join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("[[[ not a config line\n");
+    std::fs::write(&config, text).unwrap();
+
+    let err = pool
+        .resolve("never-local")
+        .expect_err("nothing resolves against a mirror git cannot read");
+
+    assert!(
+        err.is_retryable(),
+        "a malformed config is not proof the name is absent: {err:?}"
+    );
+}
