@@ -23,9 +23,13 @@ Every clone is owned by exactly one agent. The plugin's hooks put your owner id 
 - When dispatching a subagent that needs an isolated working copy, tell it to acquire its own with this skill rather than passing it a path.
 - Each agent releases only the clones it acquired. A subagent is blocked from returning its result until it releases its own clones; as long as each agent uses its own owner id, a parent is never blocked by a subagent's clones, and vice versa.
 
+## Finding the pool
+
+Use the pool directory and repo name your environment gives you — a curia task session, for example, gets them from `sth inspect`. Never invent a pool location: a pool is only reused (and its recycled slots only pay off) when every agent uses the same one. If you haven't been given a pool, ask rather than creating one.
+
 ## Bootstrap a pool (once per repo)
 
-Skip this section if the pool and template already exist.
+Only when you've been given a pool directory whose template doesn't exist yet.
 
 ```bash
 clone-pool add <pool-dir> <name> <source-url-or-path> [--branch <branch>]
