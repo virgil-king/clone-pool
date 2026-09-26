@@ -90,13 +90,16 @@ uncommitted changes.
 
 Pool-level names (the `<name>` directory) carry no naming convention —
 any identifier works. Internal subdirectories (`pool.git/`, `clones/`,
-`allocated/`, `read-<digest>/`) and files (`anchor`, `lock`) are
+`allocated/`, `read-<digest>/`) and files (`anchor`, `lock`,
+`retained.lock`) are
 fixed-named; the umbrella keeps them from colliding with sibling repos.
 
-The mirror is non-shallow, so it holds every commit a session produced,
-letting an engine inspect **any** of them by sha with no advance
-knowledge of which and no fetch. Selected public surface (see rustdoc
-for contracts):
+The mirror is non-shallow and holds full history for every commit that
+reaches it — origin's branches, every retained commit, and every merge
+recorded in the ledger — so an engine can inspect any of those by sha
+with no advance knowledge of which and no fetch. A commit a session made
+but never retained stays in that session's clone only. Selected public
+surface (see rustdoc for contracts):
 
 - `init(source_url, branch)` — build the mirror for a base branch, or for
   the source's default branch when `branch` is `None`.
@@ -294,12 +297,14 @@ all-or-nothing delete) and run `git -C <repo_dir>/pool.git gc
 [`docs/2026-05-17-retained-objects.md`](docs/2026-05-17-retained-objects.md)
 for the full lifecycle.
 
-Run that `gc` only when no `retain_commits` / `drop_retained` /
-`record_merged` call is in flight against the same mirror: git's
-`--prune=now` can race a just-classified object (one a concurrent
-writer has anchored a ref to but whose ref transaction git's own
-object-scanning pass hasn't yet observed) and fail loudly rather than
-prune it silently. Because recycled slots hardlink objects out of the
+Run that `gc` only while the pool is quiescent — no clone-pool call of
+any kind in flight against it. Several operations land objects in the
+mirror before a ref anchors them (retaining, recording a merge,
+resolving an unseen sha, opening a read view, allocating), and a
+`--prune=now` that runs between those two steps can delete an object a
+ref is about to name. clone-pool does not coordinate with an external
+`gc`, so quiescence is the caller's to establish. Because recycled slots
+hardlink objects out of the
 mirror, a `gc --prune=now` reclaims only what no live slot still
 references — expect it to free less than the mirror's on-disk growth
 would suggest while slots are in use.
@@ -308,9 +313,11 @@ would suggest while slots are in use.
 namespace too, under a `readview/<digest>` prefix scoped to one
 `(owner_key, branch)` view, to keep its own checkout alive — an open
 read view an operator forgets about pins objects the same way a forgotten
-`retain_commits` namespace does. `RepoPool::drop_retained` does not reach
-these refs; `RepoPool::remove_read_view` and `RepoPool::prune_read_views`
-are what reclaim them.
+`retain_commits` namespace does. The `readview` namespace is reserved for
+these leases: `retain_commits`, `retain_borrowed`, `drop_retained` and
+`retain_reachable_in_namespace` refuse any namespace inside it, so only
+`RepoPool::remove_read_view` and `RepoPool::prune_read_views` reclaim
+them.
 
 See `src/lib.rs` for the full API and tests.
 

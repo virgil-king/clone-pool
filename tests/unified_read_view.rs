@@ -1072,3 +1072,36 @@ fn a_lease_prune_failed_to_delete_is_reclaimed_on_retry() {
 
     assert_eq!(leases(&mirror), "", "the retry reclaims the leftover lease");
 }
+
+/// `readview` is the namespace read views keep their own leases under, so
+/// the public namespace operations refuse it: a caller's
+/// `drop_retained("readview")` would otherwise delete every live view's
+/// lease, and a caller ref under it could be swept as a stale lease.
+#[test]
+fn the_readview_namespace_is_reserved_for_read_views() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    let base = repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
+    repo.read_worktree("main", "owner").unwrap();
+
+    assert!(
+        repo.drop_retained("readview").is_err(),
+        "drop of the reserved namespace"
+    );
+    assert!(repo.drop_retained("readview/x").is_err(), "drop under it");
+    assert!(
+        repo.retain_borrowed("readview/x", &base).is_err(),
+        "borrow under it"
+    );
+    assert!(
+        repo.retain_reachable_in_namespace("readview", &base)
+            .is_err(),
+        "probe of it"
+    );
+    assert_eq!(
+        repo.reachable(&base).unwrap(),
+        Reachable::Held,
+        "the live view's lease survives"
+    );
+}

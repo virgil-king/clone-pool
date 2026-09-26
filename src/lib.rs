@@ -222,6 +222,24 @@ fn read_view_lease_namespace_for_digest(digest: &str) -> String {
 /// (`readview/<digest>`; see [`read_view_lease_namespace`]).
 const READ_VIEW_LEASE_NAMESPACE: &str = "readview";
 
+/// Refuse a caller namespace inside the one read views reserve for their
+/// own leases ([`READ_VIEW_LEASE_NAMESPACE`]): a caller's drop there would
+/// delete live views' leases, and a caller ref there could be swept as a
+/// stale lease. Checked by the public namespace operations only; the
+/// read-view code itself writes and drops leases there directly.
+fn check_caller_namespace(namespace: &str) -> Result<(), CloneError> {
+    if namespace.split('/').next() == Some(READ_VIEW_LEASE_NAMESPACE) {
+        return Err(CloneError::Other(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "namespace {namespace:?} is inside {READ_VIEW_LEASE_NAMESPACE:?}, which is \
+                 reserved for read views' own leases; choose another top-level namespace"
+            ),
+        )));
+    }
+    Ok(())
+}
+
 /// Anchor commit file: `<repo_dir>/anchor`. Holds the commit every
 /// released clone must contain.
 fn anchor_path(repo_dir: &Path) -> PathBuf {
@@ -3584,13 +3602,11 @@ fn live_read_view_digests(source: &Path) -> io::Result<std::collections::HashSet
 fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
     // A caller namespace encodes under `refs/retained/wip/`, so it can
     // never name a ledger entry and needs no reserved-word guard against
-    // `refs/retained/merged/**`. It is not guarded, either, against the
-    // `readview/<digest>` prefix `read_worktree` writes into this same
-    // `refs/retained/wip/` tree (see `read_view_lease_namespace`): a
-    // caller namespace that happens to spell `readview/<16 hex chars>`
-    // shares that view's lease ref, and `remove_read_view`/
-    // `prune_read_views` would delete it as part of releasing that view.
-    // An empty or malformed namespace is refused by the encoder.
+    // `refs/retained/merged/**`. The `readview` namespace read views
+    // lease under is refused to callers at the public entry points
+    // (`check_caller_namespace`); this function also serves the read-view
+    // code itself, which drops leases there. An empty or malformed
+    // namespace is refused by the encoder.
     let prefix = refname::wip_prefix(namespace)?;
     let retain_repo = source_repo(repo_dir);
     if !retain_repo.exists() {
@@ -3717,11 +3733,11 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
 /// base, so the producer's teardown (`drop_retained` of the producer's
 /// namespace) can't reclaim the borrowed base out from under it.
 ///
-/// Distinct from [`retain_commits`], which **skips shas already present**
-/// in the retain repo (so it would never create the dependent's ref for a
-/// base the producer already retained) and imports by fetch from a
-/// working clone. This is a pure `update-ref` against the retain target
-/// for a sha that must already be present:
+/// Distinct from [`retain_commits`], which imports each sha by fetching it
+/// from a working clone (skipping only the transfer when the mirror already
+/// holds the object, and anchoring the caller's namespace either way). This
+/// needs no clone: it is a pure `update-ref` against the retain target for
+/// a sha that must already be present:
 /// - `Ok(true)` — the ref was created (object present).
 /// - `Ok(false)` — the object isn't in the retain target; can't anchor a
 ///   phantom. The caller borrowed a base that was never retained — treat
@@ -4727,6 +4743,7 @@ impl RepoPool {
     /// the base was never retained). Unlike [`Self::retain_commits`], it does not skip
     /// already-present shas and needs no working clone.
     pub fn retain_borrowed(&self, namespace: &str, sha: &Sha) -> Result<bool, CloneError> {
+        check_caller_namespace(namespace)?;
         retain_borrowed(&self.root, namespace, sha.as_str())
     }
 
@@ -4860,6 +4877,7 @@ impl RepoPool {
         namespace: &str,
         commits: &[Sha],
     ) -> Result<(), CloneError> {
+        check_caller_namespace(namespace)?;
         retain_commits(&clone.path, &self.root, namespace, commits).map_err(CloneError::from)
     }
 
@@ -4868,6 +4886,7 @@ impl RepoPool {
     /// or `Err` and none do. Idempotent when there is nothing to drop. Use
     /// at job teardown to reclaim retained objects.
     pub fn drop_retained(&self, namespace: &str) -> Result<(), CloneError> {
+        check_caller_namespace(namespace)?;
         drop_retained_refs(&self.root, namespace).map_err(CloneError::from)
     }
 
@@ -4955,6 +4974,7 @@ impl RepoPool {
         namespace: &str,
         sha: &Sha,
     ) -> Result<bool, CloneError> {
+        check_caller_namespace(namespace)?;
         let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() {
             return Ok(false);
