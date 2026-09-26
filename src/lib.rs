@@ -2078,8 +2078,8 @@ fn is_abbreviated_object_id(input: &str) -> bool {
 /// nothing when `input` resolves only to a raw object (or not at all) —
 /// the emptiness of that output, not the exit code (which is 0 for either
 /// a ref or a bare object id), is what this function keys on.
-fn resolves_as_ref(dir: &Path, input: &str) -> bool {
-    let output = Command::new("git")
+fn resolves_as_ref(dir: &Path, input: &str) -> io::Result<bool> {
+    let out = Command::new("git")
         .args([
             "rev-parse",
             "--verify",
@@ -2088,11 +2088,37 @@ fn resolves_as_ref(dir: &Path, input: &str) -> bool {
             input,
         ])
         .current_dir(dir)
-        .output();
-    match output {
-        Ok(out) => out.status.success() && !out.stdout.is_empty(),
-        Err(_) => false,
+        .output()?;
+    Ok(out.status.success() && !out.stdout.is_empty())
+}
+
+/// Whether `input` addresses a commit by object id, so that allocation may
+/// serve it straight from the pool's mirror without asking origin what it
+/// names — the retain fast path.
+///
+/// Git resolves a ref before a sha prefix, so a sha-shaped input is only a
+/// sha if no ref claims the name: not in the mirror ([`resolves_as_ref`]),
+/// and — for an *abbreviated* id — not at origin either, because a branch
+/// origin advertises is still that branch while the mirror has yet to hear
+/// of it. A full object id skips the origin check: git itself takes a
+/// complete id as an object name whatever refs exist, so that common case
+/// costs no network round-trip.
+///
+/// An `Err` means the question could not be answered; callers skip the fast
+/// path rather than guess, and ordinary resolution decides.
+fn is_local_sha_input(repo_dir: &Path, input: &str) -> io::Result<bool> {
+    let full = is_full_object_id(input);
+    if !full && !is_abbreviated_object_id(input) {
+        return Ok(false);
     }
+    let mirror = source_repo(repo_dir);
+    if resolves_as_ref(&mirror, input)? {
+        return Ok(false);
+    }
+    if !full && ls_remote_lookup(&mirror, input)?.is_some() {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Collapse a multi-line git error into one line for embedding in a
@@ -2635,20 +2661,19 @@ fn materialize_allocation(
                 // that stale local tip instead of asking origin for the
                 // branch's current one, silently reintroducing the
                 // staleness `resolve_input_to_sha` exists to prevent, so
-                // `resolves_as_ref` (an unambiguous answer from git, not a
-                // guess from the input's shape) rules that out first.
+                // `is_local_sha_input` rules that out first — asking the
+                // mirror, and for an abbreviation origin too, since a branch
+                // origin advertises is that branch before the mirror has
+                // heard of it.
                 // Retain-only commits are themselves always addressed by
                 // sha and never become refs, so this excludes no real
                 // retain hit — including an abbreviated one, which
                 // `try_fetch_retain_only_commit_into` resolves to a full sha
                 // itself before fetching.
-                let retain_probe = if (is_full_object_id(base_commit)
-                    || is_abbreviated_object_id(base_commit))
-                    && !resolves_as_ref(&source_repo(repo_dir), base_commit)
-                {
-                    try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)
-                } else {
-                    Ok(false)
+                let retain_probe = match is_local_sha_input(repo_dir, base_commit) {
+                    Ok(true) => try_fetch_retain_only_commit_into(repo_dir, dest, base_commit),
+                    Ok(false) => Ok(false),
+                    Err(e) => Err(e),
                 };
                 match retain_probe {
                     Ok(true) => {
@@ -2790,14 +2815,24 @@ fn materialize_allocation(
             // which nothing rejects — always resolves there too (to
             // whatever local tip it last landed), and taking the fast
             // path on it would check out that stale local tip instead of
-            // asking origin for the branch's current one. `resolves_as_ref`
-            // asks git directly rather than guessing from the input's
-            // shape.
-            let looks_like_sha =
-                is_full_object_id(base_commit) || is_abbreviated_object_id(base_commit);
-            let retain_hit = looks_like_sha
+            // asking origin for the branch's current one.
+            // `is_local_sha_input` asks git — the mirror, and origin for an
+            // abbreviation — rather than guessing from the input's shape.
+            let local_sha = match is_local_sha_input(repo_dir, base_commit) {
+                Ok(local) => local,
+                Err(e) => {
+                    debug!(
+                        target: "clone_pool::materialize",
+                        input = %base_commit,
+                        error = %e,
+                        "materialize: could not tell whether input is a sha; \
+                         skipping the retain fast path"
+                    );
+                    false
+                }
+            };
+            let retain_hit = local_sha
                 && retain_repo.exists()
-                && !resolves_as_ref(&retain_repo, base_commit)
                 && match has_commit(&retain_repo, base_commit) {
                     Ok(hit) => hit,
                     Err(e) => {

@@ -441,3 +441,55 @@ fn ensure_branch_errors_for_a_branch_deleted_upstream() {
         "a branch gone upstream is permanently unresolvable, not a transient failure: {err:?}"
     );
 }
+
+/// Build the ambiguous case: the pool is initialized at `sha_a`, and origin
+/// then gains a branch whose *name* is `sha_a`'s first eight hex digits but
+/// which points at a different commit, `sha_b`. The mirror has never seen
+/// that branch. Returns the pool, the branch name, and `sha_b`.
+fn pool_with_upstream_only_hex_branch(root: &Path) -> (clone_pool::RepoPool, String, String) {
+    let (bare, sha_a) = make_bare_with_initial_commit(root);
+    let repo = Pool::open(root.join("pool")).repo("r");
+    repo.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "b\n");
+    let name = sha_a[..8].to_string();
+    run_git(
+        &bare,
+        &["update-ref", &format!("refs/heads/{name}"), &sha_b],
+    );
+    (repo, name, sha_b)
+}
+
+/// A short hex string that origin advertises as a branch is that branch,
+/// whatever the mirror happens to hold: git resolves refs before sha
+/// prefixes, and the mirror not knowing the branch yet does not make the
+/// input a sha. A fresh-clone allocation must land on the branch's tip.
+#[test]
+fn allocate_by_an_upstream_only_hex_branch_name_follows_the_branch_fresh() {
+    let tmp = tempdir().unwrap();
+    let (repo, name, sha_b) = pool_with_upstream_only_hex_branch(tmp.path());
+
+    let dest = tmp.path().join("clone");
+    let _clone = repo.allocate(&dest, &name).unwrap();
+
+    assert_eq!(git_stdout(&dest, &["rev-parse", "HEAD"]), sha_b);
+}
+
+/// The same precedence holds when the allocation reuses a recycled slot,
+/// which takes a different path through `allocate`.
+#[test]
+fn allocate_by_an_upstream_only_hex_branch_name_follows_the_branch_recycled() {
+    let tmp = tempdir().unwrap();
+    let (repo, name, sha_b) = pool_with_upstream_only_hex_branch(tmp.path());
+    let warm = tmp.path().join("warm");
+    repo.allocate(&warm, "master").unwrap().release().unwrap();
+    assert_eq!(
+        repo.recycled_slot_count().unwrap(),
+        1,
+        "fixture needs a recycled slot"
+    );
+
+    let dest = tmp.path().join("clone");
+    let _clone = repo.allocate(&dest, &name).unwrap();
+
+    assert_eq!(git_stdout(&dest, &["rev-parse", "HEAD"]), sha_b);
+}
