@@ -246,7 +246,7 @@ impl Harness {
         let pool = Pool::open(&pool_dir);
         for name in REPO_NAMES {
             let repo = pool.repo(name);
-            repo.init(upstream.to_str().unwrap(), "main")
+            repo.init(upstream.to_str().unwrap(), Some("main"))
                 .expect("init template");
             for br in FEATURE_BRANCHES {
                 repo.ensure_branch(br).expect("ensure_branch");

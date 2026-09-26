@@ -117,7 +117,7 @@ fn allocate_refname_with_existing_retain_succeeds_on_recycled_slot() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), "master")
+    pool.init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
 
     // Populate the mirror's retained refs so the `retain_repo.exists()`
@@ -174,7 +174,7 @@ fn allocate_refname_with_existing_retain_succeeds_on_fresh_clone() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), "master")
+    pool.init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
 
     // Populate the mirror's retained refs, but keep the source

@@ -75,7 +75,8 @@ fn read_worktree_shows_tip_retained_and_merged() {
     let repo = pool.repo("alpha");
 
     // One non-shallow bare mirror.
-    repo.init(upstream.to_str().unwrap(), "main").expect("init");
+    repo.init(upstream.to_str().unwrap(), Some("main"))
+        .expect("init");
 
     // 1) A retained WIP artifact: author a commit in an allocated slot
     //    and retain it WITHOUT pushing to origin, so it lives only in the
@@ -150,7 +151,7 @@ fn merged_ledger_is_idempotent_and_survives_namespace_drop() {
     let (_tmp, upstream, work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
 
     // Retain a WIP artifact under a job namespace.
     let slot = pool_dir.join("alpha-slot");
@@ -200,7 +201,7 @@ fn record_merged_errors_loudly_when_sha_unfetchable() {
     let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
 
     let bogus = Sha::new("1234567890123456789012345678901234567890");
     let err = repo.record_merged(&bogus);
@@ -236,7 +237,7 @@ fn retain_borrowed_anchors_base_across_producer_teardown() {
     let (_tmp, upstream, _work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
 
     // Producer authors an in-flight base and retains it under its own ns.
     let slot = pool_dir.join("alpha-slot");
@@ -286,7 +287,7 @@ fn read_worktree_is_nonfatal_on_unresolvable_branch() {
     let (_tmp, upstream, work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
 
     // Record a merged sha so there is durably-held work to read.
     std::fs::write(work.join("file1"), "1\n").unwrap();
@@ -316,7 +317,7 @@ fn reachable_tracks_ref_anchoring_not_object_presence() {
     let (_tmp, upstream, _work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
 
     // A WIP artifact (child of the tip, reachable from no branch) retained
     // under a single job namespace.
@@ -363,7 +364,7 @@ fn read_views_can_be_released_and_pruned() {
     let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init(upstream.to_str().unwrap(), "main").unwrap();
+    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
     let mirror = repo.source_path();
     let registered = |wt: &Path| {
         String::from_utf8(git(&mirror, &["worktree", "list"]).into_bytes())
@@ -407,7 +408,7 @@ fn a_nested_namespace_cannot_collide_with_the_merged_ledger() {
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    let base = repo.init(up, "main").unwrap();
+    let base = repo.init(up, Some("main")).unwrap();
 
     // A namespace that names the ledger prefix and a sha under it must
     // coexist with that sha's own ledger entry.
@@ -428,7 +429,7 @@ fn dropping_a_namespace_reports_failure_instead_of_half_deleting() {
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    let base = repo.init(up, "main").unwrap();
+    let base = repo.init(up, Some("main")).unwrap();
     repo.retain_borrowed("job/a", &base).unwrap();
     repo.retain_borrowed("job/b", &base).unwrap();
 
@@ -460,7 +461,7 @@ fn retaining_from_a_shallow_clone_leaves_the_mirror_complete() {
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    repo.init(up, "main").unwrap();
+    repo.init(up, Some("main")).unwrap();
 
     // Advance upstream past what the mirror has already fetched.
     std::fs::write(work.join("file2"), "2\n").unwrap();
@@ -519,7 +520,7 @@ fn retaining_from_an_undeepenable_shallow_clone_fails_loudly() {
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    repo.init(up, "main").unwrap();
+    repo.init(up, Some("main")).unwrap();
 
     std::fs::write(work.join("file2"), "2\n").unwrap();
     common::add_and_commit(&work, "c2: past mirror init");
@@ -594,7 +595,7 @@ fn retain_commits_is_a_no_op_for_an_undeepenable_source_when_already_retained() 
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    repo.init(up, "main").unwrap();
+    repo.init(up, Some("main")).unwrap();
 
     // Retain `main_tip` once, from a normal (non-shallow, reachable)
     // clone, so the mirror already has it.
@@ -690,7 +691,7 @@ fn a_read_view_checkout_is_anchored_by_its_own_ref_not_by_worktree_state() {
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    repo.init(up, "main").unwrap();
+    repo.init(up, Some("main")).unwrap();
 
     // A commit with no branch ref anywhere — retained transiently by a
     // producer namespace so it lands in the mirror, exactly the
@@ -770,7 +771,7 @@ fn an_open_read_view_keeps_its_checkout_alive_through_gc() {
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    let base = repo.init(up, "main").unwrap();
+    let base = repo.init(up, Some("main")).unwrap();
 
     // An unrelated namespace also happens to retain the same commit the
     // view will check out; its teardown must not matter to the view.
@@ -809,7 +810,7 @@ fn a_read_view_refresh_replaces_its_lease_instead_of_accumulating() {
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    repo.init(up, "main").unwrap();
+    repo.init(up, Some("main")).unwrap();
 
     let view = repo.read_worktree("main", "mgr").unwrap();
     let first_tip = repo.resolve("main").unwrap();
@@ -849,7 +850,7 @@ fn removing_or_pruning_a_read_view_drops_its_lease() {
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    let base = repo.init(up, "main").unwrap();
+    let base = repo.init(up, Some("main")).unwrap();
 
     // Explicit removal.
     repo.read_worktree("main", "owner-a").unwrap();
@@ -882,7 +883,7 @@ fn a_failed_probe_is_an_error_not_a_verdict_of_not_held() {
     let up = upstream.to_str().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    let base = repo.init(up, "main").unwrap();
+    let base = repo.init(up, Some("main")).unwrap();
     repo.record_merged(&base).unwrap();
     assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
 

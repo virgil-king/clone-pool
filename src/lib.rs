@@ -57,7 +57,7 @@
 //! let repo = pool.repo("myrepo");
 //!
 //! // Idempotent pool init.
-//! let sha = repo.init("https://github.com/foo/bar.git", "main")?;
+//! let sha = repo.init("https://github.com/foo/bar.git", Some("main"))?;
 //!
 //! // Allocate a clone, do work, release.
 //! let clone = repo.allocate(Path::new("/tmp/work"), &sha)?;
@@ -627,6 +627,38 @@ fn ls_remote_branch(upstream_url: &str, branch: &str) -> io::Result<Option<Strin
         .next()
         .ok_or_else(|| io::Error::other("malformed ls-remote output"))?;
     Ok(Some(sha.to_string()))
+}
+
+/// The branch `upstream_url`'s `HEAD` names — its default branch — read
+/// with `git ls-remote --symref`. A source whose `HEAD` names no branch (an
+/// empty repository, say) is `UnresolvableRef`: no retry can conjure a
+/// default branch, and the fix is for the caller to name one.
+fn default_branch(upstream_url: &str) -> Result<String, CloneError> {
+    let output = run_git_logged(
+        Command::new("git").args(["ls-remote", "--symref", upstream_url, "HEAD"]),
+        "ls_remote",
+        None,
+    )?;
+    if !output.status.success() {
+        return Err(CloneError::Other(io::Error::other(format!(
+            "git ls-remote --symref {upstream_url} HEAD failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))));
+    }
+    // The symref line: "ref: refs/heads/<branch>\tHEAD".
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("ref: refs/heads/"))
+        .and_then(|rest| rest.split('\t').next())
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| CloneError::UnresolvableRef {
+            refspec: "HEAD".to_string(),
+            details: format!(
+                "{upstream_url} names no default branch (its HEAD points at no branch, \
+                 as in an empty repository). Name the branch to build the pool for."
+            ),
+        })
 }
 
 /// Single-SHA fetch from upstream into `dir` so the ancestry check can
@@ -4363,7 +4395,9 @@ impl RepoPool {
     }
 
     /// Initialize this repo: build the non-shallow bare mirror
-    /// (`<repo_dir>/pool.git/`) for `branch`, which holds the origin
+    /// (`<repo_dir>/pool.git/`) for `branch` — or, when `branch` is `None`,
+    /// for the branch the source's `HEAD` names (a source with none, such as
+    /// an empty repository, is `UnresolvableRef`) — which holds the origin
     /// tips, the retained-WIP refs, and the durable merged ledger, and
     /// which fresh slots clone from and read views root in. Returns
     /// upstream's current tip of `branch`. Idempotent: on an existing pool
@@ -4373,7 +4407,17 @@ impl RepoPool {
     /// `template/` checkout beside a `retained.git/` retain repo), building
     /// nothing: this version does not read that layout, and the error says
     /// to delete the directory and run `init` again to rebuild it.
-    pub fn init(&self, source_url: &str, branch: &str) -> Result<Sha, CloneError> {
+    pub fn init(&self, source_url: &str, branch: Option<&str>) -> Result<Sha, CloneError> {
+        // Resolved before `ensure_pool_mirror` takes any lock: asking the
+        // source for its default branch is a network round-trip.
+        let default;
+        let branch = match branch {
+            Some(b) => b,
+            None => {
+                default = default_branch(source_url)?;
+                &default
+            }
+        };
         ensure_pool_mirror(&self.root, source_url, branch).map(Sha::new)
     }
 

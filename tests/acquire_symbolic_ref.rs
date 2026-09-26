@@ -206,7 +206,7 @@ fn allocate_with_refname_follows_advanced_bare_upstream() {
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
     let initialized = pool
-        .init(bare.to_str().unwrap(), "master")
+        .init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
     assert_eq!(initialized.as_str(), sha_a);
 
@@ -296,7 +296,7 @@ fn concurrent_branch_init_never_points_a_branch_at_another_branch() {
     let (up, bare, _g) = upstream_with_branches(&["topic-a", "topic-b"]);
     let tmp = tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");
-    repo.init(&up, "main").unwrap();
+    repo.init(&up, Some("main")).unwrap();
 
     let (a, b) = std::thread::scope(|s| {
         let ra = &repo;
@@ -343,7 +343,7 @@ fn allocate_with_hex_shaped_branch_name_follows_advanced_bare_upstream() {
     //    the mirror's local `refs/heads/cafe` now points at sha-A.
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), "master")
+    pool.init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
     let cafe_sha = pool.ensure_branch("cafe").expect("ensure_branch(cafe)");
     assert_eq!(cafe_sha.as_str(), sha_a);
@@ -385,7 +385,7 @@ fn ensure_branch_reports_the_upstream_tip_after_upstream_advances() {
     let tmp = tempdir().unwrap();
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let repo = Pool::open(tmp.path().join("pool")).repo("r");
-    repo.init(bare.to_str().unwrap(), "master").unwrap();
+    repo.init(bare.to_str().unwrap(), Some("master")).unwrap();
 
     let sha_b = advance_bare_one_commit(&bare, &sha_a, "advanced\n");
 
@@ -405,11 +405,11 @@ fn init_on_an_existing_pool_reports_the_upstream_tip() {
     let tmp = tempdir().unwrap();
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let repo = Pool::open(tmp.path().join("pool")).repo("r");
-    repo.init(bare.to_str().unwrap(), "master").unwrap();
+    repo.init(bare.to_str().unwrap(), Some("master")).unwrap();
 
     let sha_b = advance_bare_one_commit(&bare, &sha_a, "advanced\n");
 
-    let got = repo.init(bare.to_str().unwrap(), "master").unwrap();
+    let got = repo.init(bare.to_str().unwrap(), Some("master")).unwrap();
     assert_eq!(
         got.as_str(),
         sha_b,
@@ -428,7 +428,7 @@ fn ensure_branch_errors_for_a_branch_deleted_upstream() {
         &["update-ref", "refs/heads/doomed", "refs/heads/master"],
     );
     let repo = Pool::open(tmp.path().join("pool")).repo("r");
-    repo.init(bare.to_str().unwrap(), "master").unwrap();
+    repo.init(bare.to_str().unwrap(), Some("master")).unwrap();
     repo.ensure_branch("doomed").unwrap();
 
     run_git(&bare, &["update-ref", "-d", "refs/heads/doomed"]);

@@ -59,8 +59,8 @@ fn anchor_rejects_release_into_wrong_pool() {
 
     let ra = Pool::open(base.join("poolA")).repo("r");
     let rb = Pool::open(base.join("poolB")).repo("r");
-    ra.init(up_a.to_str().unwrap(), "main").unwrap();
-    rb.init(up_b.to_str().unwrap(), "main").unwrap();
+    ra.init(up_a.to_str().unwrap(), Some("main")).unwrap();
+    rb.init(up_b.to_str().unwrap(), Some("main")).unwrap();
     let anchor_a = ra.resolve("main").unwrap();
     let anchor_b = rb.resolve("main").unwrap();
     assert_ne!(

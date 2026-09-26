@@ -45,7 +45,7 @@ fn init_refuses_a_pool_in_the_legacy_layout() {
         let repo = Pool::open(tmp.path().join("pool")).repo("r");
 
         let err = repo
-            .init(bare.to_str().unwrap(), "main")
+            .init(bare.to_str().unwrap(), Some("main"))
             .expect_err("init must refuse a legacy-layout pool");
 
         let msg = err.to_string();
@@ -58,4 +58,51 @@ fn init_refuses_a_pool_in_the_legacy_layout() {
             "a refused init builds no mirror beside the legacy {marker}"
         );
     }
+}
+
+/// With no branch named, `init` builds the mirror for the source's default
+/// branch — whatever the source's `HEAD` names, here the non-conventional
+/// `trunk` — so a caller that wants "the repo's default branch" never has to
+/// discover its name with git first.
+#[test]
+fn init_without_a_branch_follows_the_sources_default_branch() {
+    let tmp = tempdir().unwrap();
+    let (bare, tip) = upstream(tmp.path(), "trunk");
+    let repo = Pool::open(tmp.path().join("pool")).repo("r");
+
+    let got = repo.init(bare.to_str().unwrap(), None).unwrap();
+
+    assert_eq!(got.as_str(), tip, "init reports the default branch's tip");
+    assert_eq!(
+        git(&repo.source_path(), &["symbolic-ref", "HEAD"]),
+        "refs/heads/trunk",
+        "the mirror is built for the source's default branch"
+    );
+}
+
+/// A source with no default branch to follow — an empty repository — is
+/// reported as an error naming the fix, rather than guessed at.
+#[test]
+fn init_without_a_branch_errors_when_the_source_has_no_default_branch() {
+    let tmp = tempdir().unwrap();
+    let bare = tmp.path().join("empty.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    let repo = Pool::open(tmp.path().join("pool")).repo("r");
+
+    let err = repo
+        .init(bare.to_str().unwrap(), None)
+        .expect_err("an empty source has no default branch to follow");
+
+    assert!(
+        err.to_string().contains("branch"),
+        "the error says to name a branch: {err}"
+    );
+    assert!(
+        !err.is_retryable(),
+        "retrying cannot give an empty source a default branch: {err:?}"
+    );
+    assert!(!repo.is_initialized(), "a failed init builds no mirror");
 }

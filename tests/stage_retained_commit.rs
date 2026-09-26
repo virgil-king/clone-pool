@@ -110,7 +110,7 @@ fn stage_retained_commit_fetches_retain_only_sha_into_existing_clone() {
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
     let initialized = pool
-        .init(bare.to_str().unwrap(), "master")
+        .init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
     assert_eq!(initialized.as_str(), sha_a);
 
@@ -195,7 +195,7 @@ fn stage_retained_commit_returns_false_when_retain_lacks_commit() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), "master")
+    pool.init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
 
     let working_dest = tmp.path().join("working");

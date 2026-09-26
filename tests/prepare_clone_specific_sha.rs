@@ -219,7 +219,7 @@ fn prepare_clone_uses_sha_direct_refspec_when_template_refs_lag() {
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
     let initialized = pool
-        .init(bare.to_str().unwrap(), "master")
+        .init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
     assert_eq!(initialized.as_str(), sha_a);
 

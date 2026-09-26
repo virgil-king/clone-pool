@@ -158,7 +158,7 @@ fn allocate_succeeds_for_retain_only_commit_via_recycled_slot() {
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
     let initialized = pool
-        .init(bare.to_str().unwrap(), "master")
+        .init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
     assert_eq!(initialized.as_str(), sha_a);
 
@@ -270,7 +270,7 @@ fn allocate_succeeds_for_abbreviated_retain_only_commit() {
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), "master")
+    pool.init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
 
     // Author a retain-only commit and push it under an abbreviation-only
@@ -318,7 +318,7 @@ fn allocate_succeeds_for_abbreviated_retain_only_commit() {
     let pool_root_2 = tmp.path().join("pool2");
     let pool2 = Pool::open(&pool_root_2).repo("myrepo");
     pool2
-        .init(bare.to_str().unwrap(), "master")
+        .init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
     let retain_src_2_dest = tmp.path().join("retain-src-2");
     let retain_src_2 = pool2

@@ -84,7 +84,8 @@ letting an engine inspect **any** of them by sha with no advance
 knowledge of which and no fetch. Selected public surface (see rustdoc
 for contracts):
 
-- `init(source_url, branch)` — build the mirror for a base branch.
+- `init(source_url, branch)` — build the mirror for a base branch, or for
+  the source's default branch when `branch` is `None`.
 - `record_merged(sha)` — write the durable `refs/retained/merged/<sha>`
   ledger entry on a merge (fetching a not-yet-present merge oid first); the
   write-through record of a merge result.
@@ -122,7 +123,7 @@ clone-pool status /tmp/mypool
 
 | Command | Purpose |
 |---|---|
-| `add <pool-dir> <name> <url> --branch <b>` | Create the mirror for a new repo in the pool. |
+| `add <pool-dir> <name> <url> [--branch <b>]` | Create the mirror for a new repo in the pool, for `<b>` or the source's default branch. |
 | `ensure <pool-dir> <name> --branch <b>` | Resolve branch `<b>` to upstream's current tip and land it in the mirror. Prints the SHA. |
 | `acquire <pool-dir> <name> <dest> --commit <sha>` | Allocate a clone at `<dest>`, checked out to `<sha>`. |
 | `release <clone-dir> <pool-dir> <name>` | Return a clone to the pool's recycled slots. Fails on dirty tracked files. |
@@ -147,7 +148,7 @@ let pool = Pool::open("/tmp/mypool");
 let repo = pool.repo("myrepo");
 
 // Initialize the pool (idempotent).
-let sha = repo.init("https://github.com/foo/bar.git", "main")?;
+let sha = repo.init("https://github.com/foo/bar.git", Some("main"))?;
 
 // Allocate a clone at a destination path.
 let clone = repo.allocate(Path::new("/tmp/work"), &sha)?;

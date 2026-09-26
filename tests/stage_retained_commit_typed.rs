@@ -95,7 +95,7 @@ fn setup_with_retain_only_commit() -> (
     let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
     let pool_root = tmp.path().join("pool");
     let pool = Pool::open(&pool_root).repo("myrepo");
-    pool.init(bare.to_str().unwrap(), "master")
+    pool.init(bare.to_str().unwrap(), Some("master"))
         .expect("template init must succeed");
 
     let working_dest = tmp.path().join("working");
