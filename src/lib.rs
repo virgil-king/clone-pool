@@ -947,8 +947,30 @@ impl Quarantine {
 
 impl Drop for Quarantine {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        remove_quarantine(&self.dir);
     }
+}
+
+/// Remove a quarantine directory with its `owner.lock` last: a crash
+/// partway through then leaves the lock in place, so the remains are still
+/// a quarantine the next sweep can reclaim rather than an unmarked
+/// directory no sweep will touch.
+fn remove_quarantine(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if entry.file_name() == "owner.lock" {
+                continue;
+            }
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("owner.lock"));
+    let _ = std::fs::remove_dir(dir);
 }
 
 #[cfg(test)]
@@ -982,7 +1004,7 @@ fn sweep_stale_quarantines(root: &Path) {
         };
         // SAFETY: flock on a file descriptor this function owns.
         if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            let _ = std::fs::remove_dir_all(&dir);
+            remove_quarantine(&dir);
         }
     }
 }
@@ -1027,10 +1049,26 @@ fn migrate_quarantined_objects(incoming: &Path, objects: &Path) -> io::Result<()
 /// their content. A plain rename would atomically swap an existing `to` for
 /// a new inode, and a concurrent clone that had just hardlinked the old one
 /// would then fail its "hardlink different from source" check.
+///
+/// On a filesystem without hard links this falls back to a rename of a
+/// target that does not yet exist. The replace race returns there, but so
+/// does its only victim's immunity: without hard links, `git clone --local`
+/// copies the store instead of linking it, and a copy cannot be invalidated
+/// by a later replace.
 fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::hard_link(from, to) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            if !to.exists() {
+                return std::fs::rename(from, to);
+            }
+        }
         Err(e) => return Err(e),
     }
     std::fs::remove_file(from)
