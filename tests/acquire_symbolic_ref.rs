@@ -433,9 +433,11 @@ fn ensure_branch_errors_for_a_branch_deleted_upstream() {
 
     run_git(&bare, &["update-ref", "-d", "refs/heads/doomed"]);
 
-    let got = repo.ensure_branch("doomed");
+    let err = repo
+        .ensure_branch("doomed")
+        .expect_err("a branch gone upstream must not resolve to a stale label");
     assert!(
-        got.is_err(),
-        "a branch gone upstream must not resolve to a stale label: {got:?}"
+        matches!(err, clone_pool::CloneError::UnresolvableRef { .. }),
+        "a branch gone upstream is permanently unresolvable, not a transient failure: {err:?}"
     );
 }

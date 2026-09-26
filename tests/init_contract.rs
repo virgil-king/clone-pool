@@ -106,3 +106,67 @@ fn init_without_a_branch_errors_when_the_source_has_no_default_branch() {
     );
     assert!(!repo.is_initialized(), "a failed init builds no mirror");
 }
+
+/// The legacy-layout refusal comes before anything touches the network: a
+/// legacy pool whose source is unreachable still gets the legacy message,
+/// not a transport error that a caller would read as worth retrying.
+#[test]
+fn init_refuses_a_legacy_pool_before_asking_the_source_anything() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("pool").join("r");
+    std::fs::create_dir_all(repo_dir.join("template")).unwrap();
+    let repo = Pool::open(tmp.path().join("pool")).repo("r");
+    let unreachable = tmp.path().join("no-such-source.git");
+
+    let err = repo
+        .init(unreachable.to_str().unwrap(), None)
+        .expect_err("init must refuse a legacy-layout pool");
+
+    assert!(
+        err.to_string().contains("legacy"),
+        "the legacy refusal wins over the unreachable source: {err}"
+    );
+}
+
+/// A pool that already has a mirror beside a leftover legacy `template/` —
+/// the shape an init over a legacy pool used to leave behind — is refused
+/// too, rather than re-ensured as if it were a clean unified pool.
+#[test]
+fn init_refuses_a_mirror_left_beside_a_legacy_template() {
+    let tmp = tempdir().unwrap();
+    let (bare, _) = upstream(tmp.path(), "main");
+    let repo = Pool::open(tmp.path().join("pool")).repo("r");
+    repo.init(bare.to_str().unwrap(), Some("main")).unwrap();
+    std::fs::create_dir_all(repo.root().join("template")).unwrap();
+
+    let err = repo
+        .init(bare.to_str().unwrap(), Some("main"))
+        .expect_err("a mirror beside a legacy template is still a legacy pool");
+
+    assert!(err.to_string().contains("template"), "{err}");
+}
+
+/// Only the symref for `HEAD` itself names the default branch. `ls-remote
+/// --symref <src> HEAD` tail-matches, so it also lists any other `*/HEAD`
+/// symref; a source with a detached `HEAD` and a branch *named* `HEAD` that
+/// points elsewhere has no default branch, and must not be read as having
+/// that other branch as one.
+#[test]
+fn init_without_a_branch_ignores_symrefs_other_than_head() {
+    let tmp = tempdir().unwrap();
+    let (bare, tip) = upstream(tmp.path(), "main");
+    git(&bare, &["update-ref", "refs/heads/feat", &tip]);
+    git(&bare, &["update-ref", "--no-deref", "HEAD", &tip]);
+    git(
+        &bare,
+        &["symbolic-ref", "refs/heads/HEAD", "refs/heads/feat"],
+    );
+    let repo = Pool::open(tmp.path().join("pool")).repo("r");
+
+    let err = repo
+        .init(bare.to_str().unwrap(), None)
+        .expect_err("a detached HEAD names no default branch");
+
+    assert!(!err.is_retryable(), "{err:?}");
+    assert!(!repo.is_initialized(), "no mirror is built for `feat`");
+}

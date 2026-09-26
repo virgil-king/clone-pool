@@ -256,11 +256,12 @@ it after load drops, on a schedule, or at operator request.
 **`RepoPool::resolve(refspec)` returns the pool's local view, which
 may be stale.** Resolution tries `git rev-parse` against the mirror's
 local refs first; it only falls back to a fetch when the ref name isn't
-known locally. A branch the pool has seen before is reported at the SHA
-it had at last fetch, not upstream's current tip. When you need the
-current tip, call `RepoPool::ensure_branch(branch)`: it always asks
-origin, lands that commit in the mirror, and returns it. For commit SHAs the staleness question doesn't apply — a
-SHA names one commit whatever any branch has since done. A SHA the pool
+known locally. A branch name resolves to the mirror's label for it, set
+when the branch first landed and never advanced, so it can trail
+upstream's current tip indefinitely. When you need the current tip, use
+the SHA `RepoPool::ensure_branch(branch)` returns: it always asks origin
+and lands that commit in the mirror. For commit SHAs the staleness
+question doesn't apply — a SHA names one commit whatever any branch has since done. A SHA the pool
 has not seen, **including an abbreviated one**, resolves by fetching the
 history behind origin's branches and tags into the mirror and matching
 against that, so any commit origin publishes resolves whether or not it

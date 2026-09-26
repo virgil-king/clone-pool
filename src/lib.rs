@@ -645,11 +645,17 @@ fn default_branch(upstream_url: &str) -> Result<String, CloneError> {
             String::from_utf8_lossy(&output.stderr).trim()
         ))));
     }
-    // The symref line: "ref: refs/heads/<branch>\tHEAD".
+    // The symref line for HEAD itself: "ref: refs/heads/<branch>\tHEAD".
+    // `ls-remote` tail-matches the pattern, so other `*/HEAD` symrefs (a
+    // branch *named* HEAD, say) can be listed too; only `HEAD`'s counts.
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .find_map(|line| line.strip_prefix("ref: refs/heads/"))
-        .and_then(|rest| rest.split('\t').next())
+        .find_map(|line| {
+            let (target, name) = line.split_once('\t')?;
+            (name == "HEAD")
+                .then_some(target)?
+                .strip_prefix("ref: refs/heads/")
+        })
         .filter(|b| !b.is_empty())
         .map(str::to_string)
         .ok_or_else(|| CloneError::UnresolvableRef {
@@ -892,9 +898,10 @@ fn ref_exists_at(dir: &Path, refname: &str) -> io::Result<bool> {
 ///    instead.
 ///
 /// **Staleness note:** for repos with an origin, local refs may be behind the
-/// upstream tip. If freshness is required, callers should pre-fetch or use
-/// [`ensure_branch`] / [`ensure_pool_mirror`] which explicitly refresh before
-/// delegating to this function.
+/// upstream tip — in the mirror, a branch label is set when the branch first
+/// lands and never advanced. Where upstream's current tip is needed,
+/// [`ensure_branch`] answers it from origin directly rather than through this
+/// function.
 ///
 /// Failure modes:
 /// - Ref doesn't exist locally *and* origin isn't configured (local-only repo)
@@ -1145,22 +1152,13 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
     Ok(())
 }
 
-/// Ensure the mirror inside `repo_dir` exists and tracks `branch`,
-/// non-shallow: builds `<repo_dir>/pool.git/` (see [`build_mirror`]) if
-/// absent. Idempotent — a present mirror just has `branch` ensured.
-/// Returns the branch's resolved SHA.
-///
-/// The mirror is built into a temp dir and atomically renamed into place,
-/// so a crash mid-build never leaves a half-formed `pool.git/` that a
-/// probe would mistake for a ready pool.
-fn ensure_pool_mirror(
-    repo_dir: &Path,
-    source_url: &str,
-    branch: &str,
-) -> Result<String, CloneError> {
-    // A pool in the legacy two-repo layout is not one this version reads.
-    // Building a mirror beside it would strand whatever its retain repo holds
-    // and leave its `tip-*` worktrees shadowing the mirror's own.
+/// Refuse a pool directory in clone-pool's legacy two-repo layout — one
+/// holding a `template/` checkout or a `retained.git/` retain repo. This
+/// version does not read that layout: building a mirror beside it would
+/// strand whatever its retain repo holds and leave its `tip-*` worktrees
+/// shadowing the mirror's own. Local and cheap, so `init` runs it before
+/// anything touches the network.
+fn refuse_legacy_layout(repo_dir: &Path) -> Result<(), CloneError> {
     for legacy in ["template", "retained.git"] {
         let path = repo_dir.join(legacy);
         if path.exists() {
@@ -1177,6 +1175,22 @@ fn ensure_pool_mirror(
             )));
         }
     }
+    Ok(())
+}
+
+/// Ensure the mirror inside `repo_dir` exists and tracks `branch`,
+/// non-shallow: builds `<repo_dir>/pool.git/` (see [`build_mirror`]) if
+/// absent. Idempotent — a present mirror just has `branch` ensured.
+/// Returns the branch's resolved SHA.
+///
+/// The mirror is built into a temp dir and atomically renamed into place,
+/// so a crash mid-build never leaves a half-formed `pool.git/` that a
+/// probe would mistake for a ready pool.
+fn ensure_pool_mirror(
+    repo_dir: &Path,
+    source_url: &str,
+    branch: &str,
+) -> Result<String, CloneError> {
     let mirror = mirror_dir(repo_dir);
     if !mirror.is_dir() {
         // Serialize under the pool lock: the build-into-tmp + publish rename
@@ -4403,11 +4417,18 @@ impl RepoPool {
     /// upstream's current tip of `branch`. Idempotent: on an existing pool
     /// it just ensures `branch` (see [`Self::ensure_branch`]).
     ///
-    /// Refuses a pool directory in clone-pool's legacy two-repo layout (a
-    /// `template/` checkout beside a `retained.git/` retain repo), building
-    /// nothing: this version does not read that layout, and the error says
-    /// to delete the directory and run `init` again to rebuild it.
+    /// Refuses a pool directory in clone-pool's legacy two-repo layout (one
+    /// holding a `template/` checkout or a `retained.git/` retain repo),
+    /// building nothing and before touching the network: this version does
+    /// not read that layout, and the error says to delete the directory and
+    /// run `init` again to rebuild it. That error is a `CloneError::Other`,
+    /// which [`CloneError::is_retryable`] reports as retryable, though no
+    /// retry can clear it.
+    ///
+    /// For a source that is a non-bare checkout, its "default branch" is
+    /// whichever branch is checked out there when `init` runs.
     pub fn init(&self, source_url: &str, branch: Option<&str>) -> Result<Sha, CloneError> {
+        refuse_legacy_layout(&self.root)?;
         // Resolved before `ensure_pool_mirror` takes any lock: asking the
         // source for its default branch is a network round-trip.
         let default;
@@ -4443,9 +4464,11 @@ impl RepoPool {
     /// the ref name isn't known locally.
     ///
     /// **Staleness contract.** Returns a locally-known SHA when the ref
-    /// already exists locally, even if origin has advanced past it. Use
-    /// [`Self::ensure_branch`] to explicitly refresh a branch before
-    /// resolving if you need the current upstream tip.
+    /// already exists locally, even if origin has advanced past it. A
+    /// branch name resolves to the mirror's label for it, which is set when
+    /// the branch first lands and never advanced — so no call makes a later
+    /// `resolve` of a branch name current. For upstream's current tip, use
+    /// the SHA [`Self::ensure_branch`] returns.
     pub fn resolve(&self, refspec: impl AsRef<str>) -> Result<Sha, CloneError> {
         resolve_commit(&source_repo(&self.root), refspec.as_ref()).map(Sha::new)
     }
@@ -8524,9 +8547,9 @@ mod tests {
     }
 
     /// `resolve_commit` returns the locally-known SHA for a branch that
-    /// exists in the clone. The upstream may have advanced, but callers
-    /// that need freshness must pre-fetch (e.g. via `ensure_branch` /
-    /// `ensure_pool_mirror`).
+    /// exists in the clone, even after the upstream has advanced: it answers
+    /// from local state only. Upstream's current tip is `ensure_branch`'s
+    /// question, answered from origin.
     #[test]
     fn resolve_commit_returns_local_sha_when_branch_exists_locally() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -8541,8 +8564,7 @@ mod tests {
         assert_ne!(local_sha, new_sha);
 
         // resolve_commit resolves from local state — returns the locally-known
-        // SHA, not the upstream's tip. This is acceptable because freshness is
-        // the caller's responsibility (e.g. via ensure_branch).
+        // SHA, not the upstream's tip.
         let resolved = resolve_commit(&clone, &branch).unwrap();
         assert_eq!(resolved, local_sha, "expected local SHA, not upstream tip");
     }
