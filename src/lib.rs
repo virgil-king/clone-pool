@@ -734,7 +734,7 @@ fn fetch_sha_into(dir: &Path, upstream_url: &str, sha: &str) -> io::Result<()> {
     quarantined_fetch(
         dir,
         &["--no-tags", "--no-write-fetch-head", upstream_url, sha],
-        None,
+        &[sha],
     )
 }
 
@@ -796,11 +796,11 @@ fn ensure_source_complete(source: &Path) -> io::Result<()> {
 /// whole history, so a sha the mirror holds is complete. It rests on:
 ///
 /// - Every fetch clone-pool makes into the mirror going through
-///   [`quarantined_fetch`], so none lands partially. Callers' clones — the
-///   sources that can be incomplete — are also walked; origin's fetches are
-///   not, because origin is complete: `init`'s ref fetch, which git checks
-///   for connectivity, fails outright against a shallow origin. An origin
-///   that later became shallow would go undetected.
+///   [`quarantined_fetch`], which lands nothing partially and walks every
+///   fetched history — from callers' clones and from origin alike, since an
+///   origin can be complete on one branch and shallow on another. The one
+///   exception is the mirror's first fetch, into a directory no one can see
+///   until it is published, which git checks for connectivity itself.
 /// - Nothing else writing into the store. Read views and tip worktrees are
 ///   worktrees of the mirror and share it; they are read-only, and a caller
 ///   who fetched inside one would bypass the quarantine.
@@ -811,7 +811,7 @@ fn import_sha(mirror: &Path, source: &Path, sha: &str) -> io::Result<()> {
     quarantined_fetch(
         mirror,
         &["--no-tags", "--no-write-fetch-head", source_str, sha],
-        Some(sha),
+        &[sha],
     )
     .map_err(|e| {
         io::Error::other(format!(
@@ -839,9 +839,12 @@ fn alternates_value(objects: &Path) -> io::Result<String> {
 ///
 /// The fetch lands in a quarantine — a fresh directory under
 /// `<common-dir>/clone-pool-incoming/`, outside the object store, with the
-/// store as a read-only alternate — as a single pack ([`PACK_ONLY`]). With
-/// `verify` set, that sha's history is then walked (down to anything a ref
-/// already reaches, `--not --all`) and must be complete. Only then do the
+/// store as a read-only alternate — as a single pack ([`PACK_ONLY`]). The
+/// history of every sha in `verify` — the tips the fetch was for — is then
+/// walked (down to anything a ref already reaches, `--not --all`) and must
+/// be complete: no source, origin included, is taken to be complete on
+/// trust. A tip that moved between being listed and being fetched fails the
+/// walk too, as a retryable error. Only then do the
 /// new objects move into the store, by atomic renames, each pack's index
 /// last — the way git's receive-pack quarantines a push. Two things follow:
 ///
@@ -853,7 +856,10 @@ fn alternates_value(objects: &Path) -> io::Result<String> {
 ///
 /// The quarantine is removed however the call ends; one left by a process
 /// that died is swept by the next call ([`sweep_stale_quarantines`]).
-fn quarantined_fetch(repo: &Path, fetch_args: &[&str], verify: Option<&str>) -> io::Result<()> {
+fn quarantined_fetch(repo: &Path, fetch_args: &[&str], verify: &[&str]) -> io::Result<()> {
+    // Absolute, so the paths handed to git below do not depend on the
+    // directory it runs in.
+    let repo = &std::path::absolute(repo)?;
     // The shared store and common directory, not the git directory: in a
     // linked worktree the git directory holds no object store of its own.
     // `rev-parse` may print these relative to `repo`.
@@ -894,13 +900,14 @@ fn quarantined_fetch(repo: &Path, fetch_args: &[&str], verify: Option<&str>) -> 
     args.push("fetch");
     args.extend_from_slice(fetch_args);
     run(&args, "fetch")?;
-    if let Some(sha) = verify {
-        run(
-            &["rev-list", "--objects", "--quiet", sha, "--not", "--all"],
-            "rev_list",
-        )
-        .map_err(|e| io::Error::other(format!("the history of {sha} would be incomplete: {e}")))?;
-    }
+    let mut walk = vec!["rev-list", "--objects", "--quiet"];
+    walk.extend_from_slice(verify);
+    walk.extend(["--not", "--all"]);
+    run(&walk, "rev_list").map_err(|e| {
+        io::Error::other(format!(
+            "the history fetched for {verify:?} is incomplete, so nothing was landed: {e}"
+        ))
+    })?;
     migrate_quarantined_objects(&quarantine.dir, &objects)
 }
 
@@ -1360,7 +1367,9 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
     if is_full_object_id(refspec) {
         match fetch_sha_into(dir, "origin", refspec) {
             Ok(()) => {
-                if let Ok(sha) = canonicalize_commit(dir, refspec) {
+                if let Some(sha) =
+                    probe_commit(dir, refspec).map_err(|e| could_not_confirm(refspec, e))?
+                {
                     return Ok(sha);
                 }
                 tried.push(format!(
@@ -1387,7 +1396,9 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
                 .to_string(),
         ),
         n => {
-            if let Ok(sha) = canonicalize_commit(dir, refspec) {
+            if let Some(sha) =
+                probe_commit(dir, refspec).map_err(|e| could_not_confirm(refspec, e))?
+            {
                 return Ok(sha);
             }
             tried.push(format!(
@@ -2240,7 +2251,9 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
         );
         match fetch_sha_into(template, "origin", input) {
             Ok(()) => {
-                if let Ok(sha) = canonicalize_commit(template, input) {
+                if let Some(sha) =
+                    probe_commit(template, input).map_err(|e| could_not_confirm(input, e))?
+                {
                     info!(
                         target: "clone_pool::resolve",
                         input = %input,
@@ -2290,7 +2303,9 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
             0
         }
         Ok(n) => {
-            if let Ok(sha) = canonicalize_commit(template, input) {
+            if let Some(sha) =
+                probe_commit(template, input).map_err(|e| could_not_confirm(input, e))?
+            {
                 info!(
                     target: "clone_pool::resolve",
                     input = %input,
@@ -2335,6 +2350,18 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
         "resolve_input_to_sha: input resolves nowhere"
     );
     Err(unresolvable(template, input, &tried))
+}
+
+/// The retryable error for a probe that failed after origin's objects
+/// landed: nothing established that `input` is absent.
+fn could_not_confirm(input: &str, e: io::Error) -> CloneError {
+    CloneError::Other(io::Error::new(
+        e.kind(),
+        format!(
+            "cannot resolve {input:?}: probing for it after landing origin's objects \
+             failed, so its absence is not established (retryable): {e}"
+        ),
+    ))
 }
 
 /// Build the terminal [`CloneError::UnresolvableRef`] for an input that
@@ -2382,6 +2409,36 @@ fn canonicalize_commit(dir: &Path, input: &str) -> io::Result<String> {
         dir,
         &["rev-parse", "--verify", &format!("{input}^{{commit}}")],
     )
+}
+
+/// Resolve `input` to a commit in `dir`, telling a miss from a failed read:
+/// `Ok(Some(sha))` found, `Ok(None)` no single commit matches (git exits 1
+/// and, under `--quiet`, says nothing — true of an unknown name and of an
+/// ambiguous abbreviation alike), and `Err` for anything else, since a probe
+/// that could not run establishes nothing about whether the commit exists.
+fn probe_commit(dir: &Path, input: &str) -> io::Result<Option<String>> {
+    let out = git_untraced()
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{input}^{{commit}}"),
+        ])
+        .current_dir(dir)
+        .output()?;
+    if out.status.success() {
+        return Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        ));
+    }
+    if out.status.code() == Some(1) && out.stderr.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    Err(io::Error::other(format!(
+        "git rev-parse --verify {input} in {dir:?} failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
 }
 
 /// Whether `input` is a complete git object id: 40 hex characters under
@@ -2511,13 +2568,13 @@ fn stderr_summary(text: &str) -> String {
 /// refs, say) can outnumber the branches by orders of magnitude and hold
 /// nothing a caller names.
 fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
-    let refnames = ls_remote_all_refnames(template)?;
-    if refnames.is_empty() {
+    let refs = ls_remote_all_refs(template)?;
+    if refs.is_empty() {
         return Ok(0);
     }
     debug!(
         target: "clone_pool::resolve",
-        refs = refnames.len(),
+        refs = refs.len(),
         "deepen_template_from_origin_refs: sweeping origin's branches and tags"
     );
     // Chunked so a repository with a very large ref count cannot overflow
@@ -2527,22 +2584,23 @@ fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
     // `refs/remotes/origin/*` for the branches named: the sweep wants their
     // objects, not their refs, and writing no ref leaves nothing for
     // concurrent sweeps to contend over (`cannot lock ref`).
-    for chunk in refnames.chunks(256) {
+    for chunk in refs.chunks(256) {
         let mut args: Vec<&str> = vec!["--no-tags", "--no-write-fetch-head", "--refmap=", "origin"];
-        args.extend(chunk.iter().map(String::as_str));
-        quarantined_fetch(template, &args, None)?;
+        args.extend(chunk.iter().map(|(_, name)| name.as_str()));
+        let tips: Vec<&str> = chunk.iter().map(|(sha, _)| sha.as_str()).collect();
+        quarantined_fetch(template, &args, &tips)?;
     }
-    Ok(refnames.len())
+    Ok(refs.len())
 }
 
-/// Every branch and tag refname `origin` advertises, via
+/// Every branch and tag `origin` advertises, as `(sha, refname)`, via
 /// `git ls-remote --refs --heads --tags origin` (a pure read that writes
 /// nothing locally). An unconfigured origin yields an empty list, matching
 /// [`ls_remote_lookup`]'s no-origin handling: a template with no
 /// upstream can still serve commits its own object store already holds.
 /// An origin that is configured but cannot be asked is an error — an
 /// empty list would read as "origin has nothing", which it has not said.
-fn ls_remote_all_refnames(template: &Path) -> io::Result<Vec<String>> {
+fn ls_remote_all_refs(template: &Path) -> io::Result<Vec<(String, String)>> {
     if !origin_configured(template)? {
         return Ok(Vec::new());
     }
@@ -2550,11 +2608,7 @@ fn ls_remote_all_refnames(template: &Path) -> io::Result<Vec<String>> {
         template,
         &["ls-remote", "--refs", "--heads", "--tags", "origin"],
     )?;
-    Ok(stdout
-        .lines()
-        .filter_map(parse_ls_remote_line)
-        .map(|(_sha, refname)| refname)
-        .collect())
+    Ok(stdout.lines().filter_map(parse_ls_remote_line).collect())
 }
 
 /// `git ls-remote --exit-code origin <input>` — ask origin whether
@@ -10562,19 +10616,24 @@ mod import_tests {
         assert_no_quarantine_left(&mirror);
     }
 
-    /// No `incoming-*` quarantine directory survives an import, whatever
-    /// its outcome.
+    /// No quarantine survives an import, whatever its outcome: the
+    /// quarantine root under the repository's common directory is empty.
     fn assert_no_quarantine_left(mirror: &Path) {
-        let objects =
-            PathBuf::from(git_output(mirror, &["rev-parse", "--absolute-git-dir"]).unwrap())
-                .join("objects");
-        let left: Vec<_> = std::fs::read_dir(objects)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("incoming-"))
-            .collect();
-        assert!(left.is_empty(), "quarantine left behind: {left:?}");
+        let common = PathBuf::from(git_output(mirror, &["rev-parse", "--git-common-dir"]).unwrap());
+        let root = if common.is_absolute() {
+            common
+        } else {
+            mirror.join(common)
+        }
+        .join("clone-pool-incoming");
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(
+            left.is_empty(),
+            "quarantine left behind in {}: {left:?}",
+            root.display()
+        );
     }
 
     /// After an import is refused, the same commit retains cleanly from a

@@ -501,3 +501,98 @@ fn allocate_by_an_upstream_only_hex_branch_name_follows_the_branch_recycled() {
 
     assert_eq!(git_stdout(&dest, &["rev-parse", "HEAD"]), sha_b);
 }
+
+/// An origin can be complete on one branch and shallow on another, so a
+/// successful `init` does not make every later fetch from it complete. Here
+/// origin holds `main` in full but `topic` only down to a shallow boundary
+/// that skips one commit. Landing `topic` must be refused rather than
+/// import a history the mirror cannot walk — which `retain_borrowed` and
+/// `reachable` would then report as held.
+#[test]
+fn a_branch_origin_holds_only_shallowly_is_refused() {
+    let tmp = tempdir().unwrap();
+    // History A—B—C—D: `main` at A, `topic` at D.
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-q", "-b", "main"]);
+    for name in ["A", "B", "C", "D"] {
+        run_git(
+            &work,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                name,
+            ],
+        );
+        if name == "A" {
+            run_git(&work, &["branch", "main-at-a"]);
+        }
+    }
+    run_git(&work, &["branch", "-f", "topic", "HEAD"]);
+    run_git(&work, &["checkout", "-q", "main-at-a"]);
+    run_git(&work, &["branch", "-f", "main", "main-at-a"]);
+    // Origin: `topic` at depth two (D and C, C shallow), then `main` (A).
+    let origin = tmp.path().join("origin.git");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--depth",
+            "2",
+            "--branch",
+            "topic",
+            &format!("file://{}", work.display()),
+            origin.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &origin,
+        &["fetch", "-q", work.to_str().unwrap(), "main:main"],
+    );
+    let d = git_stdout(&origin, &["rev-parse", "refs/heads/topic"]);
+
+    let repo = Pool::open(tmp.path().join("pool")).repo("r");
+    repo.init(origin.to_str().unwrap(), Some("main")).unwrap();
+
+    assert!(
+        repo.ensure_branch("topic").is_err(),
+        "a branch whose history origin cannot supply must not land"
+    );
+    assert!(
+        !repo
+            .retain_borrowed("job", &clone_pool::Sha::new(d))
+            .unwrap_or(false),
+        "nothing incomplete may be borrowed afterwards"
+    );
+}
+
+/// A pool opened through a relative path fetches like any other: the
+/// quarantine's object directories are handed to git as paths that do not
+/// depend on the directory git runs in.
+#[test]
+fn a_pool_opened_through_a_relative_path_fetches() {
+    let base = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(base.path());
+    let cwd = std::env::current_dir().unwrap();
+    let relative = base
+        .path()
+        .join("pool")
+        .strip_prefix(&cwd)
+        .unwrap()
+        .to_path_buf();
+    assert!(relative.is_relative(), "fixture: the pool path is relative");
+    let repo = Pool::open(&relative).repo("r");
+    repo.init(bare.to_str().unwrap(), Some("master")).unwrap();
+
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "b\n");
+
+    assert_eq!(repo.ensure_branch("master").unwrap().as_str(), sha_b);
+}
