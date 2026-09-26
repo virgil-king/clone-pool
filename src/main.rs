@@ -33,7 +33,7 @@ enum Command {
         branch: String,
     },
 
-    /// Ensure the mirror has a branch, fetching it if missing. Prints the resolved SHA.
+    /// Resolve a branch to upstream's current tip and land it in the mirror. Prints the SHA.
     Ensure {
         pool_dir: PathBuf,
         name: String,

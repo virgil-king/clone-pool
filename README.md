@@ -123,7 +123,7 @@ clone-pool status /tmp/mypool
 | Command | Purpose |
 |---|---|
 | `add <pool-dir> <name> <url> --branch <b>` | Create the mirror for a new repo in the pool. |
-| `ensure <pool-dir> <name> --branch <b>` | Ensure the mirror has branch `<b>` (fetches if missing). Prints the SHA. |
+| `ensure <pool-dir> <name> --branch <b>` | Resolve branch `<b>` to upstream's current tip and land it in the mirror. Prints the SHA. |
 | `acquire <pool-dir> <name> <dest> --commit <sha>` | Allocate a clone at `<dest>`, checked out to `<sha>`. |
 | `release <clone-dir> <pool-dir> <name>` | Return a clone to the pool's recycled slots. Fails on dirty tracked files. |
 | `discard <clone-dir> <pool-dir> <name>` | Hard-reset and clean to throw away in-progress work. |
@@ -256,11 +256,9 @@ it after load drops, on a schedule, or at operator request.
 may be stale.** Resolution tries `git rev-parse` against the mirror's
 local refs first; it only falls back to a fetch when the ref name isn't
 known locally. A branch the pool has seen before is reported at the SHA
-it had at last fetch, not upstream's current tip. Call
-`RepoPool::ensure_branch(branch)` first if you need a fresh tip
-(`ensure_branch` is "fetch-on-miss" — it still doesn't force-refresh a
-known branch; for that, allocate a clone and use `git fetch origin`
-inside it). For commit SHAs the staleness question doesn't apply — a
+it had at last fetch, not upstream's current tip. When you need the
+current tip, call `RepoPool::ensure_branch(branch)`: it always asks
+origin, lands that commit in the mirror, and returns it. For commit SHAs the staleness question doesn't apply — a
 SHA names one commit whatever any branch has since done. A SHA the pool
 has not seen, **including an abbreviated one**, resolves by fetching the
 history behind origin's branches and tags into the mirror and matching

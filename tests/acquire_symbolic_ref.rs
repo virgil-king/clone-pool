@@ -374,3 +374,68 @@ fn allocate_with_hex_shaped_branch_name_follows_advanced_bare_upstream() {
     );
     drop(clone);
 }
+
+/// `ensure_branch` answers "what does this branch point to right now" from
+/// origin, never from the mirror's own branch label. The label is bookkeeping
+/// the pool keeps present but does not keep current, so once upstream
+/// advances it goes stale — and handing it back would be exactly the
+/// stale-and-wrong answer the mirror design rules out.
+#[test]
+fn ensure_branch_reports_the_upstream_tip_after_upstream_advances() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let repo = Pool::open(tmp.path().join("pool")).repo("r");
+    repo.init(bare.to_str().unwrap(), "master").unwrap();
+
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "advanced\n");
+
+    let got = repo.ensure_branch("master").unwrap();
+    assert_eq!(
+        got.as_str(),
+        sha_b,
+        "ensure_branch must report upstream's current tip"
+    );
+}
+
+/// Re-running `init` on an existing pool is how a caller re-ensures its
+/// branch, so it carries the same contract as `ensure_branch`: the sha it
+/// returns is upstream's current tip, not the tip the mirror was built at.
+#[test]
+fn init_on_an_existing_pool_reports_the_upstream_tip() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let repo = Pool::open(tmp.path().join("pool")).repo("r");
+    repo.init(bare.to_str().unwrap(), "master").unwrap();
+
+    let sha_b = advance_bare_one_commit(&bare, &sha_a, "advanced\n");
+
+    let got = repo.init(bare.to_str().unwrap(), "master").unwrap();
+    assert_eq!(
+        got.as_str(),
+        sha_b,
+        "re-init must report upstream's current tip"
+    );
+}
+
+/// A branch deleted upstream has no current tip, so `ensure_branch` reports
+/// an error rather than the last tip the mirror happened to record for it.
+#[test]
+fn ensure_branch_errors_for_a_branch_deleted_upstream() {
+    let tmp = tempdir().unwrap();
+    let (bare, _sha_a) = make_bare_with_initial_commit(tmp.path());
+    run_git(
+        &bare,
+        &["update-ref", "refs/heads/doomed", "refs/heads/master"],
+    );
+    let repo = Pool::open(tmp.path().join("pool")).repo("r");
+    repo.init(bare.to_str().unwrap(), "master").unwrap();
+    repo.ensure_branch("doomed").unwrap();
+
+    run_git(&bare, &["update-ref", "-d", "refs/heads/doomed"]);
+
+    let got = repo.ensure_branch("doomed");
+    assert!(
+        got.is_err(),
+        "a branch gone upstream must not resolve to a stale label: {got:?}"
+    );
+}

@@ -1042,39 +1042,26 @@ fn git_init_bare(dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Ensure the mirror inside `repo_dir` contains `branch`, fetching from
-/// `origin` if missing. Returns the resolved commit SHA for the branch.
+/// Resolve `branch` to upstream's current tip and make sure the mirror
+/// holds that commit. Returns the tip's SHA.
+///
+/// The answer always comes from `origin` (`ls-remote`), never from the
+/// mirror's own `refs/heads/<branch>`: that label is bookkeeping the pool
+/// keeps present but not current, so reading it back after upstream moves
+/// would report a stale tip as if it were live. A branch that no longer
+/// exists upstream is therefore an error, not its last recorded tip.
+///
+/// The tip is fetched by sha only when the mirror lacks it, and the label
+/// is created at it under a compare-and-swap ([`reftxn::create_ref`]) only
+/// when absent. Nothing is carried between those steps in repo-wide state,
+/// so two calls racing on *different* branches cannot hand each other's
+/// commit to the wrong ref. Takes no lock: callers must not hold the pool
+/// or retain lock across this network round-trip.
 ///
 /// The mirror (`<repo_dir>/pool.git/`) must already exist. For first-time
 /// mirror creation use [`ensure_pool_mirror`].
-///
-/// **Guarantees presence, not currency.** This function only fetches from
-/// `origin` when `branch` is *missing locally*. If the branch is already
-/// present in the local mirror but `origin` has advanced, no fetch
-/// happens and the returned SHA may be stale relative to the upstream
-/// tip. Callers needing a current tip should explicitly refresh before
-/// calling (e.g. via `ensure_pool_mirror`, which also returns the local
-/// resolution but is documented to update an existing mirror's branch
-/// pointer, or by issuing a `git fetch` themselves).
-///
-/// A missing branch is resolved to a concrete upstream oid first
-/// (`ls-remote`), then that oid is fetched by sha, then the local ref is
-/// created at it under a compare-and-swap
-/// ([`reftxn::create_ref`]). Nothing is carried between those steps in
-/// repo-wide state, so two calls racing to initialize *different*
-/// branches on the same mirror cannot hand each other's commit to the
-/// wrong ref; a losing `create_ref` re-reads the winner's value rather
-/// than overwriting it.
 fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
     let source = source_repo(repo_dir);
-    let check = Command::new("git")
-        .args(["rev-parse", "--verify", branch])
-        .current_dir(&source)
-        .output()?;
-    if check.status.success() {
-        return resolve_commit(&source, branch);
-    }
-
     let upstream_url = template_origin_url(repo_dir)?;
     let oid = ls_remote_branch(&upstream_url, branch)?.ok_or_else(|| {
         unresolvable(
@@ -1087,12 +1074,15 @@ fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
     })?;
     // The mirror is non-shallow by design (it roots the manager read view,
     // which must `git show` arbitrary shas without a shallow boundary), so
-    // a freshly-added topic branch is fetched at full depth.
-    fetch_sha_into(&source, &upstream_url, &oid)?;
-    if !reftxn::create_ref(&source, &format!("refs/heads/{branch}"), &oid)? {
-        // Another writer created `branch` first; its value is
-        // authoritative, so read it back rather than overwrite it.
-        return resolve_commit(&source, branch);
+    // the tip is fetched at full depth.
+    if !has_commit(&source, &oid)? {
+        fetch_sha_into(&source, &upstream_url, &oid)?;
+    }
+    let label = format!("refs/heads/{branch}");
+    if !ref_exists_at(&source, &label)? {
+        // Losing this race to another writer is fine: the label is
+        // bookkeeping, and the answer below is upstream's, not the label's.
+        reftxn::create_ref(&source, &label, &oid)?;
     }
     Ok(oid)
 }
@@ -1137,30 +1127,27 @@ fn ensure_pool_mirror(
     branch: &str,
 ) -> Result<String, CloneError> {
     let mirror = mirror_dir(repo_dir);
-    // Fast path: an already-published mirror is observable without the lock.
-    if mirror.is_dir() {
-        ensure_branch(repo_dir, branch)?;
-        return resolve_commit(&mirror, branch);
+    if !mirror.is_dir() {
+        // Serialize under the pool lock: the build-into-tmp + publish rename
+        // must not race a concurrent initializer sharing `pool.git.tmp`.
+        std::fs::create_dir_all(repo_dir)?;
+        let _lock = PoolLock::acquire(repo_dir)?;
+        // Re-probe under the lock — a racer may have published the mirror
+        // while we waited for it, in which case fall through to the
+        // existing-mirror path below, outside the lock.
+        if !mirror.is_dir() {
+            let tmp = repo_dir.join("pool.git.tmp");
+            if tmp.exists() {
+                std::fs::remove_dir_all(&tmp)?;
+            }
+            build_mirror(&tmp, source_url, branch)?;
+            std::fs::rename(&tmp, &mirror)?;
+            return resolve_commit(&mirror, branch);
+        }
     }
-    // Otherwise serialize under the pool lock: the build-into-tmp + publish
-    // rename must not race a concurrent initializer sharing the same
-    // `pool.git.tmp`.
-    std::fs::create_dir_all(repo_dir)?;
-    let _lock = PoolLock::acquire(repo_dir)?;
-    // Re-probe under the lock — a racer may have published the mirror while
-    // we waited for it.
-    if mirror.is_dir() {
-        ensure_branch(repo_dir, branch)?;
-        return resolve_commit(&mirror, branch);
-    }
-    // Brand-new pool: build the mirror.
-    let tmp = repo_dir.join("pool.git.tmp");
-    if tmp.exists() {
-        std::fs::remove_dir_all(&tmp)?;
-    }
-    build_mirror(&tmp, source_url, branch)?;
-    std::fs::rename(&tmp, &mirror)?;
-    resolve_commit(&mirror, branch)
+    // An existing mirror: report upstream's current tip. `ensure_branch`
+    // does network I/O, so it runs with no lock held.
+    ensure_branch(repo_dir, branch)
 }
 
 /// Read the pool anchor — a commit that every clone allocated from this
@@ -4374,8 +4361,11 @@ impl RepoPool {
         source_repo(&self.root)
     }
 
-    /// Ensure the mirror has `branch` (fetches it if missing). Returns
-    /// the resolved SHA. The mirror must already exist.
+    /// Resolve `branch` to upstream's current tip, land that commit in the
+    /// mirror, and return its SHA. Always asks origin: the mirror's own
+    /// branch labels are never read back as the answer, so a branch
+    /// deleted upstream is an error rather than its last recorded tip.
+    /// The mirror must already exist.
     pub fn ensure_branch(&self, branch: &str) -> Result<Sha, CloneError> {
         ensure_branch(&self.root, branch).map(Sha::new)
     }
