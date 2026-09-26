@@ -285,7 +285,14 @@ history behind origin's branches and tags into the mirror and matching
 against that, so any commit origin publishes resolves whether or not it
 sits at a branch tip. A refspec that resolves nowhere is reported as the
 terminal `CloneError::UnresolvableRef`, whose message names what was
-tried and what to supply instead.
+tried and what to supply instead; when origin could not be asked, the
+error is retryable instead, since nothing established the absence.
+
+A short hex string is a branch or tag first and a sha prefix second, as
+in git itself, so `allocate` asks origin about an abbreviated sha before
+serving it from the pool — allocating one needs origin reachable, even
+for a commit that lives only in the pool. A full sha needs no such
+check.
 
 **Retained refs accumulate.** `RepoPool::retain_commits` writes refs
 under `refs/retained/wip/` in the mirror, encoded from the caller's

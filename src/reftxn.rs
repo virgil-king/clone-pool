@@ -3,9 +3,11 @@
 //! `git update-ref --stdin` applies a whole batch atomically and supports
 //! compare-and-swap, so concurrent writers serialize on git's own per-ref
 //! locking: a loser fails cleanly instead of overwriting, and a partial
-//! batch is impossible. That is the coordination mechanism for every ref
-//! write here; the pool's `flock` covers only the clone-slot directory,
-//! which is not expressible as a ref operation.
+//! batch is impossible. That makes each write, and each batch, atomic on
+//! its own. What a transaction cannot order is a write that depends on an
+//! earlier read of a *set* of refs — a drop that lists a namespace, then
+//! deletes the list — so callers doing that hold the pool's retain lock
+//! around both steps (see the crate docs on its two locks).
 
 use std::io::{self, Write};
 use std::path::Path;

@@ -1120,13 +1120,16 @@ fn the_readview_namespace_is_reserved_for_read_views() {
     );
 }
 
-/// Concurrent `retain_borrowed` calls into overlapping namespaces all land.
-/// The overlap is the sharpest one: `proj` and `proj/<sha>` anchoring the
-/// same sha, whose unencoded ref paths would be `…/proj/<sha>` and
+/// `retain_borrowed` calls into overlapping namespaces all land. The
+/// overlap is the sharpest one: `proj` and `proj/<sha>` anchoring the same
+/// sha, whose unencoded ref paths would be `…/proj/<sha>` and
 /// `…/proj/<sha>/<sha>` — one a file where the other needs a directory,
-/// which git refuses. Each pair runs on real threads released together.
+/// which git refuses. The encoding is what prevents that; the conflict
+/// would occur whatever the order. Each pair is issued from threads
+/// released together, but the retain lock serializes their writes, so this
+/// also shows that calls racing for the lock both complete.
 #[test]
-fn concurrent_borrows_into_overlapping_namespaces_all_land() {
+fn borrows_into_overlapping_namespaces_all_land() {
     let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
     let tmp = tempfile::tempdir().unwrap();
     let repo = Pool::open(tmp.path()).repo("r");

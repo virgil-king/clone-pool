@@ -2411,7 +2411,9 @@ enum LsRemoteStatus {
 /// # No-origin detection
 ///
 /// Before invoking ls-remote we probe `git config --get
-/// remote.origin.url`. Exit 0 = origin configured; non-zero = unset.
+/// remote.origin.url` ([`origin_configured`]). Exit 0 = origin
+/// configured, 1 = unset, anything else = an error (a malformed config,
+/// say), never read as "unset".
 /// `git config`'s exit code is git's stable API for this — locale-
 /// independent and version-independent — so we never have to parse
 /// ls-remote's stderr to classify the "no origin" case. The
@@ -3766,12 +3768,18 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
 ///   phantom. The caller borrowed a base that was never retained — treat
 ///   as a precondition violation, not a transient error.
 fn retain_borrowed(repo_dir: &Path, namespace: &str, sha: &str) -> Result<bool, CloneError> {
-    let _lock = PoolLock::acquire_retain(repo_dir)?;
+    let refname = refname::wip_ref(namespace, sha)?;
     let target = source_repo(repo_dir);
     if !target.exists() || !has_commit(&target, sha)? {
         return Ok(false);
     }
-    reftxn::set_ref(&target, &refname::wip_ref(namespace, sha)?, sha)?;
+    // Presence alone does not make a sha borrowable: the debris of an
+    // import that failed verification is present too, with an ancestor
+    // missing. A base a sibling really retained is already anchored, so
+    // this walks nothing; it runs before the lock since it writes no ref.
+    verify_walkable(&target, sha)?;
+    let _lock = PoolLock::acquire_retain(repo_dir)?;
+    reftxn::set_ref(&target, &refname, sha)?;
     Ok(true)
 }
 
@@ -4685,9 +4693,9 @@ impl RepoPool {
     /// finishing the checkout and writing its lease, so a `remove_read_view`
     /// that runs in that exact window can remove the fresh worktree and
     /// sweep the (still-empty) lease namespace *before* the racing
-    /// `read_worktree` call writes into it — stranding that lease under a
-    /// namespace nothing will drop until the same `(owner_key, branch)` is
-    /// opened and removed again. The lease drop here takes the separate
+    /// `read_worktree` call writes into it — stranding that lease with no
+    /// live view behind it until [`Self::prune_read_views`], which reclaims
+    /// any such lease, next runs. The lease drop here takes the separate
     /// retain lock, after the pool lock is released.
     pub fn remove_read_view(&self, branch: &str, owner_key: &str) -> Result<(), CloneError> {
         let source = source_repo(&self.root);
@@ -4763,8 +4771,9 @@ impl RepoPool {
     /// so a dependent job holds its own ref on a base a sibling produced,
     /// surviving the producer's teardown drop. `Ok(true)` if anchored,
     /// `Ok(false)` if the object isn't present (a precondition violation —
-    /// the base was never retained). Unlike [`Self::retain_commits`], it does not skip
-    /// already-present shas and needs no working clone.
+    /// the base was never retained). Errors when the sha is present but its
+    /// history is incomplete in the mirror. Unlike [`Self::retain_commits`],
+    /// it transfers no objects and needs no working clone.
     pub fn retain_borrowed(&self, namespace: &str, sha: &Sha) -> Result<bool, CloneError> {
         check_caller_namespace(namespace)?;
         retain_borrowed(&self.root, namespace, sha.as_str())
@@ -4810,6 +4819,12 @@ impl RepoPool {
 
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
     /// recycled slots, then the retain repo, then a fresh mirror clone.
+    ///
+    /// A `base_commit` shaped like an *abbreviated* sha is checked against
+    /// origin first, since a branch origin advertises under that name takes
+    /// precedence over the prefix: allocating an abbreviated sha therefore
+    /// needs origin reachable, even one that lives only in the pool. A full
+    /// sha needs no such check.
     /// Returns an owned handle; dropping it without releasing leaves an
     /// allocation record that [`RepoPool::reclaim_orphans_in`] will recover.
     pub fn allocate(
@@ -10348,6 +10363,59 @@ mod import_tests {
             .expect_err("a present commit with a missing ancestor must not be anchored");
         assert!(format!("{err}").contains("incomplete"), "{err}");
         let anchored = ref_exists_at(&mirror, &refname::wip_ref("job", &wip).unwrap()).unwrap();
+        assert!(!anchored, "no ref may anchor the debris");
+    }
+
+    /// `retain_borrowed` anchors a sha a sibling already retained, and
+    /// presence alone does not prove that: the debris of an import that
+    /// failed verification is present too, with an ancestor missing.
+    /// Borrowing it must fail rather than anchor a history the mirror
+    /// cannot walk.
+    #[test]
+    fn retain_borrowed_refuses_a_present_commit_whose_history_is_incomplete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-q", "-b", "main"]).unwrap();
+        commit(&work, "c1");
+        let upstream = tmp.path().join("upstream.git");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                work.to_str().unwrap(),
+                upstream.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let repo_dir = tmp.path().join("pool").join("r");
+        ensure_pool_mirror(&repo_dir, upstream.to_str().unwrap(), "main").unwrap();
+        let mirror = source_repo(&repo_dir);
+        commit(&work, "c2");
+        commit(&work, "c3");
+        run_git(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]).unwrap();
+        let source = tmp.path().join("source");
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                &format!("file://{}", upstream.display()),
+                source.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let wip = commit(&source, "wip");
+        fetch_sha_into(&mirror, source.to_str().unwrap(), &wip).unwrap();
+
+        let got = retain_borrowed(&repo_dir, "dependent", &wip);
+        assert!(got.is_err(), "debris must not be borrowed: {got:?}");
+        let anchored =
+            ref_exists_at(&mirror, &refname::wip_ref("dependent", &wip).unwrap()).unwrap();
         assert!(!anchored, "no ref may anchor the debris");
     }
 }
