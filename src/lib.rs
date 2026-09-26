@@ -1055,6 +1055,28 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
         )),
     }
 
+    // A full object id can go on a `want` line, so ask origin for it
+    // directly: that reaches a commit origin serves only through a ref
+    // outside its branches and tags (a pull-request head, say), which the
+    // sweep below cannot. A refusal (servers need not allow fetching by id)
+    // or any other failure falls through to the sweep, which decides.
+    if is_full_object_id(refspec) {
+        match fetch_sha_into(dir, "origin", refspec) {
+            Ok(()) => {
+                if let Ok(sha) = canonicalize_commit(dir, refspec) {
+                    return Ok(sha);
+                }
+                tried.push(format!(
+                    "fetched {refspec} from origin by id (no commit landed)"
+                ));
+            }
+            Err(e) => tried.push(format!(
+                "fetched {refspec} from origin by id (failed: {})",
+                stderr_summary(&e.to_string())
+            )),
+        }
+    }
+
     // Step 3: sweep origin's branches and tags into the local object store
     // and canonicalize once more. An abbreviated commit id lands here every
     // time: step 2 asked origin for a *ref* by that name, which an
@@ -2008,11 +2030,15 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
                 error = %e,
                 "origin ref sweep failed"
             );
-            tried.push(format!(
-                "swept origin's branches and tags (failed: {})",
-                stderr_summary(&e.to_string())
-            ));
-            0
+            // A sweep that failed established nothing about whether the
+            // commit exists, so this is retryable, not `UnresolvableRef`.
+            return Err(CloneError::Other(io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot resolve {input:?}: sweeping origin's branches and tags failed, \
+                     so its absence is not established (retryable): {e}"
+                ),
+            )));
         }
     };
 
@@ -2233,7 +2259,7 @@ fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
 /// Every branch and tag refname `origin` advertises, via
 /// `git ls-remote --refs --heads --tags origin` (a pure read that writes
 /// nothing locally). An unconfigured origin yields an empty list, matching
-/// [`ls_remote_first_match`]'s no-origin handling: a template with no
+/// [`ls_remote_lookup`]'s no-origin handling: a template with no
 /// upstream can still serve commits its own object store already holds.
 /// An origin that is configured but cannot be asked is an error — an
 /// empty list would read as "origin has nothing", which it has not said.
@@ -2278,11 +2304,13 @@ fn ls_remote_all_refnames(template: &Path) -> io::Result<Vec<String>> {
 ///
 /// # Refname-vs-tag precedence
 ///
-/// We query `refs/heads/<input>` first, falling back to a bare
-/// `<input>` query. This is the typical caller intent for
-/// `target_branch`-style inputs: a branch named `v1.0` beats a tag
-/// named `v1.0` when both exist. The bare-`<input>` fallback catches
-/// tags, fully-qualified refnames, and `HEAD`.
+/// Only a ref named exactly by `input` counts: `refs/heads/<input>`, then
+/// `refs/tags/<input>`, then `input` itself when it is a fully-qualified
+/// refname or `HEAD`. A ref that merely ends in `input` — which
+/// `ls-remote`'s tail matching also lists — is ignored, so `foo` never
+/// resolves to `team/foo`. Branch before tag is the typical caller intent
+/// for `target_branch`-style inputs: a branch named `v1.0` beats a tag
+/// named `v1.0` when both exist.
 ///
 /// # Annotated tag handling
 ///
@@ -2294,57 +2322,32 @@ fn ls_remote_all_refnames(template: &Path) -> io::Result<Vec<String>> {
 /// report only the commit sha (no `^{}` entry), so the same logic
 /// works uniformly.
 fn ls_remote_lookup(template: &Path, input: &str) -> io::Result<Option<String>> {
-    // First try `refs/heads/<input>`. If that matches, we're done — a
-    // branch with this name exists, prefer it over a same-name tag.
-    let heads_pattern = format!("refs/heads/{input}");
-    if let Some(sha) = ls_remote_first_match(template, &heads_pattern)? {
-        return Ok(Some(sha));
-    }
-
-    // Fall back to a bare query: matches tags, fully-qualified
-    // refnames, and HEAD. Also request `<input>^{}` so annotated tags
-    // are resolved to the commit they point at, not the tag object.
+    // `ls-remote`'s patterns match the *tail* of a refname, so `foo` also
+    // lists `refs/heads/team/foo` and `refs/pull/1/foo`. Ask once for
+    // `<input>` and `<input>^{}` (the peeled line of an annotated tag), then
+    // keep only a line whose name is exactly one this input can name.
     let deref_pattern = format!("{input}^{{}}");
-    ls_remote_best_match(template, input, &deref_pattern)
-}
-
-/// Run `git ls-remote --exit-code origin <pattern>` and return the
-/// first matching sha, or `Ok(None)` if no refs matched. Errors when
-/// origin is unreachable or unconfigured are mapped to `Ok(None)` so
-/// the caller can fall through to the sha-direct path.
-fn ls_remote_first_match(template: &Path, pattern: &str) -> io::Result<Option<String>> {
-    let (status, stdout) = run_ls_remote(template, &[pattern])?;
-    match status {
-        LsRemoteStatus::Match => Ok(parse_first_ls_remote_sha(&stdout)),
-        LsRemoteStatus::NoMatch | LsRemoteStatus::NoOrigin => Ok(None),
+    let (status, stdout) = run_ls_remote(template, &[input, &deref_pattern])?;
+    if !matches!(status, LsRemoteStatus::Match) {
+        return Ok(None);
     }
-}
-
-/// Run `git ls-remote --exit-code origin <input> <deref_pattern>` and
-/// pick the best match: prefer the dereferenced (`^{}`) entry if
-/// present (annotated tags), otherwise the bare match. Same no-origin
-/// handling as [`ls_remote_first_match`].
-fn ls_remote_best_match(
-    template: &Path,
-    input: &str,
-    deref_pattern: &str,
-) -> io::Result<Option<String>> {
-    let (status, stdout) = run_ls_remote(template, &[input, deref_pattern])?;
-    match status {
-        LsRemoteStatus::Match => {
-            // Prefer the `^{}` line (commit sha for annotated tags).
-            // Otherwise fall back to the first matching line.
-            for line in stdout.lines() {
-                if let Some((sha, refname)) = parse_ls_remote_line(line) {
-                    if refname.ends_with("^{}") {
-                        return Ok(Some(sha));
-                    }
-                }
-            }
-            Ok(parse_first_ls_remote_sha(&stdout))
-        }
-        LsRemoteStatus::NoMatch | LsRemoteStatus::NoOrigin => Ok(None),
+    let advertised: Vec<(String, String)> =
+        stdout.lines().filter_map(parse_ls_remote_line).collect();
+    let mut candidates = vec![
+        format!("refs/heads/{input}"),
+        format!("refs/tags/{input}^{{}}"),
+        format!("refs/tags/{input}"),
+    ];
+    if input.starts_with("refs/") || input == "HEAD" {
+        candidates.push(deref_pattern.clone());
+        candidates.push(input.to_string());
     }
+    Ok(candidates.iter().find_map(|name| {
+        advertised
+            .iter()
+            .find(|(_, refname)| refname == name)
+            .map(|(sha, _)| sha.clone())
+    }))
 }
 
 /// Whether `dir` has an `origin` remote, by `git config --get
@@ -2457,15 +2460,6 @@ fn run_ls_remote(template: &Path, patterns: &[&str]) -> io::Result<(LsRemoteStat
             template.display()
         ))),
     }
-}
-
-/// Parse the first `<sha>\t<refname>` line of ls-remote output and
-/// return the sha. Returns `None` if no line parses (caller-decided
-/// what that means).
-fn parse_first_ls_remote_sha(stdout: &str) -> Option<String> {
-    stdout
-        .lines()
-        .find_map(|line| parse_ls_remote_line(line).map(|(sha, _)| sha))
 }
 
 /// Parse one `<sha>\t<refname>` line. Returns `None` for blank /

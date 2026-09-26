@@ -1006,3 +1006,48 @@ fn resolving_an_abbreviated_sha_moves_no_ref_in_the_mirror() {
         "the sweep must land objects without moving any ref"
     );
 }
+
+/// Put a new commit on `bare` at `refname` only, leaving `master` where it
+/// was. Returns the commit's sha.
+fn commit_only_at(bare: &Path, parent_sha: &str, refname: &str, contents: &str) -> String {
+    let sha = advance_bare_one_commit(bare, parent_sha, contents);
+    run_git(bare, &["update-ref", refname, &sha]);
+    run_git(bare, &["update-ref", "refs/heads/master", parent_sha]);
+    sha
+}
+
+/// A name resolves to the ref with exactly that name, never to one that
+/// merely ends in it. Origin has `team/foo` but no `foo`, so `foo` names
+/// nothing — `git ls-remote` would tail-match `refs/heads/team/foo`, and
+/// taking that match would hand back another branch's commit.
+#[test]
+fn a_name_does_not_resolve_to_a_ref_that_only_ends_in_it() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    commit_only_at(&bare, &sha_a, "refs/heads/team/foo", "team foo\n");
+
+    let err = pool.resolve("foo").expect_err("no ref is named foo");
+    assert!(
+        matches!(err, clone_pool::CloneError::UnresolvableRef { .. }),
+        "{err:?}"
+    );
+    let alloc = pool.allocate(&tmp.path().join("clone"), "foo");
+    assert!(alloc.is_err(), "allocate must not land on team/foo either");
+}
+
+/// A full sha origin serves only through a ref outside its branches and
+/// tags — a pull-request head, say — still resolves: a full object id can
+/// be fetched directly, so `resolve` asks for it before sweeping.
+#[test]
+fn a_full_sha_reachable_only_from_a_non_branch_ref_resolves() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    let sha_pr = commit_only_at(&bare, &sha_a, "refs/pull/1/head", "pr\n");
+
+    let got = pool.resolve(&sha_pr).unwrap();
+    assert_eq!(got.as_str(), sha_pr);
+}
