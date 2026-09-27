@@ -4697,8 +4697,7 @@ impl Pool {
     }
 
     /// Remove recycled slots in every initialized repo in the pool. Other
-    /// per-repo state (template, anchor, retain repo, allocation records)
-    /// is preserved.
+    /// per-repo state (mirror, anchor, allocation records) is preserved.
     pub fn clean_all(&self) -> Result<(), CloneError> {
         for repo in self.repos()? {
             repo.clean()?;
@@ -5168,7 +5167,7 @@ impl RepoPool {
     }
 
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
-    /// recycled slots, then the retain repo, then a fresh mirror clone.
+    /// recycled slots, then a fresh clone of the mirror.
     ///
     /// A `base_commit` shaped like an *abbreviated* sha is checked against
     /// origin first, since a branch origin advertises under that name takes
@@ -5279,13 +5278,13 @@ impl RepoPool {
     }
 
     /// Stage a retained commit into an existing clone by fetching it
-    /// directly from this pool's retain repo.
+    /// directly from this pool's mirror.
     ///
     /// Use when a caller (e.g. council driving a rebase iteration)
     /// holds a working clone that was allocated at the new merge
     /// target but also needs an *earlier in-flight* artifact — a
-    /// commit that lives only in the retain repo because it has not
-    /// yet been merged to the bare upstream. Without this call the
+    /// commit that lives only in the pool because it has not yet been
+    /// merged to the bare upstream. Without this call the
     /// working clone's object DB cannot reach that artifact, so
     /// operations naming it (`git cherry-pick`, `git show`, `git diff`)
     /// fail even though the SHA is correct.
@@ -5298,8 +5297,8 @@ impl RepoPool {
     ///
     /// Returns:
     /// - `Ok(true)` — the commit is now reachable in the clone.
-    /// - `Ok(false)` — the retain repo does not have the commit (or
-    ///   the retain repo does not exist). Treat as a precondition
+    /// - `Ok(false)` — the pool does not have the commit (or has not
+    ///   been initialized). Treat as a precondition
     ///   violation: the commit should have been [`Self::retain_commits`]'d
     ///   before this call. Not retryable in the same sense as a
     ///   transport error — re-fetching cannot conjure the object.
@@ -5323,10 +5322,10 @@ impl RepoPool {
             .map_err(CloneError::from)
     }
 
-    /// Returns `Ok(true)` iff the pool's retain repo holds the object
-    /// for `commit`. Pure read; takes no locks; creates no refs;
-    /// mutates nothing. Returns `Ok(false)` if the retain repo does
-    /// not exist (no commit has ever been retained for this pool).
+    /// Returns `Ok(true)` iff the pool's mirror holds the object for
+    /// `commit` — a retained commit, or any other commit the mirror has
+    /// landed. Pure read; takes no locks; creates no refs; mutates
+    /// nothing. Returns `Ok(false)` if the pool has not been initialized.
     ///
     /// Use when a caller needs to test retain reachability without
     /// performing the side-effectful fetch [`Self::stage_retained_commit`]
@@ -5373,7 +5372,7 @@ impl RepoPool {
 
     /// GitHub-style pre-merge check: snapshot upstream's current SHA for
     /// `target_branch` and report whether `sha` would land as a fast-
-    /// forward. `sha` must be reachable from the retain repo (typically
+    /// forward. `sha` must be held by the pool's mirror (typically
     /// because [`Self::retain_commits`] was previously called for it).
     ///
     /// The result is advisory only — upstream may move between this call
@@ -5383,7 +5382,7 @@ impl RepoPool {
     /// result as the push's `expected_target_at` argument.
     ///
     /// **Concurrency.** This temporarily fetches the upstream tip's
-    /// objects into the retain repo to run an ancestry check. It does
+    /// objects into the mirror to run an ancestry check. It does
     /// *not* take the retain lock — that lock guards structural ref
     /// mutation ([`Self::retain_commits`] / [`Self::drop_retained`]) and
     /// must never be held across the network fetch this performs. The
@@ -5437,10 +5436,9 @@ impl RepoPool {
     /// stale lease, returns [`PushOutcome::LeaseStale`] with the current
     /// upstream SHA so the caller can re-preflight and retry.
     ///
-    /// Pushes directly from the retain repo to the template's `origin`
-    /// remote — no working clone is allocated and the template itself is
-    /// not mutated. It reads (does not structurally mutate) the retain
-    /// repo and so does not take the retain lock; reading concurrently
+    /// Pushes directly from the mirror to its `origin` remote — no
+    /// working clone is allocated. It reads (does not structurally mutate)
+    /// the mirror and so does not take the retain lock; reading concurrently
     /// with a retain write is safe via git's object database, and the
     /// network push must never run under a held lock.
     ///
@@ -5625,14 +5623,14 @@ impl RepoPool {
     /// Callers can treat that as success.
     ///
     /// **Error contract.** Returns `Err(CloneError::Other)` only for
-    /// preconditions (`sha` not present in the retain repo, retain
-    /// repo missing) and unrecoverable I/O. All git-side outcomes —
+    /// preconditions (`sha` not present in the mirror, mirror missing)
+    /// and unrecoverable I/O. All git-side outcomes —
     /// success, idempotent re-push, lost race, and transport/auth/
     /// server-side errors — are returned as `Ok(RemotePushOutcome)`.
     ///
     /// **Concurrency.** Reads (does not structurally mutate) the
-    /// retain repo, so does not take the retain lock; the network
-    /// push must never run under a held lock anyway.
+    /// mirror, so does not take the retain lock; the network push must
+    /// never run under a held lock anyway.
     pub fn push_retained_branch_to_remote(
         &self,
         sha: &Sha,
@@ -5676,13 +5674,13 @@ impl RepoPool {
     /// method, auth-vs-network is not parsed out of stderr.
     ///
     /// **Error contract.** Returns `Err(CloneError::Other)` only for
-    /// preconditions (`sha` not present in the retain repo, retain
-    /// repo missing) and unrecoverable I/O. All git-side outcomes are
+    /// preconditions (`sha` not present in the mirror, mirror missing)
+    /// and unrecoverable I/O. All git-side outcomes are
     /// returned as `Ok(RemotePushOutcome)`.
     ///
     /// **Concurrency.** Reads (does not structurally mutate) the
-    /// retain repo, so does not take the retain lock; the network
-    /// push must never run under a held lock anyway.
+    /// mirror, so does not take the retain lock; the network push must
+    /// never run under a held lock anyway.
     pub fn force_push_retained_branch_to_remote(
         &self,
         sha: &Sha,
@@ -5854,8 +5852,8 @@ impl RepoPool {
     /// ref points at an existing upstream commit (the base tip), so no new
     /// objects are transferred — only a ref is written.
     ///
-    /// **Concurrency.** Reads/writes the template's object DB to stage the
-    /// base tip; does not take the retain lock (the retain repo is not
+    /// **Concurrency.** Reads/writes the mirror's object DB to stage the
+    /// base tip; does not take the retain lock (no retain ref is
     /// involved). The network push must never run under a held lock, and
     /// none is taken here.
     pub fn ensure_upstream_branch(
@@ -5941,8 +5939,8 @@ impl RepoPool {
         reclaim_orphans_in(&self.root, scope)
     }
 
-    /// Remove this repo's recycled slots. Template, anchor, retain repo,
-    /// and allocation records are preserved.
+    /// Remove this repo's recycled slots. The mirror, anchor, and
+    /// allocation records are preserved.
     pub fn clean(&self) -> Result<(), CloneError> {
         clean_clones(&self.root).map_err(CloneError::from)
     }
@@ -6033,7 +6031,7 @@ impl AllocatedClone {
     /// release + re-allocate round-trip.
     ///
     /// Unlike [`Self::reset_to`], this takes the pool lock, fetches
-    /// `commit` from the template (then the retain repo) if the clone
+    /// `commit` from the mirror if the clone
     /// doesn't already have it, verifies the pool anchor, and strips any
     /// `refs/retained/**` so the clone starts as clean as a fresh
     /// allocation. It is the in-place equivalent of
@@ -6093,7 +6091,7 @@ impl AllocatedClone {
         run_git(&self.path, &["fetch", remote, refspec]).map_err(CloneError::from)
     }
 
-    /// Fetch `commit` from this clone's pool's retain repo into this
+    /// Fetch `commit` from this clone's pool's mirror into this
     /// clone's object database. See
     /// [`RepoPool::stage_retained_commit`] for the full contract,
     /// return-value semantics, and concurrency notes.

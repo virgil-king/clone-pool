@@ -199,8 +199,8 @@ Other surface highlights:
 - `RepoPool::retain_commits(clone, namespace, &shas)` /
   `RepoPool::drop_retained(namespace)` — preserve in-progress commits
   across `release`. `retain_commits` requires an `AllocatedClone`
-  handle (the source of the objects); the bare retain repo
-  cross-references retained refs by `<namespace>/<sha>`.
+  handle (the source of the objects); the retained refs live in the
+  mirror under the encoded namespace (see *Retained refs accumulate* below).
 - `RepoPool::preflight_push_retained(sha, target_branch)` /
   `RepoPool::push_retained_to_upstream(sha, target_branch, expected_target_at)`
   — GitHub-style pre-merge check + atomic apply. Preflight snapshots
