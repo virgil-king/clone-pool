@@ -1225,7 +1225,8 @@ fn list_refs(dir: &Path, format: &str, prefix: &str) -> io::Result<Vec<String>> 
 /// against `sha` rather than walking any ref's history, so its cost is
 /// proportional to the number of refs under `prefix` — not to the number of
 /// commits any of them reach. Use it only for a namespace that stays
-/// bounded (e.g. [`refname::WIP_PREFIX`], sized by live jobs); a namespace
+/// kept small (e.g. [`refname::WIP_PREFIX`], which holds only what callers
+/// have retained and not yet dropped); a namespace
 /// that grows without bound (e.g. [`refname::MERGED_PREFIX`], which never
 /// prunes) needs the exact-name lookup [`ref_exists_at`] instead. `prefix`
 /// is matched by `for-each-ref` as a literal ref-path prefix (a trailing
@@ -5104,7 +5105,11 @@ impl RepoPool {
     /// must not grow with how much has ever been merged. The WIP check
     /// still lists every ref under [`refname::WIP_PREFIX`] ([`ref_exists_for`]):
     /// `sha`'s namespace isn't known here, and that namespace scan is
-    /// bounded by the pool's live jobs rather than by history.
+    /// small only as long as callers drop each namespace at teardown: it
+    /// grows with retained-but-undropped work, not with history, and nothing
+    /// enforces a bound. That scan is kept deliberately over a per-sha index
+    /// of which namespaces hold what, which would add a structure to keep
+    /// consistent for a cost callers control.
     ///
     /// # Errors
     ///
