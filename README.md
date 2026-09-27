@@ -60,7 +60,7 @@ under its own umbrella directory `<pool>/<name>/`:
     │                      #   refs/retained/merged/** (durable ledger)
     ├── clones/            # recycled slots, numbered 0, 1, 2, ...
     ├── allocated/         # JSON record per live allocation
-    ├── read-<digest>/     # detached read-view worktrees, one per (owner, branch)
+    ├── tip-<branch>/      # read-only tip worktrees (`tip_worktree`), one per branch
     ├── anchor             # commit every released clone must contain
     ├── lock               # flock target for serializing allocate/release/clean
     └── retained.lock      # flock target for serializing retain-namespace operations
@@ -69,15 +69,12 @@ under its own umbrella directory `<pool>/<name>/`:
 Two locks. `lock` serializes the clone-slot directory
 moves, which git ref transactions cannot express. `retained.lock`
 serializes operations on retain namespaces — `retain_commits`,
-`retain_borrowed`, `drop_retained`, and a read view's lease — because
-some of them read a namespace's refs and then write based on what they
-read: a drop lists a namespace and deletes that list, and a read view
-swaps its old lease for a new one. Git's per-ref transactions keep each
-write atomic but cannot stop a ref added between the read and the write.
-The merged ledger takes neither lock: its entries are named by their own
-sha, written once, and never dropped. The locks nest in one place —
-pruning read views takes `retained.lock` while holding `lock` — and
-always in that order, so they cannot deadlock.
+`retain_borrowed` and `drop_retained` — because a drop lists a
+namespace's refs and then deletes that list, and git's per-ref
+transactions keep each write atomic but cannot stop a ref added between
+the read and the write. The merged ledger takes neither lock: its
+entries are named by their own sha, written once, and never dropped. No
+code holds one lock while taking the other, so they cannot deadlock.
 
 Allocating a clone moves a slot from `clones/` to your destination path
 (or fresh-clones from the mirror if no slots are free) and checks out
@@ -90,7 +87,7 @@ uncommitted changes.
 
 Pool-level names (the `<name>` directory) carry no naming convention —
 any identifier works. Internal subdirectories (`pool.git/`, `clones/`,
-`allocated/`, `read-<digest>/`) and files (`anchor`, `lock`,
+`allocated/`, `tip-<branch>/`) and files (`anchor`, `lock`,
 `retained.lock`) are
 fixed-named; the umbrella keeps them from colliding with sibling repos.
 
@@ -109,12 +106,8 @@ surface (see rustdoc for contracts):
 - `retain_borrowed(namespace, sha)` — anchor an already-retained sha under a
   new namespace, so a dependent job holds its own ref on a base a sibling
   produced and survives the producer's teardown drop.
-- `read_worktree(branch, owner_key)` — build/refresh a detached read-view
-  worktree off the mirror, anchoring the commit it checks out with its own
-  retained ref; `remove_read_view` / `prune_read_views` release one (and
-  its ref) and reclaim stale ones.
 - `reachable(sha)` — classify a sha as durably held (a ref points directly
-  at it) vs not, so a reader can tell recorded work from a permanent miss.
+  at it) vs not, so a caller can tell recorded work from a permanent miss.
 
 ## Quickstart
 
@@ -327,7 +320,7 @@ for the full lifecycle.
 Run that `gc` only while the pool is quiescent — no clone-pool call of
 any kind in flight against it. Several operations land objects in the
 mirror before a ref anchors them (retaining, recording a merge,
-resolving an unseen sha, opening a read view, allocating), and a
+resolving an unseen sha, allocating), and a
 `--prune=now` that runs between those two steps can delete an object a
 ref is about to name. clone-pool does not coordinate with an external
 `gc`, so quiescence is the caller's to establish. Because recycled slots
@@ -335,16 +328,6 @@ hardlink objects out of the
 mirror, a `gc --prune=now` reclaims only what no live slot still
 references — expect it to free less than the mirror's on-disk growth
 would suggest while slots are in use.
-
-`RepoPool::read_worktree` writes into that same `refs/retained/wip/`
-namespace too, under a `readview/<digest>` prefix scoped to one
-`(owner_key, branch)` view, to keep its own checkout alive — an open
-read view an operator forgets about pins objects the same way a forgotten
-`retain_commits` namespace does. The `readview` namespace is reserved for
-these leases: `retain_commits`, `retain_borrowed`, `drop_retained` and
-`retain_reachable_in_namespace` refuse any namespace inside it, so only
-`RepoPool::remove_read_view` and `RepoPool::prune_read_views` reclaim
-them.
 
 See `src/lib.rs` for the full API and tests.
 

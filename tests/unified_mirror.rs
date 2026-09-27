@@ -1,13 +1,10 @@
-//! Phase-1 gate (milestone M1): prove the **unified-mirror mechanism**.
+//! The **unified mirror**: one non-shallow mirror per repo holds the
+//! branch tips, retained WIP artifacts that never reached origin, and the
+//! `refs/retained/merged/<sha>` ledger, so a clone can be allocated at any
+//! of them, and a sha the pool does not hold is classified `NotHeld`
+//! rather than surfacing as a raw `bad object`.
 //!
-//! A single read worktree off the non-shallow unified mirror can
-//! `git show` every class of commit a curia session emits — the branch
-//! tip, a retained WIP artifact that never reached origin, and a
-//! `refs/retained/merged/<sha>` ledger entry — with no advance knowledge
-//! of which sha, and a sha the pool does not hold is classified
-//! `NotHeld` rather than surfacing as a raw `bad object`.
-//!
-//! These tests exercise the `init` / `record_merged` / `read_worktree` /
+//! These tests exercise the `init` / `record_merged` / retain-namespace /
 //! `reachable` surface.
 
 mod common;
@@ -65,10 +62,11 @@ fn upstream_with_main() -> (
     (tmp, upstream, work, Sha::new(tip))
 }
 
-/// M1 — the core gate: one read worktree off the unified mirror shows the
-/// tip, a retained WIP artifact, and a merged-ledger sha.
+/// The core gate: a clone can be allocated at the branch tip, at a
+/// retained WIP artifact that never reached origin, and at a merged-ledger
+/// sha, all served from the one mirror.
 #[test]
-fn read_worktree_shows_tip_retained_and_merged() {
+fn a_clone_can_be_allocated_at_the_tip_a_retained_artifact_and_a_merged_sha() {
     let (_tmp, upstream, work, main_tip) = upstream_with_main();
     let pool_dir = upstream.parent().unwrap().join("pool");
     let pool = Pool::open(&pool_dir);
@@ -115,19 +113,21 @@ fn read_worktree_shows_tip_retained_and_merged() {
         "merged ledger ref points at the sha"
     );
 
-    // 3) The read view — one worktree, all three classes show.
-    let view = repo
-        .read_worktree("main", "alpha-proj/inst-1")
-        .expect("read_worktree off mirror");
-    assert!(can_show(&view, &main_tip), "read view shows the branch tip");
-    assert!(
-        can_show(&view, &wip_sha),
-        "read view shows the retained WIP artifact"
-    );
-    assert!(
-        can_show(&view, &merged_sha),
-        "read view shows the merged-ledger sha"
-    );
+    // 3) A clone at each class of commit, served from the mirror.
+    for (name, sha) in [
+        ("tip", &main_tip),
+        ("wip", &wip_sha),
+        ("merged", &merged_sha),
+    ] {
+        let dest = pool_dir.join(format!("alpha-at-{name}"));
+        repo.allocate(&dest, sha.as_str())
+            .unwrap_or_else(|e| panic!("allocate at the {name} sha: {e}"));
+        assert_eq!(
+            git(&dest, &["rev-parse", "HEAD"]),
+            sha.as_str(),
+            "a clone allocated at the {name} sha checks it out"
+        );
+    }
 
     // 4) Typed reachability gate (G10).
     assert_eq!(repo.reachable(&wip_sha).unwrap(), Reachable::Held);
@@ -139,7 +139,7 @@ fn read_worktree_shows_tip_retained_and_merged() {
         "a sha the pool does not hold is NotHeld, not a transport error"
     );
     assert!(
-        !can_show(&view, &absent),
+        !can_show(&mirror, &absent),
         "absent sha genuinely not showable"
     );
 }
@@ -189,9 +189,10 @@ fn merged_ledger_is_idempotent_and_survives_namespace_drop() {
     );
     assert_eq!(repo.reachable(&merged_sha).unwrap(), Reachable::Held);
 
-    // And the read view still shows the merged sha after teardown.
-    let view = repo.read_worktree("main", "alpha-proj/inst-1").unwrap();
-    assert!(can_show(&view, &merged_sha));
+    // And a clone can still be allocated at the merged sha after teardown.
+    let dest = pool_dir.join("alpha-at-merged");
+    repo.allocate(&dest, merged_sha.as_str()).unwrap();
+    assert_eq!(git(&dest, &["rev-parse", "HEAD"]), merged_sha.as_str());
 }
 
 /// record_merged fails loudly (not a dangling ref) when the sha is
@@ -279,34 +280,6 @@ fn retain_borrowed_anchors_base_across_producer_teardown() {
     assert!(!repo.retain_borrowed("alpha-proj/pr-2", &absent).unwrap());
 }
 
-/// G7 — a read view for a branch with no resolvable upstream tip still
-/// materializes (falling back to the mirror's last-known ref) so the
-/// manager keeps its by-sha reads of durably-held shas.
-#[test]
-fn read_worktree_is_nonfatal_on_unresolvable_branch() {
-    let (_tmp, upstream, work, main_tip) = upstream_with_main();
-    let pool_dir = upstream.parent().unwrap().join("pool");
-    let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
-
-    // Record a merged sha so there is durably-held work to read.
-    std::fs::write(work.join("file1"), "1\n").unwrap();
-    let merged_sha = Sha::new(common::add_and_commit(&work, "merged"));
-    git(&work, &["push", "origin", "main"]);
-    repo.record_merged(&merged_sha).unwrap();
-
-    // A branch that never existed upstream: resolve fails, but the view
-    // is still built at a fallback and can show held shas by sha.
-    let view = repo
-        .read_worktree("topic/long-gone", "alpha-proj/inst-2")
-        .expect("read_worktree must not fail on an unresolvable branch tip");
-    assert!(
-        can_show(&view, &merged_sha),
-        "by-sha read works despite missing branch"
-    );
-    assert!(can_show(&view, &main_tip));
-}
-
 /// Finding 1 — `reachable()` reflects durable *ref-reachability*, not bare
 /// object presence. A retained WIP artifact reads `Held` while a namespace
 /// anchors it, and `NotHeld` once the last ref is dropped — even though the
@@ -352,50 +325,6 @@ fn reachable_tracks_ref_anchoring_not_object_presence() {
         Reachable::NotHeld,
         "a sha anchored by no ref is NotHeld even when its loose object lingers \
          (object_still_present={object_still_present})"
-    );
-}
-
-/// Finding 2 — read views have an explicit release and crash reclamation so
-/// they don't grow unbounded. `remove_read_view` deregisters and deletes one
-/// owner's checkout (idempotently); `prune_read_views` clears a stale
-/// registration whose directory vanished out-of-band.
-#[test]
-fn read_views_can_be_released_and_pruned() {
-    let (_tmp, upstream, _work, _main_tip) = upstream_with_main();
-    let pool_dir = upstream.parent().unwrap().join("pool");
-    let repo = Pool::open(&pool_dir).repo("alpha");
-    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
-    let mirror = repo.source_path();
-    let registered = |wt: &Path| {
-        String::from_utf8(git(&mirror, &["worktree", "list"]).into_bytes())
-            .unwrap()
-            .contains(wt.to_str().unwrap())
-    };
-
-    // Create a read view and confirm it is a registered worktree.
-    let view = repo.read_worktree("main", "alpha-proj/inst-1").unwrap();
-    assert!(view.is_dir(), "read view materialized");
-    assert!(registered(&view), "view is a registered worktree");
-
-    // Explicit release deletes the checkout and deregisters it...
-    repo.remove_read_view("main", "alpha-proj/inst-1").unwrap();
-    assert!(!view.exists(), "remove_read_view deleted the checkout");
-    assert!(!registered(&view), "remove_read_view deregistered it");
-    // ...and is idempotent.
-    repo.remove_read_view("main", "alpha-proj/inst-1").unwrap();
-
-    // Crash reclamation: a view whose directory vanishes out-of-band leaves a
-    // stale registration that prune_read_views clears.
-    let view2 = repo.read_worktree("main", "alpha-proj/inst-2").unwrap();
-    std::fs::remove_dir_all(&view2).unwrap();
-    assert!(
-        registered(&view2),
-        "stale registration lingers after a manual delete"
-    );
-    repo.prune_read_views().unwrap();
-    assert!(
-        !registered(&view2),
-        "prune_read_views cleared the stale registration"
     );
 }
 
@@ -798,212 +727,6 @@ fn retain_commits_is_a_no_op_for_an_undeepenable_source_when_already_retained() 
     );
 }
 
-/// A read view's checkout is anchored by its own retaining ref, not
-/// merely by the fact that some worktree happens to have it checked out.
-///
-/// A checked-out commit already survives a *local* `git gc` on the same
-/// mirror the view is linked to — git treats every linked worktree's HEAD
-/// as a GC root on its own, with or without an application-level ref. So
-/// that specific property (`git show` inside the still-open view, after a
-/// local gc) cannot distinguish this fix from its absence, and is not
-/// used as the oracle here. What a worktree's local HEAD file does *not*
-/// do is get advertised to a fetcher: `upload-pack` walks `refs/*`, never
-/// `.git/worktrees/*/HEAD`, so an object reachable only through a
-/// worktree checkout is invisible to anything that clones or fetches the
-/// mirror. That is genuinely different before and after this fix, and is
-/// what this test proves: opening a view on a commit with no other
-/// retaining ref must make that commit part of `refs/retained/wip/**`, so
-/// a clone of the mirror actually receives it and `reachable()` reports
-/// it `Held`.
-#[test]
-fn a_read_view_checkout_is_anchored_by_its_own_ref_not_by_worktree_state() {
-    let (_tmp_up, upstream, _work, main_tip) = upstream_with_main();
-    let up = upstream.to_str().unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = Pool::open(tmp.path()).repo("r");
-    repo.init(up, Some("main")).unwrap();
-
-    // A commit with no branch ref anywhere — retained transiently by a
-    // producer namespace so it lands in the mirror, exactly the
-    // AskManager-yield shape (a WIP artifact only the pool has ever seen).
-    let slot = tmp.path().join("slot");
-    let clone = repo.allocate(&slot, main_tip.as_str()).unwrap();
-    std::fs::write(slot.join("wip.txt"), "wip\n").unwrap();
-    let wip = Sha::new(common::add_and_commit(&slot, "wip: no branch anywhere"));
-    repo.retain_commits(&clone, "producer", std::slice::from_ref(&wip))
-        .unwrap();
-
-    // Open a read view checked out directly at the wip sha: read_worktree
-    // resolves an already-present raw sha as a commit-ish, the same as it
-    // would resolve any branch name.
-    let view = repo.read_worktree(wip.as_str(), "mgr").unwrap();
-    assert!(can_show(&view, &wip), "view is checked out at wip");
-
-    // The producer's own retention goes away; only the view's lease is
-    // left protecting wip.
-    repo.drop_retained("producer").unwrap();
-    assert_eq!(
-        repo.reachable(&wip).unwrap(),
-        Reachable::Held,
-        "the view's own lease keeps reachable() reporting wip as held, \
-         with no producer namespace left to explain it"
-    );
-
-    // A fresh replica of the mirror only ever receives what an advertised
-    // ref reaches. `--mirror` (rather than a plain `--bare` clone, whose
-    // default refspec is only `refs/heads/*` and so would prove nothing
-    // about custom namespaces either way) copies every ref namespace, so
-    // this isolates exactly the property under test: is `wip` reachable
-    // from *any* ref the mirror advertises. `file://` additionally forces
-    // real protocol negotiation instead of the same-filesystem
-    // object-directory copy a plain local path clone would take, which
-    // would trivially "transfer" everything regardless of reachability.
-    let mirror = repo.source_path();
-    let replica = tmp.path().join("replica.git");
-    let clone_out = Command::new("git")
-        .args([
-            "clone",
-            "-q",
-            "--mirror",
-            &format!("file://{}", mirror.display()),
-        ])
-        .arg(&replica)
-        .output()
-        .unwrap();
-    assert!(clone_out.status.success(), "{clone_out:?}");
-    let has_wip = Command::new("git")
-        .args(["cat-file", "-e", wip.as_str()])
-        .current_dir(&replica)
-        .output()
-        .unwrap()
-        .status
-        .success();
-    assert!(
-        has_wip,
-        "wip must be present in a fresh clone of the mirror: the view's \
-         lease is a real, advertised ref, not just the view's own \
-         worktree checkout"
-    );
-
-    // And the view itself, of course, still reads it.
-    assert!(can_show(&view, &wip));
-}
-
-/// A read view's lease survives an unrelated namespace tearing down and a
-/// subsequent mirror GC: the end-to-end contract the view is supposed to
-/// uphold, exercised the way a caller would actually hit it. (The GC step
-/// does not by itself distinguish this fix from its absence — see
-/// [`a_read_view_checkout_is_anchored_by_its_own_ref_not_by_worktree_state`]
-/// for the assertion that does.)
-#[test]
-fn an_open_read_view_keeps_its_checkout_alive_through_gc() {
-    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
-    let up = upstream.to_str().unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = Pool::open(tmp.path()).repo("r");
-    let base = repo.init(up, Some("main")).unwrap();
-
-    // An unrelated namespace also happens to retain the same commit the
-    // view will check out; its teardown must not matter to the view.
-    repo.retain_borrowed("producer", &base).unwrap();
-    let view = repo.read_worktree("main", "mgr").unwrap();
-
-    // The producer tears down; only the view's own lease should keep the
-    // commit alive.
-    repo.drop_retained("producer").unwrap();
-    let mirror = repo.source_path();
-    let gc = Command::new("git")
-        .args(["gc", "--prune=now", "--aggressive"])
-        .current_dir(&mirror)
-        .output()
-        .unwrap();
-    assert!(gc.status.success(), "gc must succeed: {gc:?}");
-
-    let show = Command::new("git")
-        .args(["show", "--oneline", "-s", base.as_str()])
-        .current_dir(&view)
-        .output()
-        .unwrap();
-    assert!(
-        show.status.success(),
-        "view can still read its own checkout after gc: {show:?}"
-    );
-}
-
-/// A refresh replaces this view's lease rather than piling one up per tip
-/// it has ever held: after `read_worktree` moves the checkout from one
-/// sha to another, only the new sha's lease remains under the view's
-/// namespace.
-#[test]
-fn a_read_view_refresh_replaces_its_lease_instead_of_accumulating() {
-    let (_tmp_up, upstream, work, _main_tip) = upstream_with_main();
-    let up = upstream.to_str().unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = Pool::open(tmp.path()).repo("r");
-    repo.init(up, Some("main")).unwrap();
-
-    let view = repo.read_worktree("main", "mgr").unwrap();
-    let first_tip = repo.resolve("main").unwrap();
-
-    // Advance main and refresh the same (branch, owner_key) view.
-    std::fs::write(work.join("file1"), "1\n").unwrap();
-    let second_tip = Sha::new(common::add_and_commit(&work, "c2: advance"));
-    git(&work, &["push", "origin", "main"]);
-    repo.read_worktree("main", "mgr").unwrap();
-
-    let mirror = repo.source_path();
-    let leases = git(
-        &mirror,
-        &["for-each-ref", "--format=%(refname)", "refs/retained/wip/"],
-    );
-    assert!(
-        !leases.contains(first_tip.as_str()),
-        "the old tip's lease must not remain after refresh:\n{leases}"
-    );
-    assert!(
-        leases.contains(second_tip.as_str()),
-        "the new tip's lease must be present:\n{leases}"
-    );
-    assert!(
-        can_show(&view, &second_tip),
-        "view refreshed to the new tip"
-    );
-}
-
-/// `remove_read_view` and `prune_read_views` release the view's lease
-/// along with its worktree: once neither exists, nothing under
-/// `refs/retained/wip/**` names the commit, and `reachable()` reports it
-/// `NotHeld` again (when nothing else retains it).
-#[test]
-fn removing_or_pruning_a_read_view_drops_its_lease() {
-    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
-    let up = upstream.to_str().unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = Pool::open(tmp.path()).repo("r");
-    let base = repo.init(up, Some("main")).unwrap();
-
-    // Explicit removal.
-    repo.read_worktree("main", "owner-a").unwrap();
-    assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
-    repo.remove_read_view("main", "owner-a").unwrap();
-    assert_eq!(
-        repo.reachable(&base).unwrap(),
-        Reachable::NotHeld,
-        "remove_read_view must drop the view's own lease"
-    );
-
-    // Crash reclamation via prune.
-    let view = repo.read_worktree("main", "owner-b").unwrap();
-    assert_eq!(repo.reachable(&base).unwrap(), Reachable::Held);
-    std::fs::remove_dir_all(&view).unwrap();
-    repo.prune_read_views().unwrap();
-    assert_eq!(
-        repo.reachable(&base).unwrap(),
-        Reachable::NotHeld,
-        "prune_read_views must drop a pruned view's own lease"
-    );
-}
-
 /// A probe that cannot run at all must surface as an error, not collapse
 /// into `NotHeld`: that verdict is indistinguishable from a permanent miss
 /// to a caller deciding whether work was lost.
@@ -1098,79 +821,6 @@ fn dropping_a_namespace_with_a_corrupt_ref_reports_failure() {
     assert!(
         repo.retain_reachable_in_namespace("job/a", &base).unwrap(),
         "a failed drop removes nothing"
-    );
-}
-
-/// A lease `prune_read_views` failed to delete is still reclaimed by the
-/// next call. Cleanup is found from the leases themselves — a read-view
-/// lease with no live checkout behind it is stale — not from worktree
-/// registrations, which the first call has already pruned by then.
-#[test]
-fn a_lease_prune_failed_to_delete_is_reclaimed_on_retry() {
-    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = Pool::open(tmp.path()).repo("r");
-    repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
-    let view = repo.read_worktree("main", "owner").unwrap();
-    let mirror = repo.source_path();
-    let leases = |m: &std::path::Path| {
-        git(
-            m,
-            &[
-                "for-each-ref",
-                "--format=%(refname)",
-                "refs/retained/wip/readview,/",
-            ],
-        )
-    };
-    let lease = leases(&mirror);
-    assert!(!lease.is_empty(), "opening the view wrote its lease");
-
-    // The checkout vanishes, and the lease's deletion is blocked.
-    std::fs::remove_dir_all(&view).unwrap();
-    let blocked = mirror.join(format!("{}.lock", lease.trim()));
-    std::fs::write(&blocked, b"").unwrap();
-    assert!(
-        repo.prune_read_views().is_err(),
-        "a blocked lease delete is reported"
-    );
-
-    std::fs::remove_file(&blocked).unwrap();
-    repo.prune_read_views().unwrap();
-
-    assert_eq!(leases(&mirror), "", "the retry reclaims the leftover lease");
-}
-
-/// `readview` is the namespace read views keep their own leases under, so
-/// the public namespace operations refuse it: a caller's
-/// `drop_retained("readview")` would otherwise delete every live view's
-/// lease, and a caller ref under it could be swept as a stale lease.
-#[test]
-fn the_readview_namespace_is_reserved_for_read_views() {
-    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = Pool::open(tmp.path()).repo("r");
-    let base = repo.init(upstream.to_str().unwrap(), Some("main")).unwrap();
-    repo.read_worktree("main", "owner").unwrap();
-
-    assert!(
-        repo.drop_retained("readview").is_err(),
-        "drop of the reserved namespace"
-    );
-    assert!(repo.drop_retained("readview/x").is_err(), "drop under it");
-    assert!(
-        repo.retain_borrowed("readview/x", &base).is_err(),
-        "borrow under it"
-    );
-    assert!(
-        repo.retain_reachable_in_namespace("readview", &base)
-            .is_err(),
-        "probe of it"
-    );
-    assert_eq!(
-        repo.reachable(&base).unwrap(),
-        Reachable::Held,
-        "the live view's lease survives"
     );
 }
 

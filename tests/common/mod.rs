@@ -256,7 +256,7 @@ impl Harness {
             // clones aren't shallow — no test in this fixture drives a
             // shallow source. Coverage for importing from a shallow clone
             // lives in `retaining_from_a_shallow_clone_leaves_the_mirror_complete`
-            // (tests/unified_read_view.rs).
+            // (tests/unified_mirror.rs).
             assert!(repo.is_initialized(), "repo {name} should be initialized");
         }
 
