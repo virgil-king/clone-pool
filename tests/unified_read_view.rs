@@ -438,6 +438,60 @@ fn a_nested_namespace_cannot_collide_with_the_merged_ledger() {
     );
 }
 
+/// `drop_retained` removes a namespace's whole subtree — its own refs and
+/// every namespace nested beneath it — and nothing else: not its parent,
+/// not a sibling, not a namespace whose name merely starts with the same
+/// characters (`job` vs `jobs`), and not a same-named component elsewhere
+/// in the tree (`other/job`).
+#[test]
+fn dropping_a_namespace_removes_its_subtree_and_nothing_else() {
+    let (_tmp_up, upstream, _work, _main_tip) = upstream_with_main();
+    let up = upstream.to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Pool::open(tmp.path()).repo("r");
+    let base = repo.init(up, Some("main")).unwrap();
+    let all = [
+        "proj",
+        "proj/job",
+        "proj/job/a",
+        "proj/job/a/b",
+        "proj/jobs",
+        "proj/sibling",
+        "other/job",
+    ];
+    for ns in all {
+        assert!(repo.retain_borrowed(ns, &base).unwrap(), "{ns} anchored");
+    }
+    let held = |ns: &str| repo.retain_reachable_in_namespace(ns, &base).unwrap();
+
+    // Dropping a leaf-level namespace leaves its parent and siblings.
+    repo.drop_retained("proj/job/a").unwrap();
+    for ns in ["proj/job/a", "proj/job/a/b"] {
+        assert!(!held(ns), "{ns} dropped with its subtree");
+    }
+    for ns in ["proj", "proj/job", "proj/jobs", "proj/sibling", "other/job"] {
+        assert!(held(ns), "{ns} survives dropping proj/job/a");
+    }
+
+    // Dropping `proj/job` spares `proj/jobs`, whose name only shares a
+    // prefix, and the parent and sibling.
+    repo.drop_retained("proj/job").unwrap();
+    assert!(!held("proj/job"), "proj/job dropped");
+    for ns in ["proj", "proj/jobs", "proj/sibling", "other/job"] {
+        assert!(held(ns), "{ns} survives dropping proj/job");
+    }
+
+    // Dropping a top-level namespace takes everything beneath it.
+    repo.drop_retained("proj").unwrap();
+    for ns in ["proj", "proj/job", "proj/jobs", "proj/sibling"] {
+        assert!(!held(ns), "{ns} dropped with proj's subtree");
+    }
+    assert!(
+        held("other/job"),
+        "a same-named component elsewhere survives"
+    );
+}
+
 /// `drop_retained` deletes every ref under a namespace in one transaction:
 /// if any deletion is blocked, the whole batch fails and no ref in the
 /// namespace is removed, rather than half-deleting.
