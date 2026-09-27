@@ -142,12 +142,13 @@ clone-pool status /tmp/mypool
 |---|---|
 | `add <pool-dir> <name> <url> [--branch <b>]` | Create the mirror for a new repo in the pool, for `<b>` or the source's default branch. |
 | `ensure <pool-dir> <name> --branch <b>` | Resolve branch `<b>` to upstream's current tip and land it in the mirror. Prints the SHA. |
-| `acquire <pool-dir> <name> <dest> --commit <sha>` | Allocate a clone at `<dest>`, checked out to `<sha>`. |
-| `release <clone-dir> <pool-dir> <name>` | Return a clone to the pool's recycled slots. Fails on dirty tracked files. |
+| `acquire <pool-dir> <name> <dest> --commit <sha> [--session <id>]` | Allocate a clone at `<dest>`, checked out to `<sha>`. With `--session`, records durable ownership (canonicalized to an absolute path) so `sessions`/a `Stop` hook can find it later. |
+| `release <clone-dir> <pool-dir> <name> [--session <id>]` | Return a clone to the pool's recycled slots. Fails on dirty tracked files. With `--session`, clears the ownership record from `acquire --session` (must match). |
 | `discard <clone-dir> <pool-dir> <name>` | Hard-reset and clean to throw away in-progress work. |
 | `validate <clone-dir> <pool-dir> <name> --commit <sha>` | Check the clone is clean and contains `<sha>`. Exits 1 on problems. |
 | `status <pool-dir>` | Show each mirror's HEAD and recycled slot count. |
 | `clean <pool-dir> [<name>]` | Remove recycled slots for one repo or all repos. Mirrors are kept. |
+| `sessions <session-id> [--json]` | List clones a session still owns (acquired but not released). Empty output means nothing outstanding. |
 
 Exit codes: `0` success, `1` operation failure, `2` bad arguments.
 
@@ -255,6 +256,25 @@ covering its destination will sanitize the clone and recycle it.
 Auto-release on Drop is intentionally not used because release can fail
 (anchor mismatch, dirty tracked files) and callers should not ignore
 those errors.
+
+## Session ownership & the agent plugin
+
+`acquire --session <id>` / `release --session <id>` record and clear a
+durable ownership entry (one JSON file per owner id under
+`$CLONE_POOL_STATE_DIR`, default `~/.clone-pool/sessions`), so a later
+process can ask `clone-pool sessions <id>` what that owner still holds.
+This is unrelated to `RepoPool::reclaim_orphans_in`'s process-PID-based
+crash recovery — an owner id doesn't correspond to one OS process. A
+record outlives an agent that is killed before releasing; list it with
+`clone-pool sessions <id>`, then `release` the clone, or delete its
+directory and the record is pruned on the next read.
+
+`plugin/` bundles this into an agent plugin for Claude Code and Codex: a
+skill teaching the acquire/commit/release workflow, plus hooks that give
+every agent (and every subagent) its own owner id and block each one from
+finishing while it still owns an unreleased clone. See
+[`plugin/README.md`](plugin/README.md) for how it works and how to install
+it.
 
 ## Caveats
 

@@ -54,6 +54,18 @@
 //! takes the pool lock while holding the retain lock, so they cannot
 //! deadlock.
 //!
+//! ## Session ownership
+//!
+//! [`record_ownership`], [`clear_ownership`], and [`list_ownership`]
+//! durably track which clones a *session id* (an opaque caller-supplied
+//! string — in practice a Claude Code session id) has acquired but not
+//! yet released. This is unrelated to [`RepoPool::reclaim_orphans_in`]'s
+//! process-PID-based crash recovery: a session id doesn't correspond to
+//! one OS process, so PID liveness can't answer "does this session still
+//! own this clone." One JSON file per session under a caller-chosen state
+//! directory, guarded by a third `PoolLock` variant that never nests
+//! with the pool or retain locks.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -80,6 +92,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io;
+use std::io::{Read, Seek, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -282,7 +295,7 @@ fn retain_lock_path(repo_dir: &Path) -> PathBuf {
 /// not NFS-safe. Released automatically on drop (including process
 /// death, since it's tied to the underlying file descriptor).
 struct PoolLock {
-    _file: File,
+    file: File,
 }
 
 impl PoolLock {
@@ -313,6 +326,25 @@ impl PoolLock {
         std::fs::create_dir_all(repo_dir)?;
         let lock = Self::acquire_file(&retain_lock_path(repo_dir), "retain")?;
         debug!(target: "clone_pool::lock", "PoolLock: retain flock acquired");
+        Ok(lock)
+    }
+
+    /// Acquire the session-ownership-registry lock for `state_file`.
+    /// Blocks until available. Creates the parent directory and the file
+    /// itself if needed. Locks a file under the session-registry's own
+    /// state directory (entirely outside any pool's directory tree) — it
+    /// never nests with the pool lock or the retain lock.
+    fn acquire_session(state_file: &Path) -> io::Result<Self> {
+        debug!(
+            target: "clone_pool::lock",
+            state_file = %state_file.display(),
+            "PoolLock: acquiring session flock"
+        );
+        if let Some(parent) = state_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock = Self::acquire_file(state_file, "session")?;
+        debug!(target: "clone_pool::lock", "PoolLock: session flock acquired");
         Ok(lock)
     }
 
@@ -377,7 +409,12 @@ impl PoolLock {
                 "PoolLock: flock acquired"
             );
         }
-        Ok(Self { _file: file })
+        Ok(Self { file })
+    }
+
+    /// Access the locked file for reading/writing its contents.
+    fn file(&mut self) -> &mut File {
+        &mut self.file
     }
 }
 
@@ -6145,6 +6182,136 @@ fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneEr
     Ok(())
 }
 
+/// A single acquired-but-not-yet-released clone, owned by one session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnershipRecord {
+    /// Root of the pool directory the clone was allocated from.
+    pub pool_dir: PathBuf,
+    /// Name of the repo within the pool.
+    pub name: String,
+    /// Absolute path to the allocated clone. Must be absolute: this is
+    /// what lets `list_ownership`'s self-heal recognize the clone as
+    /// gone (and prune the record) once it's released — a relative
+    /// path resolved against the wrong working directory would never
+    /// be recognized as stale, so it would linger forever instead of
+    /// self-healing.
+    pub dest: PathBuf,
+    /// Commit SHA the clone was checked out to at acquisition time.
+    pub commit: String,
+    /// Unix timestamp (seconds) when the record was created.
+    pub acquired_at: u64,
+}
+
+impl OwnershipRecord {
+    /// Stamps `acquired_at` as the current Unix time.
+    pub fn new(pool_dir: PathBuf, name: String, dest: PathBuf, commit: String) -> Self {
+        Self {
+            pool_dir,
+            name,
+            dest,
+            commit,
+            acquired_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        }
+    }
+}
+
+fn validate_session_id(session_id: &str) -> io::Result<()> {
+    if session_id.is_empty() || session_id.contains(['/', '\\']) || session_id.contains("..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid session id: {session_id:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn session_file(state_dir: &Path, session_id: &str) -> PathBuf {
+    state_dir.join(format!("{session_id}.json"))
+}
+
+/// Read all records for the locked session file, pruning (and persisting
+/// the removal of) any whose `dest` is an absolute path that no longer
+/// exists on disk. A relative `dest` is never pruned.
+fn read_ownership_pruned(lock: &mut PoolLock) -> io::Result<Vec<OwnershipRecord>> {
+    let mut contents = String::new();
+    lock.file().read_to_string(&mut contents)?;
+    let records: Vec<OwnershipRecord> = if contents.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&contents)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    };
+    let (kept, pruned): (Vec<_>, Vec<_>) = records
+        .into_iter()
+        .partition(|r| !r.dest.is_absolute() || r.dest.exists());
+    if !pruned.is_empty() {
+        write_ownership_all(lock, &kept)?;
+    }
+    Ok(kept)
+}
+
+fn write_ownership_all(lock: &mut PoolLock, records: &[OwnershipRecord]) -> io::Result<()> {
+    let json = serde_json::to_string_pretty(records)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let file = lock.file();
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.set_len(0)?;
+    file.write_all(json.as_bytes())?;
+    file.flush()
+}
+
+/// Record that `session_id` now owns `record`.
+pub fn record_ownership(
+    state_dir: &Path,
+    session_id: &str,
+    record: OwnershipRecord,
+) -> Result<(), CloneError> {
+    validate_session_id(session_id)?;
+    let mut lock = PoolLock::acquire_session(&session_file(state_dir, session_id))?;
+    let mut records = read_ownership_pruned(&mut lock)?;
+    records.push(record);
+    write_ownership_all(&mut lock, &records)?;
+    Ok(())
+}
+
+/// Clear the ownership record for `dest` under `session_id`, if any.
+/// No-op (not an error) if `session_id` has no such record — and does not
+/// create a session file that didn't already exist.
+pub fn clear_ownership(state_dir: &Path, session_id: &str, dest: &Path) -> Result<(), CloneError> {
+    validate_session_id(session_id)?;
+    let path = session_file(state_dir, session_id);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut lock = PoolLock::acquire_session(&path)?;
+    let mut records = read_ownership_pruned(&mut lock)?;
+    let before = records.len();
+    records.retain(|r| r.dest != dest);
+    if records.len() != before {
+        write_ownership_all(&mut lock, &records)?;
+    }
+    Ok(())
+}
+
+/// List outstanding ownership records for `session_id`. Self-heals: any
+/// record whose absolute `dest` no longer exists is dropped and the file
+/// rewritten. Does not create a session file that didn't already exist.
+pub fn list_ownership(
+    state_dir: &Path,
+    session_id: &str,
+) -> Result<Vec<OwnershipRecord>, CloneError> {
+    validate_session_id(session_id)?;
+    let path = session_file(state_dir, session_id);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let mut lock = PoolLock::acquire_session(&path)?;
+    Ok(read_ownership_pruned(&mut lock)?)
+}
+
 /// Test-only entry points.
 ///
 /// Production code must not call into this module. It exists so downstream
@@ -10537,6 +10704,111 @@ mod tests {
             "the restore failure must still be reported to the \
              operator alongside the finishing error, got {err}",
         );
+    }
+
+    fn ownership_record_for(dest: &Path) -> OwnershipRecord {
+        OwnershipRecord::new(
+            PathBuf::from("/pool"),
+            "myrepo".to_string(),
+            dest.to_path_buf(),
+            "deadbeef".to_string(),
+        )
+    }
+
+    #[test]
+    fn ownership_record_then_list_round_trips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        record_ownership(tmp.path(), "sess1", ownership_record_for(&dest)).unwrap();
+
+        let records = list_ownership(tmp.path(), "sess1").unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].dest, dest);
+        assert_eq!(records[0].name, "myrepo");
+    }
+
+    #[test]
+    fn ownership_clear_removes_matching_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        record_ownership(tmp.path(), "sess1", ownership_record_for(&dest)).unwrap();
+
+        clear_ownership(tmp.path(), "sess1", &dest).unwrap();
+
+        assert!(list_ownership(tmp.path(), "sess1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn ownership_clear_is_noop_when_absent_and_creates_no_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        clear_ownership(tmp.path(), "sess1", Path::new("/nope")).unwrap();
+        assert!(!tmp.path().join("sess1.json").exists());
+    }
+
+    #[test]
+    fn ownership_list_on_unknown_session_creates_no_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert!(list_ownership(tmp.path(), "never-seen").unwrap().is_empty());
+        assert!(!tmp.path().join("never-seen.json").exists());
+    }
+
+    #[test]
+    fn ownership_list_prunes_records_whose_absolute_dest_no_longer_exists() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        record_ownership(tmp.path(), "sess1", ownership_record_for(&dest)).unwrap();
+
+        std::fs::remove_dir(&dest).unwrap();
+
+        assert!(list_ownership(tmp.path(), "sess1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn ownership_list_never_prunes_a_relative_dest() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let relative = PathBuf::from("relative/path/does/not/exist");
+        record_ownership(tmp.path(), "sess1", ownership_record_for(&relative)).unwrap();
+
+        let records = list_ownership(tmp.path(), "sess1").unwrap();
+        assert_eq!(records.len(), 1, "a relative dest must never be pruned");
+    }
+
+    #[test]
+    fn ownership_rejects_invalid_session_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        assert!(record_ownership(tmp.path(), "", ownership_record_for(&dest)).is_err());
+        assert!(record_ownership(tmp.path(), "../escape", ownership_record_for(&dest)).is_err());
+        assert!(record_ownership(tmp.path(), "a/b", ownership_record_for(&dest)).is_err());
+    }
+
+    #[test]
+    fn ownership_concurrent_record_calls_do_not_corrupt_the_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().to_path_buf();
+        let dests: Vec<PathBuf> = (0..8)
+            .map(|i| {
+                let d = tmp.path().join(format!("dest{i}"));
+                std::fs::create_dir(&d).unwrap();
+                d
+            })
+            .collect();
+
+        std::thread::scope(|scope| {
+            for dest in &dests {
+                let state_dir = state_dir.clone();
+                scope.spawn(move || {
+                    record_ownership(&state_dir, "sess1", ownership_record_for(dest)).unwrap();
+                });
+            }
+        });
+
+        let records = list_ownership(&state_dir, "sess1").unwrap();
+        assert_eq!(records.len(), 8);
     }
 }
 

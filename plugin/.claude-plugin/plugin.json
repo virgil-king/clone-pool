@@ -1,0 +1,5 @@
+{
+  "name": "clone-pool",
+  "version": "0.1.0",
+  "description": "Acquire and release pooled git clones as an agent session, with a Stop hook that enforces commit + release before ending your turn."
+}

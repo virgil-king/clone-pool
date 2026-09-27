@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clone_pool::Pool;
+use clone_pool::{clear_ownership, list_ownership, record_ownership, OwnershipRecord, Pool};
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +50,9 @@ enum Command {
         /// Commit SHA the clone should be checked out to.
         #[arg(long)]
         commit: String,
+        /// Session id to record ownership under. Pairs with `release --session`.
+        #[arg(long)]
+        session: Option<String>,
     },
 
     /// Return a clone to the pool's recycled slots.
@@ -58,6 +61,9 @@ enum Command {
         clone_dir: PathBuf,
         pool_dir: PathBuf,
         name: String,
+        /// Session id to clear ownership for. Must match the id passed to `acquire`.
+        #[arg(long)]
+        session: Option<String>,
     },
 
     /// Hard-reset and clean a clone. Throws away all uncommitted work.
@@ -83,6 +89,13 @@ enum Command {
     Clean {
         pool_dir: PathBuf,
         name: Option<String>,
+    },
+
+    /// List outstanding clone-pool ownership records for a session.
+    Sessions {
+        session_id: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -131,12 +144,14 @@ fn run(cmd: Command) -> Result<(), CliError> {
             name,
             dest,
             commit,
-        } => cmd_acquire(&pool_dir, &name, &dest, &commit),
+            session,
+        } => cmd_acquire(&pool_dir, &name, &dest, &commit, session.as_deref()),
         Command::Release {
             clone_dir,
             pool_dir,
             name,
-        } => cmd_release(&clone_dir, &pool_dir, &name),
+            session,
+        } => cmd_release(&clone_dir, &pool_dir, &name, session.as_deref()),
         Command::Discard {
             clone_dir,
             pool_dir,
@@ -150,7 +165,16 @@ fn run(cmd: Command) -> Result<(), CliError> {
         } => cmd_validate(&clone_dir, &pool_dir, &name, &commit),
         Command::Status { pool_dir } => cmd_status(&pool_dir),
         Command::Clean { pool_dir, name } => cmd_clean(&pool_dir, name.as_deref()),
+        Command::Sessions { session_id, json } => cmd_sessions(&session_id, json),
     }
+}
+
+fn state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CLONE_POOL_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".clone-pool").join("sessions")
 }
 
 fn cmd_add(pool_dir: &Path, name: &str, url: &str, branch: Option<&str>) -> Result<(), CliError> {
@@ -181,7 +205,13 @@ fn cmd_ensure(pool_dir: &Path, name: &str, branch: &str) -> Result<(), CliError>
     Ok(())
 }
 
-fn cmd_acquire(pool_dir: &Path, name: &str, dest: &Path, commit: &str) -> Result<(), CliError> {
+fn cmd_acquire(
+    pool_dir: &Path,
+    name: &str,
+    dest: &Path,
+    commit: &str,
+    session: Option<&str>,
+) -> Result<(), CliError> {
     let repo = Pool::open(pool_dir).repo(name);
     if !repo.is_initialized() {
         return Err(CliError::Operation(format!(
@@ -191,14 +221,49 @@ fn cmd_acquire(pool_dir: &Path, name: &str, dest: &Path, commit: &str) -> Result
         )));
     }
     repo.allocate(dest, commit)?;
+    if let Some(session_id) = session {
+        let absolute_dest = dest
+            .canonicalize()
+            .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(dest)))?;
+        let record = OwnershipRecord::new(
+            pool_dir.to_path_buf(),
+            name.to_string(),
+            absolute_dest,
+            commit.to_string(),
+        );
+        let record_dest = record.dest.clone();
+        record_ownership(&state_dir(), session_id, record).map_err(|e| {
+            CliError::Operation(format!(
+                "clone allocated at {} but ownership could not be recorded \
+                 (it will NOT be tracked for release): {e}",
+                record_dest.display()
+            ))
+        })?;
+    }
     Ok(())
 }
 
-fn cmd_release(clone_dir: &Path, pool_dir: &Path, name: &str) -> Result<(), CliError> {
-    Pool::open(pool_dir)
-        .repo(name)
-        .adopt(clone_dir)?
-        .release()?;
+fn cmd_release(
+    clone_dir: &Path,
+    pool_dir: &Path,
+    name: &str,
+    session: Option<&str>,
+) -> Result<(), CliError> {
+    if let Some(session_id) = session {
+        let absolute_clone_dir = clone_dir
+            .canonicalize()
+            .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(clone_dir)))?;
+        Pool::open(pool_dir)
+            .repo(name)
+            .adopt(clone_dir)?
+            .release()?;
+        clear_ownership(&state_dir(), session_id, &absolute_clone_dir)?;
+    } else {
+        Pool::open(pool_dir)
+            .repo(name)
+            .adopt(clone_dir)?
+            .release()?;
+    }
     Ok(())
 }
 
@@ -293,6 +358,27 @@ fn cmd_clean(pool_dir: &Path, name: Option<&str>) -> Result<(), CliError> {
     match name {
         Some(n) => pool.repo(n).clean()?,
         None => pool.clean_all()?,
+    }
+    Ok(())
+}
+
+fn cmd_sessions(session_id: &str, json: bool) -> Result<(), CliError> {
+    let records = list_ownership(&state_dir(), session_id)?;
+    if json {
+        let out =
+            serde_json::to_string(&records).map_err(|e| CliError::Operation(e.to_string()))?;
+        println!("{}", out);
+    } else {
+        for r in &records {
+            println!(
+                "{}  pool={}  name={}  commit={}  acquired_at={}",
+                r.dest.display(),
+                r.pool_dir.display(),
+                r.name,
+                r.commit,
+                r.acquired_at
+            );
+        }
     }
     Ok(())
 }
