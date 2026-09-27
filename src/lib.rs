@@ -41,9 +41,8 @@
 //!   the lock, so that network round-trip never holds it.
 //! - **Retain lock** (`retained.lock` file): a separate lock serializing
 //!   operations on retain namespaces — retaining, borrowing, and
-//!   dropping — because some of them read a
-//!   namespace's refs and then write based on what they read, which git's
-//!   per-ref transactions cannot order. The merged ledger does not take
+//!   dropping — because a drop reads a namespace's refs and then deletes
+//!   what it read, which git's per-ref transactions cannot order. The merged ledger does not take
 //!   it: its entries are named by their own sha and never dropped. It is
 //!   deliberately kept distinct from the pool lock and is held only across
 //!   local work, never across network I/O.
@@ -10072,6 +10071,154 @@ mod tests {
                 "reuse_at must not rename the clone directory",
             );
         });
+    }
+
+    /// `tip_worktree` must release the pool lock *before* resolving the
+    /// branch tip against origin: that resolution is what does origin
+    /// network I/O (`resolve_input_to_sha`'s ls-remote and, on a miss, its
+    /// sha-direct fetch), and the pool lock otherwise serializes every
+    /// allocation in the pool, so holding it across that round-trip would
+    /// stall all of them on one reader refreshing a tip worktree.
+    ///
+    /// Proven the same way as `reuse_at_drops_lock_before_fetch_phase`:
+    /// install a `packObjectsHook` that sleeps for a fixed window when the
+    /// pool's origin serves a fetch, advance origin past the mirror's
+    /// locally-known tip so resolution is forced down the fetch path (the
+    /// slow hook fires), run `tip_worktree` in a worker thread, and probe
+    /// the pool lock with `flock(LOCK_EX|LOCK_NB)` from the test thread
+    /// while the worker runs. If resolution held the lock, the lock would
+    /// be busy for the whole sleep window and nearly every probe would
+    /// fail; with resolution hoisted above the lock, probes succeed for
+    /// the overwhelming majority of the run.
+    #[test]
+    fn tip_worktree_drops_lock_before_resolve_phase() {
+        run_isolated(
+            "tests::tip_worktree_drops_lock_before_resolve_phase",
+            || {
+                use std::os::unix::fs::PermissionsExt;
+                use std::sync::{Arc, Barrier};
+                use std::thread;
+                use std::time::{Duration, Instant};
+
+                let tmp = tempfile::TempDir::new().unwrap();
+                let source = create_source_repo(tmp.path());
+                let rd = Arc::new(init_mirror(tmp.path(), "repo", &source));
+                let branch = source_default_branch(&source);
+
+                // A pack-objects hook that sleeps only when the served repo
+                // carries the sentinel. `packObjectsHook` is honored solely from
+                // protected configuration, so we deliver it via GIT_CONFIG_GLOBAL
+                // (an env file is protected scope). The hook runs with cwd = the
+                // served git dir; `source` is bare, so it *is* its own git dir and
+                // the sentinel lives at its root.
+                let hook = tmp.path().join("slow-pack-hook.sh");
+                fs::write(
+                &hook,
+                "#!/bin/sh\nif [ -f \"$(pwd)/slow-fetch-sentinel\" ]; then sleep 2; fi\nexec \"$@\"\n",
+            )
+            .unwrap();
+                fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+                let global_cfg = tmp.path().join("global.gitconfig");
+                fs::write(
+                    &global_cfg,
+                    format!("[uploadpack]\n\tpackObjectsHook = {}\n", hook.display()),
+                )
+                .unwrap();
+                let sentinel = source.join("slow-fetch-sentinel");
+                fs::write(&sentinel, b"").unwrap();
+                // `GIT_CONFIG_GLOBAL` is process-global, so this test runs in its own
+                // child process (`run_isolated`) where no other test can see it. The
+                // guard restores the variable's previous value on exit, panics
+                // included.
+                struct GitConfigGlobalGuard(Option<std::ffi::OsString>);
+                impl Drop for GitConfigGlobalGuard {
+                    fn drop(&mut self) {
+                        match self.0.take() {
+                            Some(prev) => std::env::set_var("GIT_CONFIG_GLOBAL", prev),
+                            None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
+                        }
+                    }
+                }
+                let _git_config_guard = GitConfigGlobalGuard(std::env::var_os("GIT_CONFIG_GLOBAL"));
+                std::env::set_var("GIT_CONFIG_GLOBAL", &global_cfg);
+
+                // Advance origin by a commit so the mirror's cached tip is stale
+                // and `tip_worktree`'s resolve step must fetch the new commit —
+                // driving it through the slow hook.
+                let work = tmp.path().join("source-work");
+                fs::write(work.join("advance.txt"), "advance").unwrap();
+                run_git(&work, &["add", "."]).unwrap();
+                run_git(&work, &["commit", "--no-verify", "-m", "advance"]).unwrap();
+                run_git(&work, &["push"]).unwrap();
+                let new_commit = Arc::new(head_commit(&work));
+
+                // Run tip_worktree in a worker, released by a barrier so the test
+                // thread starts probing at the same moment.
+                let barrier = Arc::new(Barrier::new(2));
+                let rd_worker = Arc::clone(&rd);
+                let branch_worker = branch.clone();
+                let b = Arc::clone(&barrier);
+                let worker = thread::spawn(move || {
+                    b.wait();
+                    tip_worktree(&rd_worker, &branch_worker)
+                });
+
+                // Separate fd on the pool lock for non-blocking probing.
+                let probe = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(lock_path(&rd))
+                    .unwrap();
+
+                barrier.wait();
+
+                let mut probes_total: u32 = 0;
+                let mut probes_succeeded: u32 = 0;
+                let probe_deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    // SAFETY: `probe` owns the fd for the call's duration.
+                    let ret =
+                        unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                    probes_total += 1;
+                    if ret == 0 {
+                        probes_succeeded += 1;
+                        let _ = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+                    }
+                    if worker.is_finished() {
+                        break;
+                    }
+                    if Instant::now() > probe_deadline {
+                        panic!("tip_worktree worker did not finish within 15s");
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+
+                let worktree = worker.join().unwrap().unwrap();
+                // GIT_CONFIG_GLOBAL is cleared by `_git_config_guard` on scope exit
+                // (panic-safe), so it is not removed inline here.
+
+                let success_rate = (probes_succeeded as f64) / (probes_total.max(1) as f64);
+                assert!(
+                    success_rate > 0.5,
+                    "pool lock was observed busy on {}/{} probes ({:.1}%) while \
+                 tip_worktree resolved the branch tip against origin. That \
+                 resolution must run lock-free, so the lock should be free for \
+                 nearly the whole window.",
+                    probes_total - probes_succeeded,
+                    probes_total,
+                    (1.0 - success_rate) * 100.0,
+                );
+
+                // Sanity: tip_worktree actually landed at the new commit.
+                assert_eq!(
+                    head_commit(&worktree),
+                    *new_commit,
+                    "tip_worktree must check out the resolved origin tip",
+                );
+            },
+        );
     }
 
     /// A fault on the slot-restore path must annotate the finishing
