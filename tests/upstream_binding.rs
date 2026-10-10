@@ -282,3 +282,55 @@ fn binding_resolves_abbreviated_ancestor_beyond_shallow_template_boundary() {
     assert!(!repo.template_path().join(".git/FETCH_HEAD").exists());
     clone.release().unwrap();
 }
+
+#[test]
+fn binding_rejects_hex_named_refs_present_only_in_shared_template() {
+    let f = Fixture::new();
+    let template = f.pool.template_path();
+    let bound = f.bound();
+    git(&template, &["branch", "deadbeef"]);
+    git(&template, &["tag", "cafebabe"]);
+    for name in ["deadbeef", "cafebabe"] {
+        assert!(
+            bound.resolve(name).is_err(),
+            "resolved template-only {name}"
+        );
+        assert!(
+            bound.ensure_branch(name).is_err(),
+            "ensured template-only {name}"
+        );
+        assert!(
+            bound.tip_worktree(name).is_err(),
+            "read template-only {name}"
+        );
+        assert!(
+            bound.allocate(&f.tmp.path().join(name), name).is_err(),
+            "allocated template-only {name}"
+        );
+    }
+    // A hex-looking name actually advertised by the selected source still
+    // has ref precedence, regardless of a conflicting shared-template ref.
+    git(
+        &f.work,
+        &["push", f.remote.to_str().unwrap(), "main:deadbeef"],
+    );
+    assert_eq!(bound.resolve("deadbeef").unwrap(), f.remote_tip);
+}
+
+#[test]
+fn binding_object_prefix_cannot_be_shadowed_by_shared_template_ref() {
+    let f = Fixture::new();
+    let bound = f.bound();
+    let template = f.pool.template_path();
+    let prefix = &f.remote_tip.as_str()[..12];
+    git(&template, &["branch", prefix]);
+    // The object starts only in the bound source, then remains available
+    // locally on the second call. Neither path may consult the local label.
+    assert_eq!(bound.resolve(prefix).unwrap(), f.remote_tip);
+    assert_eq!(bound.resolve(prefix).unwrap(), f.remote_tip);
+    let clone = bound
+        .allocate(&f.tmp.path().join("prefix"), prefix)
+        .unwrap();
+    assert_eq!(clone.head().unwrap(), f.remote_tip);
+    clone.release().unwrap();
+}

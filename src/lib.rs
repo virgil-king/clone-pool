@@ -1302,18 +1302,18 @@ fn resolve_bound_input(dir: &Path, input: &str, upstream: &str) -> Result<String
         return canonicalize_commit(dir, &sha).map_err(Into::into);
     }
     if is_full_object_id(input) || is_abbreviated_object_id(input) {
-        if let Ok(sha) = canonicalize_commit(dir, input) {
+        if let Ok(sha) = resolve_commit_object_id(dir, input) {
             return Ok(sha);
         }
         if is_full_object_id(input) && fetch_sha_into(dir, upstream, input).is_ok() {
-            if let Ok(sha) = canonicalize_commit(dir, input) {
+            if let Ok(sha) = resolve_commit_object_id(dir, input) {
                 return Ok(sha);
             }
         }
         // Prefixes cannot be requested on the wire. Fetch advertised object
         // IDs, never refnames: configured fetch mappings cannot update refs.
         fetch_bound_objects(dir, upstream)?;
-        if let Ok(sha) = canonicalize_commit(dir, input) {
+        if let Ok(sha) = resolve_commit_object_id(dir, input) {
             return Ok(sha);
         }
     }
@@ -1321,6 +1321,33 @@ fn resolve_bound_input(dir: &Path, input: &str, upstream: &str) -> Result<String
         refspec: input.to_owned(),
         details: "no matching branch, tag or commit in the bound upstream".to_owned(),
     })
+}
+
+/// Match only immutable objects, never a local ref whose name looks like hex.
+/// `rev-parse --verify` accepts both, so prefixes must first be disambiguated
+/// in the object database and checked for commit type using their full ID.
+fn resolve_commit_object_id(dir: &Path, input: &str) -> io::Result<String> {
+    let matches = git_output(dir, &["rev-parse", &format!("--disambiguate={input}")])?;
+    let mut matches = matches.lines();
+    let Some(sha) = matches.next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "object ID not found",
+        ));
+    };
+    if matches.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ambiguous object ID",
+        ));
+    }
+    if git_output(dir, &["cat-file", "-t", sha])? != "commit" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "object is not a commit",
+        ));
+    }
+    Ok(sha.to_owned())
 }
 
 fn fetch_bound_objects(dir: &Path, upstream: &str) -> io::Result<()> {
@@ -4125,13 +4152,10 @@ impl RepoPool {
             Some(t) => {
                 // Ancestry check needs both `t` and `sha` in a single
                 // git repo. The retain repo already has `sha`; we fetch
-                // `t` into it temporarily. This writes FETCH_HEAD and
-                // transient objects to the retain repo without taking
-                // the retain lock — git's per-repo file locking keeps
-                // this safe against concurrent retain_commits, but the
-                // side-effect on FETCH_HEAD is part of the contract
-                // (consumers reading FETCH_HEAD on the retain repo
-                // should not assume it reflects anything meaningful).
+                // `t` into its object database without changing refs or
+                // FETCH_HEAD. Git's atomic object writes make this safe
+                // against concurrent retain_commits without a retain lock;
+                // the ancestry check uses the explicit commit IDs.
                 fetch_sha_into(&retain_repo, &upstream_url, t.as_str())?;
                 let is_anc = is_ancestor_in(&retain_repo, t.as_str(), sha.as_str())?;
                 (Some(is_anc), false)
