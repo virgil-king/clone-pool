@@ -152,6 +152,8 @@ Other surface highlights:
 - `RepoPool::open(repo_dir)` directly opens a repo pool by its umbrella
   directory — equivalent to `Pool::open(parent).repo(name)` but
   shorter when the caller already has the umbrella path.
+- `RepoPool::with_upstream(url)` binds a handle to an immutable source while
+  sharing pool storage; see its rustdoc for serialization and read semantics.
 - `RepoPool::resolve(refspec)`, `RepoPool::ensure_branch(branch)`,
   `RepoPool::reclaim_orphans_in(scope)`, `RepoPool::clean()`.
 - `RepoPool::reclaim_orphans_in(scope)` recycles clones whose owning
@@ -170,7 +172,7 @@ Other surface highlights:
   — GitHub-style pre-merge check + atomic apply. Preflight snapshots
   upstream's current branch tip and checks fast-forward eligibility;
   push does a `--force-with-lease` compare-and-swap from the retain
-  repo to the template's `origin`. No clone allocated and no template
+  repo to the handle's upstream (template `origin` when unbound). No clone allocated and no template
   mutation. Concurrent mergers see `Pushed` (winner), `AlreadyAtTip`
   (same SHA), `LeaseStale` (retry after re-preflight), or
   `NotFastForward` (terminal — must rebase).
@@ -254,7 +256,7 @@ scaled down, a project paused), the old slots stay until something
 removes them. `RepoPool::clean()` is the only built-in eviction. Call
 it after load drops, on a schedule, or at operator request.
 
-**`RepoPool::resolve(refspec)` returns the pool's local view, which
+**Unbound `RepoPool::resolve(refspec)` returns the pool's local view, which
 may be stale.** Resolution tries `git rev-parse` against the template's
 local refs first; it only falls back to a fetch when the ref name isn't
 known locally. A branch the pool has seen before is reported at the SHA
