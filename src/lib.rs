@@ -2402,9 +2402,9 @@ fn resolve_bound(dir: &Path, input: &str, upstream: &str) -> Result<String, Clon
 
 /// Whether `input` is the complete object id of a commit `dir` holds,
 /// asked of the object store alone, so neither a prefix nor a ref named like
-/// an id qualifies.
+/// an id qualifies. Ids compare without regard to case, as git reads them.
 fn held_full_id(dir: &Path, input: &str) -> io::Result<bool> {
-    Ok(commit_by_object_id(dir, input)?.is_some_and(|sha| sha == input))
+    Ok(commit_by_object_id(dir, input)?.is_some_and(|sha| sha.eq_ignore_ascii_case(input)))
 }
 
 /// The commit `input` names as an object id (full or abbreviated), matched

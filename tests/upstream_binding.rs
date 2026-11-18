@@ -421,3 +421,34 @@ fn binding_never_mistakes_an_id_shaped_branch_for_an_object() {
     );
     clone.release().unwrap();
 }
+
+/// Object ids are case-insensitive: an uppercase full id of a retained commit
+/// is served from the pool without its source, for allocation and reuse.
+#[test]
+fn binding_serves_a_held_commit_named_in_uppercase_without_its_source() {
+    let f = Fixture::new();
+    let bound = f.bound();
+    let clone = bound
+        .allocate(&f.tmp.path().join("allocated"), "main")
+        .unwrap();
+    std::fs::write(clone.path().join("kept"), "retained").unwrap();
+    let kept = Sha::new(add_and_commit(clone.path(), "retained"));
+    bound
+        .retain_commits(&clone, "test", std::slice::from_ref(&kept))
+        .unwrap();
+    clone.reuse_at(f.remote_tip.as_str()).unwrap();
+    std::fs::rename(&f.remote, f.tmp.path().join("remote-gone.git")).unwrap();
+    let upper = kept.as_str().to_uppercase();
+
+    clone.reuse_at(&upper).unwrap();
+    assert_eq!(clone.head().unwrap(), kept, "reuse_at");
+    clone.release().unwrap();
+    let recycled = bound
+        .allocate(&f.tmp.path().join("recycled"), &upper)
+        .unwrap();
+    assert_eq!(recycled.head().unwrap(), kept, "recycled-slot allocation");
+    let fresh = bound.allocate(&f.tmp.path().join("fresh"), &upper).unwrap();
+    assert_eq!(fresh.head().unwrap(), kept, "fresh allocation");
+    recycled.release().unwrap();
+    fresh.release().unwrap();
+}
