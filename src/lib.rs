@@ -144,8 +144,11 @@ fn tip_worktree_path(repo_dir: &Path, branch: &str, upstream: Option<&str>) -> i
         return Ok(repo_dir.join(format!("tip-{}", sanitize_branch_component(branch))));
     };
     let key = format!("{}:{source}{branch}", source.len());
+    // Run in the mirror, so the key uses the mirror's hash however the
+    // calling process's working directory is set.
     let mut child = Command::new("git")
         .args(["hash-object", "--stdin"])
+        .current_dir(source_repo(repo_dir))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()?;
@@ -2397,6 +2400,13 @@ fn resolve_bound(dir: &Path, input: &str, upstream: &str) -> Result<String, Clon
     })
 }
 
+/// Whether `input` is the complete object id of a commit `dir` holds,
+/// asked of the object store alone, so neither a prefix nor a ref named like
+/// an id qualifies.
+fn held_full_id(dir: &Path, input: &str) -> io::Result<bool> {
+    Ok(commit_by_object_id(dir, input)?.is_some_and(|sha| sha == input))
+}
+
 /// The commit `input` names as an object id (full or abbreviated), matched
 /// against `dir`'s objects only. `rev-parse --verify` would also accept a ref
 /// whose name looks like hex, so the id is first disambiguated in the object
@@ -2447,11 +2457,13 @@ fn resolve_for_allocation(
 /// path rather than guess, and ordinary resolution decides.
 fn is_local_sha_input(repo_dir: &Path, input: &str, upstream: Option<&str>) -> io::Result<bool> {
     let full = is_full_object_id(input);
-    // A bound handle takes only a full id here: a prefix could match a ref
-    // in the mirror, which never answers for a bound source, so it goes to
-    // [`resolve_bound`], which matches ids against objects alone.
+    // A bound handle takes only the full id of a commit the mirror holds,
+    // asked of the object store: a prefix, or a name merely shaped like an
+    // id of another hash length, could match a ref in the mirror, which
+    // never answers for a bound source. Everything else goes to
+    // [`resolve_bound`].
     if upstream.is_some() {
-        return Ok(full);
+        return held_full_id(&source_repo(repo_dir), input);
     }
     if !full && !is_abbreviated_object_id(input) {
         return Ok(false);
@@ -2886,15 +2898,14 @@ fn try_fetch_retain_only_commit_into(
 /// work the claim phase ([`AllocationClaim`]) deferred:
 ///
 /// - [`AllocationClaim::RecycledSlot`]: `dest` already holds a renamed
-///   slot. If the retain repo serves the commit (retain-only WIP),
-///   fetch it directly from retain into `dest` and reset. Otherwise
-///   resolve `base_commit` against origin via [`resolve_input_to_sha`]
-///   (which lands objects in the template ODB as needed), then
-///   [`prepare_clone`] fetches from `template`, resets, and cleans.
-/// - [`AllocationClaim::FreshClone`]: `dest` is empty; clone fresh
-///   from `template` (or, if the retain repo has the commit, clone
-///   from template and fetch retained refs), then reset to the
-///   resolved sha.
+///   slot. If `base_commit` is a commit id the mirror already holds (a
+///   retained commit, say), fetch it from the mirror into `dest` and
+///   reset. Otherwise resolve `base_commit` ([`resolve_for_allocation`]:
+///   against origin, or against the bound source when `upstream` is set),
+///   which lands its objects in the mirror as needed, then
+///   [`prepare_clone`] fetches from the mirror, resets, and cleans.
+/// - [`AllocationClaim::FreshClone`]: `dest` is empty; clone fresh from
+///   the mirror, then reset to the commit, resolved the same way.
 ///
 /// Retain-handling parity: both arms must consult the retain repo
 /// *before* attempting an origin refresh. The retain repo is the
@@ -2926,8 +2937,9 @@ fn try_fetch_retain_only_commit_into(
 #[tracing::instrument(
     level = "info",
     name = "materialize_allocation",
-    skip(template, repo_dir, dest, base_commit, claim),
-    fields(dest = %dest.display())
+    // `upstream` stays out of the span: a source URL may carry credentials.
+    skip(template, repo_dir, dest, base_commit, claim, upstream),
+    fields(dest = %dest.display(), bound = upstream.is_some())
 )]
 fn materialize_allocation(
     template: &Path,
@@ -3874,7 +3886,7 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
 /// reachable upstream, offline), the call fails **loudly** rather than
 /// writing a dangling ledger ref a reader would later hit as
 /// `bad object`.
-fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
+fn record_merged(repo_dir: &Path, sha: &str, upstream: Option<&str>) -> Result<(), CloneError> {
     let target = source_repo(repo_dir);
 
     // The mirror is `RepoPool::init`'s responsibility: it carries the
@@ -3905,7 +3917,11 @@ fn record_merged(repo_dir: &Path, sha: &str) -> Result<(), CloneError> {
     // `Other`. The object's real presence is re-confirmed after the fetch,
     // where only a definite absence is terminal.
     if !has_commit(&target, sha).unwrap_or(false) {
-        let upstream = template_origin_url(repo_dir)?;
+        // A bound handle's merges land on its own source.
+        let upstream = match upstream {
+            Some(upstream) => upstream.to_owned(),
+            None => template_origin_url(repo_dir)?,
+        };
         // Two failure modes, classified differently so a transient blip
         // never permanently loses a ledger entry:
         //   * fetch *errors* (transport, auth, disk-full, offline). A
@@ -4953,7 +4969,7 @@ impl RepoPool {
     /// loudly rather than leaving a dangling ledger ref. Errors if this
     /// repo hasn't been [`Self::init`]-ed yet.
     pub fn record_merged(&self, sha: &Sha) -> Result<(), CloneError> {
-        record_merged(&self.root, sha.as_str())
+        record_merged(&self.root, sha.as_str(), self.upstream.as_deref())
     }
 
     /// Anchor an already-retained `sha` under `namespace` (G5): create a
@@ -5016,7 +5032,9 @@ impl RepoPool {
     /// origin first, since a branch origin advertises under that name takes
     /// precedence over the prefix: allocating an abbreviated sha therefore
     /// needs origin reachable, even one that lives only in the pool. A full
-    /// sha needs no such check.
+    /// sha needs no such check. A bound handle ([`Self::with_upstream`])
+    /// asks its source instead, and serves straight from the pool only the
+    /// full id of a commit the mirror holds.
     /// Returns an owned handle; dropping it without releasing leaves an
     /// allocation record that [`RepoPool::reclaim_orphans_in`] will recover.
     pub fn allocate(
@@ -5896,14 +5914,19 @@ impl AllocatedClone {
     /// [`RepoPool::retain_commits`] first, just as they would before
     /// [`Self::release`].
     ///
-    /// A clone of a bound handle ([`RepoPool::with_upstream`]) resolves
-    /// `commit` against its upstream, landing it in the mirror first.
+    /// A clone of a bound handle ([`RepoPool::with_upstream`]) takes a full
+    /// id it or the mirror already holds as is — a commit made in the clone,
+    /// or a retained one — and otherwise resolves `commit` against its
+    /// upstream, landing it in the mirror first.
     pub fn reuse_at(&self, commit: impl AsRef<str>) -> Result<(), CloneError> {
+        let input = commit.as_ref();
+        let mirror = source_repo(&self.repo_root);
         let commit = match &self.upstream {
-            Some(upstream) => {
-                resolve_bound(&source_repo(&self.repo_root), commit.as_ref(), upstream)?
+            Some(_) if held_full_id(&self.path, input)? || held_full_id(&mirror, input)? => {
+                input.to_owned()
             }
-            None => commit.as_ref().to_owned(),
+            Some(upstream) => resolve_bound(&mirror, input, upstream)?,
+            None => input.to_owned(),
         };
         reuse_at(&self.path, &self.repo_root, &commit).map_err(CloneError::from)
     }
@@ -8410,7 +8433,7 @@ mod tests {
         fs::create_dir_all(&rd).unwrap();
         let sha = Sha::new("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
 
-        let err = record_merged(&rd, sha.as_str())
+        let err = record_merged(&rd, sha.as_str(), None)
             .expect_err("record_merged must refuse an uninitialized pool");
         match err {
             CloneError::Other(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),

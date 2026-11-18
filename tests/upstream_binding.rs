@@ -329,3 +329,95 @@ fn binding_object_prefix_cannot_be_shadowed_by_shared_mirror_ref() {
     assert_eq!(clone.head().unwrap(), f.remote_tip);
     clone.release().unwrap();
 }
+
+/// A bound clone reuses at a commit it already holds, or one the mirror
+/// holds, without asking its source: a commit made in the clone and never
+/// retained, and a retained one while the source is unreachable.
+#[test]
+fn binding_reuse_at_a_held_commit_needs_no_source() {
+    let f = Fixture::new();
+    let bound = f.bound();
+    let clone = bound
+        .allocate(&f.tmp.path().join("allocated"), "main")
+        .unwrap();
+    std::fs::write(clone.path().join("local"), "only here").unwrap();
+    let local = add_and_commit(clone.path(), "local only");
+    std::fs::write(clone.path().join("local"), "and on").unwrap();
+    add_and_commit(clone.path(), "later");
+    clone.reuse_at(&local).unwrap();
+    assert_eq!(clone.head().unwrap().as_str(), local);
+
+    std::fs::write(clone.path().join("kept"), "retained").unwrap();
+    let kept = Sha::new(add_and_commit(clone.path(), "retained"));
+    bound
+        .retain_commits(&clone, "test", std::slice::from_ref(&kept))
+        .unwrap();
+    clone.reuse_at(f.remote_tip.as_str()).unwrap();
+    std::fs::rename(&f.remote, f.tmp.path().join("remote-gone.git")).unwrap();
+    clone.reuse_at(&kept).unwrap();
+    assert_eq!(clone.head().unwrap(), kept);
+    clone.release().unwrap();
+}
+
+/// `record_merged` on a bound handle fetches a merge commit it lacks from the
+/// bound source, where a merge made after a bound push lives.
+#[test]
+fn binding_record_merged_fetches_from_the_bound_source() {
+    let f = Fixture::new();
+    std::fs::write(f.work.join("value"), "merged on the source").unwrap();
+    let merged = Sha::new(add_and_commit(&f.work, "merge made by the source"));
+    git(&f.work, &["push", f.remote.to_str().unwrap(), "main"]);
+    f.bound().record_merged(&merged).unwrap();
+    let ledger = format!("refs/retained/merged/{}", merged.as_str());
+    assert_eq!(
+        git(&f.pool.source_path(), &["rev-parse", &ledger]),
+        merged.as_str()
+    );
+}
+
+/// A branch whose name has the shape of a full object id of another hash
+/// length (64 hex digits in a SHA-1 repository) is still a branch: a bound
+/// handle asks its source for it, and never takes the mirror's branch of that
+/// name for an object id.
+#[test]
+fn binding_never_mistakes_an_id_shaped_branch_for_an_object() {
+    let f = Fixture::new();
+    let name = "a".repeat(64);
+    git(
+        &f.work,
+        &[
+            "push",
+            f.local.to_str().unwrap(),
+            &format!("{}:refs/heads/{name}", f.local_tip),
+        ],
+    );
+    git(
+        &f.work,
+        &[
+            "push",
+            f.remote.to_str().unwrap(),
+            &format!("{}:refs/heads/{name}", f.remote_tip),
+        ],
+    );
+    // The mirror learns the local source's branch of that name.
+    assert_eq!(f.pool.ensure_branch(&name).unwrap(), f.local_tip);
+
+    let bound = f.bound();
+    assert_eq!(bound.resolve(&name).unwrap(), f.remote_tip);
+    let clone = bound
+        .allocate(&f.tmp.path().join("allocated"), &name)
+        .unwrap();
+    assert_eq!(
+        clone.head().unwrap(),
+        f.remote_tip,
+        "allocate asked the bound source"
+    );
+    clone.reuse_at(f.local_tip.as_str()).unwrap();
+    clone.reuse_at(&name).unwrap();
+    assert_eq!(
+        clone.head().unwrap(),
+        f.remote_tip,
+        "reuse_at asked the bound source"
+    );
+    clone.release().unwrap();
+}
