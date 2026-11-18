@@ -181,6 +181,10 @@ Other surface highlights:
 - `RepoPool::open(repo_dir)` directly opens a repo pool by its umbrella
   directory — equivalent to `Pool::open(parent).repo(name)` but
   shorter when the caller already has the umbrella path.
+- `RepoPool::with_upstream(url)` binds a handle to another source for its
+  upstream operations (resolving, fetching, preflight and push) while
+  sharing the pool's storage; see its rustdoc for what a bound handle
+  resolves and how it serializes.
 - `RepoPool::resolve(refspec)`, `RepoPool::ensure_branch(branch)`,
   `RepoPool::reclaim_orphans_in(scope)`, `RepoPool::clean()`.
 - `RepoPool::reclaim_orphans_in(scope)` recycles clones whose owning
@@ -198,8 +202,9 @@ Other surface highlights:
   `RepoPool::push_retained_to_upstream(sha, target_branch, expected_target_at)`
   — GitHub-style pre-merge check + atomic apply. Preflight snapshots
   upstream's current branch tip and checks fast-forward eligibility;
-  push does a `--force-with-lease` compare-and-swap from the retain
-  repo to the mirror's `origin`. No clone allocated and no mirror
+  push does a `--force-with-lease` compare-and-swap from the mirror to
+  the handle's upstream (the mirror's `origin` when unbound). No clone
+  allocated and no mirror
   mutation. Concurrent mergers see `Pushed` (winner), `AlreadyAtTip`
   (same SHA), `LeaseStale` (retry after re-preflight), or
   `NotFastForward` (terminal — must rebase).
@@ -283,7 +288,7 @@ scaled down, a project paused), the old slots stay until something
 removes them. `RepoPool::clean()` is the only built-in eviction. Call
 it after load drops, on a schedule, or at operator request.
 
-**`RepoPool::resolve(refspec)` returns the pool's local view, which
+**An unbound `RepoPool::resolve(refspec)` returns the pool's local view, which
 may be stale.** Resolution tries `git rev-parse` against the mirror's
 local refs first; it only falls back to a fetch when the ref name isn't
 known locally. A branch name resolves to the mirror's label for it, set

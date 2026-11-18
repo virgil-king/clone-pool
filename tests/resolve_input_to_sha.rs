@@ -1132,6 +1132,57 @@ fn every_fetch_into_the_mirror_lands_as_a_pack() {
     );
 }
 
+/// A handle bound to another source ([`RepoPool::with_upstream`]) lands what
+/// it fetches into the shared mirror through the same quarantine: a branch
+/// tip, a full sha and an abbreviated one resolved from the bound source all
+/// arrive as packs, never as loose objects.
+#[test]
+fn a_bound_handle_lands_its_fetches_as_packs_too() {
+    let tmp = tempdir().unwrap();
+    let (bare, sha_a) = make_bare_with_initial_commit(tmp.path());
+    let pool = Pool::open(tmp.path().join("pool")).repo("myrepo");
+    pool.init(bare.to_str().unwrap(), Some("master")).unwrap();
+    let mirror = pool.source_path();
+
+    // A second source sharing the first commit, then going its own way.
+    let other = tmp.path().join("other.git");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            "--quiet",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    let bound = pool.clone().with_upstream(other.to_str().unwrap());
+
+    let tip = advance_bare_one_commit(&other, &sha_a, "bound tip\n");
+    assert_eq!(bound.resolve("master").unwrap().as_str(), tip);
+    assert_eq!(
+        loose_objects(&mirror),
+        Vec::<String>::new(),
+        "after a bound branch"
+    );
+
+    let full = commit_only_at(&other, &tip, "refs/heads/full", "bound full\n");
+    assert_eq!(bound.resolve(&full).unwrap().as_str(), full);
+    assert_eq!(
+        loose_objects(&mirror),
+        Vec::<String>::new(),
+        "after a bound full sha"
+    );
+
+    let abbrev = commit_only_at(&other, &tip, "refs/heads/abbrev", "bound abbrev\n");
+    assert_eq!(bound.resolve(&abbrev[..12]).unwrap().as_str(), abbrev);
+    assert_eq!(
+        loose_objects(&mirror),
+        Vec::<String>::new(),
+        "after a bound sweep"
+    );
+}
+
 /// The mirror never runs git's automatic maintenance. Maintenance writes
 /// working files (`maintenance.lock`, bitmap scratch files) inside the
 /// object store, and fresh clones copy that store with hardlinks while

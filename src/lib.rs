@@ -132,10 +132,36 @@ fn source_repo(repo_dir: &Path) -> PathBuf {
 
 /// Read-only tip worktree for `branch`: `<repo_dir>/tip-<branch>/`, where
 /// `<branch>` is sanitized into a single filesystem-safe path component.
-/// The worktree is a linked worktree of the template, so it shares the
-/// template's object store and only its working tree costs disk.
-fn tip_worktree_path(repo_dir: &Path, branch: &str) -> PathBuf {
-    repo_dir.join(format!("tip-{}", sanitize_branch_component(branch)))
+/// The worktree is a linked worktree of the mirror, so it shares the
+/// mirror's object store and only its working tree costs disk.
+///
+/// A handle bound to `upstream` gets `<repo_dir>/bound-tip-<key>/`, keyed by
+/// source and branch together, so handles bound to different sources never
+/// share a worktree. The key is git's object hash of the pair: stable across
+/// processes and toolchains, and length-delimited so neither half can alias.
+fn tip_worktree_path(repo_dir: &Path, branch: &str, upstream: Option<&str>) -> io::Result<PathBuf> {
+    let Some(source) = upstream else {
+        return Ok(repo_dir.join(format!("tip-{}", sanitize_branch_component(branch))));
+    };
+    let key = format!("{}:{source}{branch}", source.len());
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        stdin.write_all(key.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("git hash-object --stdin failed"));
+    }
+    Ok(repo_dir.join(format!(
+        "bound-tip-{}",
+        String::from_utf8_lossy(&out.stdout).trim()
+    )))
 }
 
 /// Turn a branch name into a single filesystem-safe path component.
@@ -177,7 +203,7 @@ fn lock_path(repo_dir: &Path) -> PathBuf {
 /// no namespace operation can observe or remove them.
 ///
 /// Deliberately distinct from [`lock_path`]: retain operations run
-/// *without* the pool lock so they can overlap [`allocate`]'s lock-free
+/// *without* the pool lock so they can overlap [`allocate_from`]'s lock-free
 /// finishing phase. The two are never held together (see [`PoolLock`]).
 fn retain_lock_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("retained.lock")
@@ -185,7 +211,7 @@ fn retain_lock_path(repo_dir: &Path) -> PathBuf {
 
 /// RAII exclusive `flock(2)` lock on a single lock file.
 ///
-/// The pool variant ([`PoolLock::acquire`]) is taken by [`allocate`],
+/// The pool variant ([`PoolLock::acquire`]) is taken by [`allocate_from`],
 /// [`release`], and [`clean_clones`] to serialize their scan-and-rename
 /// work; the retain variant ([`PoolLock::acquire_retain`]) serializes
 /// operations on retain namespaces. They lock different files, and no code
@@ -1283,7 +1309,7 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
         ))
     };
     let mut tried = vec!["canonicalized against the local object store (no match)".to_string()];
-    match ls_remote_lookup(dir, refspec).map_err(could_not_ask)? {
+    match ls_remote_lookup(dir, refspec, Source::Origin).map_err(could_not_ask)? {
         Some(oid) => {
             if !has_commit(dir, &oid)? {
                 fetch_sha_into(dir, "origin", &oid).map_err(could_not_ask)?;
@@ -1326,7 +1352,7 @@ fn resolve_commit(dir: &Path, refspec: &str) -> Result<String, CloneError> {
     // abbreviation never is, so its miss says nothing about whether the
     // commit exists. With the objects local, `rev-parse` can match the
     // prefix.
-    match deepen_template_from_origin_refs(dir).map_err(could_not_ask)? {
+    match deepen_template_from_origin_refs(dir, Source::Origin).map_err(could_not_ask)? {
         0 => tried.push(
             "swept origin's branches and tags (origin advertises none, or no origin \
              remote is configured)"
@@ -1508,9 +1534,16 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
     run_git(dest, &["remote", "add", "origin", source_url])?;
     // Non-shallow fetch: lands the objects + `refs/remotes/origin/<branch>`
     // via origin's default tracking refspec; the tip is read from that ref,
-    // never from `FETCH_HEAD`.
+    // never from `FETCH_HEAD`, which is not written: no fetch into the
+    // mirror leaves one.
     let mut fetch = PACK_ONLY.to_vec();
-    fetch.extend(["fetch", "--no-tags", "origin", branch]);
+    fetch.extend([
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "origin",
+        branch,
+    ]);
     run_git(dest, &fetch)?;
     let tip = resolve_commit(dest, &format!("refs/remotes/origin/{branch}"))?;
     run_git(dest, &["update-ref", &format!("refs/heads/{branch}"), &tip])?;
@@ -1591,7 +1624,7 @@ fn ensure_pool_mirror(
 /// was misrouted to the wrong pool. Returns `None` if no anchor file exists.
 ///
 /// Crate-private: the anchor is internal pool state managed by
-/// [`allocate`] and [`release`], both of which hold the pool lock.
+/// [`allocate_from`] and [`release`], both of which hold the pool lock.
 /// Exposing read/write externally would make correctness depend on
 /// callers following the locking protocol.
 fn read_pool_anchor(repo_dir: &Path) -> io::Result<Option<String>> {
@@ -1611,7 +1644,7 @@ fn write_pool_anchor(repo_dir: &Path, commit: &str) -> io::Result<()> {
     std::fs::write(anchor_path(repo_dir), commit)
 }
 
-/// Outcome of the lock-protected claim phase of [`allocate`]. Tells the
+/// Outcome of the lock-protected claim phase of [`allocate_from`]. Tells the
 /// (lock-free) finishing phase which slow path it owes.
 enum AllocationClaim {
     /// A recycled slot was found, renamed into `dest`, and is ready for
@@ -1682,18 +1715,27 @@ enum AllocationClaim {
 /// owned by this process (via the record reservation) and the record
 /// file is keyed by `slot_id_for(dest)`, so its removal cannot affect
 /// any concurrent allocator's record.
+///
+/// `upstream` is the handle's binding ([`RepoPool::with_upstream`]): a bound
+/// allocation resolves `base_commit` against that source; `None` resolves
+/// against the mirror's `origin`.
 #[tracing::instrument(
     level = "info",
     name = "allocate",
-    skip(repo_dir, dest, base_commit),
+    skip(repo_dir, dest, base_commit, upstream),
     fields(
         repo_dir = %repo_dir.display(),
         dest = %dest.display(),
-        base_commit = %base_commit.as_ref(),
+        base_commit = %base_commit,
+        bound = upstream.is_some(),
     )
 )]
-fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Result<(), CloneError> {
-    let base_commit = base_commit.as_ref();
+fn allocate_from(
+    repo_dir: &Path,
+    dest: &Path,
+    base_commit: &str,
+    upstream: Option<&str>,
+) -> Result<(), CloneError> {
     // Slots clone/fetch/resolve from the pool source repo (the mirror).
     // The local variable keeps the name `template` since it threads
     // through the materialize helpers' `template` parameter unchanged.
@@ -1795,7 +1837,8 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
         target: "clone_pool::allocate",
         "allocate: entering lock-free finishing phase"
     );
-    let materialize_result = materialize_allocation(&template, repo_dir, dest, base_commit, &claim);
+    let materialize_result =
+        materialize_allocation(&template, repo_dir, dest, base_commit, &claim, upstream);
     if let Err(e) = materialize_result {
         warn!(
             target: "clone_pool::allocate",
@@ -1831,9 +1874,13 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
 /// mirror's git metadata and creates a directory under `repo_dir`, so that
 /// step is serialized against itself and against the other structural
 /// pool mutators.
-fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
+fn tip_worktree(
+    repo_dir: &Path,
+    branch: &str,
+    upstream: Option<&str>,
+) -> Result<PathBuf, CloneError> {
     let template = source_repo(repo_dir);
-    let worktree = tip_worktree_path(repo_dir, branch);
+    let worktree = tip_worktree_path(repo_dir, branch, upstream)?;
     info!(
         target: "clone_pool::tip_worktree",
         repo_dir = %repo_dir.display(),
@@ -1852,7 +1899,7 @@ fn tip_worktree(repo_dir: &Path, branch: &str) -> Result<PathBuf, CloneError> {
     // lock is taken: it is origin network I/O, and the pool lock otherwise
     // serializes every allocation in the pool, so holding it across a
     // network round-trip would stall all of them on this one resolution.
-    let tip = resolve_input_to_sha(&template, branch)?;
+    let tip = resolve_for_allocation(&template, branch, upstream)?;
 
     let _lock = PoolLock::acquire(repo_dir)?;
 
@@ -1955,7 +2002,7 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
     // through and treat `input` as a sha. `Err` propagates so genuine
     // ls-remote failures (network down, transport error) aren't
     // silently swallowed.
-    if let Some(sha) = ls_remote_lookup(template, input)? {
+    if let Some(sha) = ls_remote_lookup(template, input, Source::Origin)? {
         debug!(
             target: "clone_pool::resolve",
             input = %input,
@@ -2099,7 +2146,7 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
     // then retry the canonicalization. This is what resolves an
     // abbreviated sha: an abbreviation is a prefix matched against a
     // local object store, so the objects have to be here first.
-    let swept = match deepen_template_from_origin_refs(template) {
+    let swept = match deepen_template_from_origin_refs(template, Source::Origin) {
         Ok(0) => {
             tried.push(
                 "swept origin's branches and tags (origin advertises none, or the \
@@ -2294,6 +2341,96 @@ fn resolves_as_ref(dir: &Path, input: &str) -> io::Result<bool> {
     Ok(out.status.success() && !out.stdout.is_empty())
 }
 
+/// Resolve `input` for a handle bound to `upstream` ([`RepoPool::with_upstream`])
+/// and make sure `dir`'s object store holds the commit.
+///
+/// A name — branch, tag, `HEAD`, any advertised ref — is asked of `upstream`
+/// only, on every call: a label in `dir`, or another source's ref, never
+/// answers for a bound handle. An object id (full or abbreviated) is matched
+/// against objects only, never against a ref whose name happens to look like
+/// hex ([`commit_by_object_id`]); objects are immutable, so one already in the
+/// store, whichever source brought it, is the commit the id names. A missing
+/// commit is fetched by id from `upstream`, and an abbreviation by sweeping
+/// the history behind `upstream`'s branches and tags. Every fetch goes through
+/// the quarantine ([`quarantined_fetch`]), so the store's completeness holds
+/// for bound sources too, and none writes a ref or `FETCH_HEAD`.
+///
+/// An `upstream` that cannot be asked is a retryable error, never a miss.
+fn resolve_bound(dir: &Path, input: &str, upstream: &str) -> Result<String, CloneError> {
+    let source = Source::Url(upstream);
+    let could_not_ask = |e: io::Error| {
+        CloneError::Other(io::Error::new(
+            e.kind(),
+            format!(
+                "cannot resolve {input:?} against {upstream}: the source could not be \
+                 asked, so the name's absence is not established (retryable): {e}"
+            ),
+        ))
+    };
+    if let Some(oid) = ls_remote_lookup(dir, input, source).map_err(could_not_ask)? {
+        if !has_commit(dir, &oid)? {
+            fetch_sha_into(dir, upstream, &oid).map_err(could_not_ask)?;
+        }
+        return canonicalize_commit(dir, &oid).map_err(CloneError::from);
+    }
+    if is_full_object_id(input) || is_abbreviated_object_id(input) {
+        if let Some(sha) = commit_by_object_id(dir, input)? {
+            return Ok(sha);
+        }
+        if is_full_object_id(input) && fetch_sha_into(dir, upstream, input).is_ok() {
+            if let Some(sha) = commit_by_object_id(dir, input)? {
+                return Ok(sha);
+            }
+        }
+        deepen_template_from_origin_refs(dir, source).map_err(could_not_ask)?;
+        if let Some(sha) = commit_by_object_id(dir, input)? {
+            return Ok(sha);
+        }
+    }
+    Err(CloneError::UnresolvableRef {
+        refspec: input.to_owned(),
+        details: format!(
+            "{input:?} names no branch, tag or commit of {upstream}: asked it for an \
+             advertised ref of that name, and looked for the commit by id. Supply a \
+             branch or tag {upstream} advertises, or a commit id it serves."
+        ),
+    })
+}
+
+/// The commit `input` names as an object id (full or abbreviated), matched
+/// against `dir`'s objects only. `rev-parse --verify` would also accept a ref
+/// whose name looks like hex, so the id is first disambiguated in the object
+/// store. `Ok(None)` when no object, or more than one, matches, or the match
+/// is not a commit.
+fn commit_by_object_id(dir: &Path, input: &str) -> io::Result<Option<String>> {
+    let matches = git_output(dir, &["rev-parse", &format!("--disambiguate={input}")])?;
+    let mut matches = matches.lines();
+    let (Some(sha), None) = (matches.next(), matches.next()) else {
+        return Ok(None);
+    };
+    Ok((git_output(dir, &["cat-file", "-t", sha])? == "commit").then(|| sha.to_owned()))
+}
+
+/// [`allocate_from`] for an unbound handle. Test shorthand.
+#[cfg(test)]
+fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Result<(), CloneError> {
+    allocate_from(repo_dir, dest, base_commit.as_ref(), None)
+}
+
+/// Resolve an allocation's `input` the way its handle resolves names:
+/// against the bound upstream ([`resolve_bound`]) or against `origin`
+/// ([`resolve_input_to_sha`]).
+fn resolve_for_allocation(
+    template: &Path,
+    input: &str,
+    upstream: Option<&str>,
+) -> Result<String, CloneError> {
+    match upstream {
+        Some(upstream) => resolve_bound(template, input, upstream),
+        None => resolve_input_to_sha(template, input),
+    }
+}
+
 /// Whether `input` addresses a commit by object id, so that allocation may
 /// serve it straight from the pool's mirror without asking origin what it
 /// names — the retain fast path.
@@ -2308,8 +2445,14 @@ fn resolves_as_ref(dir: &Path, input: &str) -> io::Result<bool> {
 ///
 /// An `Err` means the question could not be answered; callers skip the fast
 /// path rather than guess, and ordinary resolution decides.
-fn is_local_sha_input(repo_dir: &Path, input: &str) -> io::Result<bool> {
+fn is_local_sha_input(repo_dir: &Path, input: &str, upstream: Option<&str>) -> io::Result<bool> {
     let full = is_full_object_id(input);
+    // A bound handle takes only a full id here: a prefix could match a ref
+    // in the mirror, which never answers for a bound source, so it goes to
+    // [`resolve_bound`], which matches ids against objects alone.
+    if upstream.is_some() {
+        return Ok(full);
+    }
     if !full && !is_abbreviated_object_id(input) {
         return Ok(false);
     }
@@ -2317,7 +2460,7 @@ fn is_local_sha_input(repo_dir: &Path, input: &str) -> io::Result<bool> {
     if resolves_as_ref(&mirror, input)? {
         return Ok(false);
     }
-    if !full && ls_remote_lookup(&mirror, input)?.is_some() {
+    if !full && ls_remote_lookup(&mirror, input, Source::Origin)?.is_some() {
         return Ok(false);
     }
     Ok(true)
@@ -2373,8 +2516,8 @@ fn stderr_summary(text: &str) -> String {
 /// hidden namespaces some hosts advertise (a forge's per-pull-request
 /// refs, say) can outnumber the branches by orders of magnitude and hold
 /// nothing a caller names.
-fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
-    let refs = ls_remote_all_refs(template)?;
+fn deepen_template_from_origin_refs(template: &Path, source: Source) -> io::Result<usize> {
+    let refs = ls_remote_all_refs(template, source)?;
     if refs.is_empty() {
         return Ok(0);
     }
@@ -2393,7 +2536,7 @@ fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
     // writes no ref, so concurrent sweeps have nothing to contend over.
     for chunk in refs.chunks(256) {
         let tips: Vec<&str> = chunk.iter().map(|(sha, _)| sha.as_str()).collect();
-        let mut args: Vec<&str> = vec!["--no-tags", "--no-write-fetch-head", "origin"];
+        let mut args: Vec<&str> = vec!["--no-tags", "--no-write-fetch-head", source.arg()];
         args.extend_from_slice(&tips);
         quarantined_fetch(template, &args, &tips)?;
     }
@@ -2407,15 +2550,36 @@ fn deepen_template_from_origin_refs(template: &Path) -> io::Result<usize> {
 /// upstream can still serve commits its own object store already holds.
 /// An origin that is configured but cannot be asked is an error — an
 /// empty list would read as "origin has nothing", which it has not said.
-fn ls_remote_all_refs(template: &Path) -> io::Result<Vec<(String, String)>> {
-    if !origin_configured(template)? {
+fn ls_remote_all_refs(template: &Path, source: Source) -> io::Result<Vec<(String, String)>> {
+    if matches!(source, Source::Origin) && !origin_configured(template)? {
         return Ok(Vec::new());
     }
     let stdout = git_output(
         template,
-        &["ls-remote", "--refs", "--heads", "--tags", "origin"],
+        &["ls-remote", "--refs", "--heads", "--tags", source.arg()],
     )?;
     Ok(stdout.lines().filter_map(parse_ls_remote_line).collect())
+}
+
+/// Where a pool operation asks about names and fetches history from: the
+/// mirror's own `origin`, or a source a handle is bound to
+/// ([`RepoPool::with_upstream`]). A bound source is passed to git as a URL
+/// or path on the command line, so it never changes the mirror's
+/// configuration or remote-tracking refs.
+#[derive(Clone, Copy, Debug)]
+enum Source<'a> {
+    Origin,
+    Url(&'a str),
+}
+
+impl<'a> Source<'a> {
+    /// The argument git takes for this source: the remote name or the URL.
+    fn arg(self) -> &'a str {
+        match self {
+            Source::Origin => "origin",
+            Source::Url(url) => url,
+        }
+    }
 }
 
 /// `git ls-remote --exit-code origin <input>` — ask origin whether
@@ -2462,13 +2626,13 @@ fn ls_remote_all_refs(template: &Path) -> io::Result<Vec<(String, String)>> {
 /// that's the commit callers want to check out. Lightweight tags
 /// report only the commit sha (no `^{}` entry), so the same logic
 /// works uniformly.
-fn ls_remote_lookup(template: &Path, input: &str) -> io::Result<Option<String>> {
+fn ls_remote_lookup(template: &Path, input: &str, source: Source) -> io::Result<Option<String>> {
     // `ls-remote`'s patterns match the *tail* of a refname, so `foo` also
     // lists `refs/heads/team/foo` and `refs/pull/1/foo`. Ask once for
     // `<input>` and `<input>^{}` (the peeled line of an annotated tag), then
     // keep only a line whose name is exactly one this input can name.
     let deref_pattern = format!("{input}^{{}}");
-    let (status, stdout) = run_ls_remote(template, &[input, &deref_pattern])?;
+    let (status, stdout) = run_ls_remote(template, &[input, &deref_pattern], source)?;
     if !matches!(status, LsRemoteStatus::Match) {
         return Ok(None);
     }
@@ -2543,17 +2707,22 @@ enum LsRemoteStatus {
 /// ls-remote's stderr to classify the "no origin" case. The
 /// post-ls-remote dispatch is then purely exit-code based:
 /// 0 → `Match`, 2 → `NoMatch`, anything else → `Err`.
-fn run_ls_remote(template: &Path, patterns: &[&str]) -> io::Result<(LsRemoteStatus, String)> {
+fn run_ls_remote(
+    template: &Path,
+    patterns: &[&str],
+    source: Source,
+) -> io::Result<(LsRemoteStatus, String)> {
     // Probe origin config first. Exit code is git's API for this query;
     // no stderr inspection. If origin is not configured (local-only
     // templates, exotic setups), short-circuit to `NoOrigin` so the
     // resolver can still serve commits already present in the template
     // ODB.
-    if !origin_configured(template)? {
+    // A bound source is always configured: it is the URL itself.
+    if matches!(source, Source::Origin) && !origin_configured(template)? {
         return Ok((LsRemoteStatus::NoOrigin, String::new()));
     }
 
-    let mut args: Vec<&str> = vec!["ls-remote", "--exit-code", "origin"];
+    let mut args: Vec<&str> = vec!["ls-remote", "--exit-code", source.arg()];
     args.extend_from_slice(patterns);
     let start = std::time::Instant::now();
     let output = Command::new("git")
@@ -2596,13 +2765,15 @@ fn run_ls_remote(template: &Path, patterns: &[&str]) -> io::Result<(LsRemoteStat
                 "git subprocess exited non-zero"
             );
             Err(io::Error::other(format!(
-                "git ls-remote --exit-code origin {patterns:?} in {} failed: {}",
+                "git ls-remote --exit-code {} {patterns:?} in {} failed: {}",
+                source.arg(),
                 template.display(),
                 stderr.trim()
             )))
         }
         None => Err(io::Error::other(format!(
-            "git ls-remote --exit-code origin {patterns:?} in {} terminated by signal",
+            "git ls-remote --exit-code {} {patterns:?} in {} terminated by signal",
+            source.arg(),
             template.display()
         ))),
     }
@@ -2711,7 +2882,7 @@ fn try_fetch_retain_only_commit_into(
     Ok(true)
 }
 
-/// Lock-free finishing pass for [`allocate`]. Performs whichever git
+/// Lock-free finishing pass for [`allocate_from`]. Performs whichever git
 /// work the claim phase ([`AllocationClaim`]) deferred:
 ///
 /// - [`AllocationClaim::RecycledSlot`]: `dest` already holds a renamed
@@ -2764,6 +2935,7 @@ fn materialize_allocation(
     dest: &Path,
     base_commit: &str,
     claim: &AllocationClaim,
+    upstream: Option<&str>,
 ) -> Result<(), CloneError> {
     let claim_kind: &str = match claim {
         AllocationClaim::RecycledSlot => "RecycledSlot",
@@ -2838,7 +3010,7 @@ fn materialize_allocation(
                 // retain hit — including an abbreviated one, which
                 // `try_fetch_retain_only_commit_into` resolves to a full sha
                 // itself before fetching.
-                let retain_probe = match is_local_sha_input(repo_dir, base_commit) {
+                let retain_probe = match is_local_sha_input(repo_dir, base_commit, upstream) {
                     Ok(true) => try_fetch_retain_only_commit_into(repo_dir, dest, base_commit),
                     Ok(false) => Ok(false),
                     Err(e) => Err(e),
@@ -2871,7 +3043,7 @@ fn materialize_allocation(
                     input = %base_commit,
                     "materialize: retain miss; calling resolve_input_to_sha"
                 );
-                let resolved = resolve_input_to_sha(template, base_commit)?;
+                let resolved = resolve_for_allocation(template, base_commit, upstream)?;
                 debug!(
                     target: "clone_pool::materialize",
                     resolved_sha = %resolved,
@@ -2986,7 +3158,7 @@ fn materialize_allocation(
             // asking origin for the branch's current one.
             // `is_local_sha_input` asks git — the mirror, and origin for an
             // abbreviation — rather than guessing from the input's shape.
-            let local_sha = match is_local_sha_input(repo_dir, base_commit) {
+            let local_sha = match is_local_sha_input(repo_dir, base_commit, upstream) {
                 Ok(local) => local,
                 Err(e) => {
                     debug!(
@@ -3060,7 +3232,7 @@ fn materialize_allocation(
                 input = %base_commit,
                 "materialize: FreshClone - resolving and cloning from template"
             );
-            let resolved = resolve_input_to_sha(template, base_commit)?;
+            let resolved = resolve_for_allocation(template, base_commit, upstream)?;
             clone_local(template, dest)?;
             debug!(
                 target: "clone_pool::materialize",
@@ -3321,7 +3493,7 @@ fn strip_retained_refs(clone_dir: &Path) -> io::Result<()> {
 /// 5. drop the allocation record
 ///
 /// The anchor check must be under the lock to close a TOCTOU against a
-/// concurrent [`allocate`] that may be writing the anchor for a brand-new
+/// concurrent [`allocate_from`] that may be writing the anchor for a brand-new
 /// pool. Lock-hold is bounded by the cost of `git clean -fd`, which
 /// scales with the *untracked* footprint of the clone (build artifacts,
 /// generated files) — not by tracked-file changes. For pools backed by
@@ -3391,14 +3563,14 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
 /// need to preserve WIP must [`retain_commits`] first (exactly as they
 /// would before [`release`]).
 ///
-/// Lock scoping mirrors [`allocate`]: the pool lock guards only the
+/// Lock scoping mirrors [`allocate_from`]: the pool lock guards only the
 /// brief check against shared pool state, and the slow git work runs
 /// lock-free so concurrent pool operations are not stalled by a slow
 /// upstream.
 ///
 /// 1. Lock held — anchor check: reject a clone misrouted from another
 ///    pool. The anchor is shared pool state, so the read is serialized
-///    against a concurrent [`allocate`] that may be writing it for a
+///    against a concurrent [`allocate_from`] that may be writing it for a
 ///    brand-new pool.
 /// 2. Lock-free — materialize at `new_commit`:
 ///    - fetch `new_commit` if absent: from the template, then the retain
@@ -3410,9 +3582,9 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
 ///
 /// Phase 2 touches only the live clone's own working tree and object
 /// store; the template and retain repo are read as remotes (fetched
-/// from, never written), exactly as [`allocate`]'s lock-free finishing
+/// from, never written), exactly as [`allocate_from`]'s lock-free finishing
 /// phase does. The clone already holds a live allocation record and is
-/// never visible to a concurrent [`allocate`]'s slot scan, so no shared
+/// never visible to a concurrent [`allocate_from`]'s slot scan, so no shared
 /// pool state is read or written outside the lock.
 fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<()> {
     // ----------------------------------------------------------------
@@ -3506,7 +3678,7 @@ fn clean_clones(repo_dir: &Path) -> io::Result<()> {
 /// depends on how `clone_dir` was obtained — and is then anchored under
 /// the encoded `namespace`'s ref path (see [`refname::wip_ref`]) so the
 /// objects survive the clone being released back to the pool. Future
-/// iterations can recover these commits via [`allocate`], which checks
+/// iterations can recover these commits via [`allocate_from`], which checks
 /// the retained refs before falling back to a template clone.
 ///
 /// `namespace` scopes the retained refs, e.g. `"pr-3"`. This allows
@@ -3890,7 +4062,7 @@ struct AllocationEnvelope {
 /// to the same directory still hash differently.
 ///
 /// `canonicalize` is deliberately not used — it requires the path to
-/// exist, but [`allocate`] writes the record *before* materializing
+/// exist, but [`allocate_from`] writes the record *before* materializing
 /// `dest`. Lexical normalization stays consistent across allocate /
 /// release / adopt regardless of whether `dest` exists yet.
 fn slot_id_for(dest: &Path) -> String {
@@ -4066,7 +4238,7 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 /// failure).
 ///
 /// Safe to call multiple times; holds the same exclusive `flock` as
-/// [`allocate`] and [`release`] so it never races them.
+/// [`allocate_from`] and [`release`] so it never races them.
 ///
 /// Returns `CloneError`, not `io::Error`, because it propagates
 /// [`reclaim_one`]'s errors verbatim. An `io::Result` here would
@@ -4220,7 +4392,7 @@ impl CloneError {
     /// Known follow-up: a `fatal: unable to read tree` or
     /// `reference is not a tree` failure currently routes through
     /// [`CloneError::Other`] and reports as retryable. After the
-    /// `acquire`-time origin refresh in [`allocate`], that error
+    /// `acquire`-time origin refresh in [`allocate_from`], that error
     /// indicates a real inconsistency (corrupted bare, partial fetch)
     /// rather than the stale-template race it used to mask — a future
     /// classification pass should escalate it (probably via a new
@@ -4358,6 +4530,7 @@ impl Pool {
     /// Handle for the named repo within this pool. Idempotent — no I/O.
     pub fn repo(&self, name: &str) -> RepoPool {
         RepoPool {
+            upstream: None,
             root: self.root.join(name),
         }
     }
@@ -4377,7 +4550,7 @@ impl Pool {
         entries.sort_by_key(|e| e.file_name());
         Ok(entries
             .into_iter()
-            .map(|e| RepoPool { root: e.path() })
+            .map(|e| RepoPool::open(e.path()))
             .collect())
     }
 
@@ -4391,18 +4564,56 @@ impl Pool {
     }
 }
 
-/// A single repo's pool — owns one template, recycled slots, retain
-/// repo, anchor, and allocation records. All clones produced by this
-/// pool share a single anchor commit (the template's HEAD at first
-/// allocation), enforced by [`AllocatedClone::release`].
+/// A single repo's pool — owns one mirror, recycled slots, anchor, and
+/// allocation records. All clones produced by this pool share a single
+/// anchor commit (the mirror's HEAD at first allocation), enforced by
+/// [`AllocatedClone::release`].
 ///
-/// Serializes transparently as its umbrella directory path string (via
-/// `serde`), so callers can persist a `RepoPool` field in their config
-/// without writing custom (de)serialization.
+/// A handle is unbound, or bound to an upstream source by
+/// [`Self::with_upstream`]. Unbound handles serialize as their umbrella
+/// directory path string; bound handles as an object holding `root` and
+/// `upstream`. Both forms deserialize.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(from = "RepoPoolWire", into = "RepoPoolWire")]
 pub struct RepoPool {
     root: PathBuf,
+    upstream: Option<String>,
+}
+
+/// [`RepoPool`]'s serialized form: a bare path when unbound.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum RepoPoolWire {
+    Root(PathBuf),
+    Bound {
+        root: PathBuf,
+        #[serde(default)]
+        upstream: Option<String>,
+    },
+}
+
+impl From<RepoPoolWire> for RepoPool {
+    fn from(wire: RepoPoolWire) -> Self {
+        match wire {
+            RepoPoolWire::Root(root) => Self {
+                root,
+                upstream: None,
+            },
+            RepoPoolWire::Bound { root, upstream } => Self { root, upstream },
+        }
+    }
+}
+
+impl From<RepoPool> for RepoPoolWire {
+    fn from(pool: RepoPool) -> Self {
+        match pool.upstream {
+            None => Self::Root(pool.root),
+            upstream => Self::Bound {
+                root: pool.root,
+                upstream,
+            },
+        }
+    }
 }
 
 /// Result of [`RepoPool::reachable`] — whether a sha is durably held by
@@ -4577,6 +4788,40 @@ impl RepoPool {
     pub fn open(repo_dir: impl AsRef<Path>) -> Self {
         Self {
             root: repo_dir.as_ref().to_path_buf(),
+            upstream: None,
+        }
+    }
+
+    /// Bind this handle's upstream operations to `upstream` — a git URL or
+    /// a local repository path — without changing the pool's configuration.
+    ///
+    /// A bound handle resolves names, fetches history, checks fast-forward
+    /// eligibility and pushes against `upstream` instead of the mirror's
+    /// `origin`. Everything stored stays shared by pool root: the mirror's
+    /// objects, retained refs, locks, recycled slots and allocation records.
+    /// Clones the handle allocates or adopts, and the handle itself when
+    /// serialized, keep the binding. The string is kept as given, so use an
+    /// absolute path for a handle that crosses process boundaries.
+    ///
+    /// A bound handle resolves branch and tag names, `HEAD`, and full or
+    /// abbreviated commit ids. Names are asked of `upstream` on every call;
+    /// a ref in the mirror, whatever it is named, never answers for one.
+    /// Commits it fetches land in the shared mirror through the same
+    /// quarantine as every other fetch, and write no ref and no
+    /// `FETCH_HEAD`. Operations that name a remote or a source explicitly
+    /// (initialization, [`Self::push_retained_branch_to_remote`]) are
+    /// unaffected.
+    pub fn with_upstream(mut self, upstream: impl Into<String>) -> Self {
+        self.upstream = Some(upstream.into());
+        self
+    }
+
+    /// Where this handle's upstream operations go: the bound source, or the
+    /// mirror's `origin` URL.
+    fn upstream_url(&self) -> io::Result<String> {
+        match &self.upstream {
+            Some(upstream) => Ok(upstream.clone()),
+            None => template_origin_url(&self.root),
         }
     }
 
@@ -4646,8 +4891,12 @@ impl RepoPool {
     /// mirror, and return its SHA. Always asks origin: the mirror's own
     /// branch labels are never read back as the answer, so a branch
     /// deleted upstream is an error rather than its last recorded tip.
-    /// The mirror must already exist.
+    /// The mirror must already exist. A bound handle reads the tip from its
+    /// upstream and lands the commit without creating a branch label.
     pub fn ensure_branch(&self, branch: &str) -> Result<Sha, CloneError> {
+        if self.upstream.is_some() {
+            return self.resolve(branch);
+        }
         ensure_branch(&self.root, branch).map(Sha::new)
     }
 
@@ -4661,8 +4910,16 @@ impl RepoPool {
     /// the branch first lands and never advanced — so no call makes a later
     /// `resolve` of a branch name current. For upstream's current tip, use
     /// the SHA [`Self::ensure_branch`] returns.
+    ///
+    /// A bound handle ([`Self::with_upstream`]) asks its upstream for every
+    /// name on every call, so the staleness contract does not apply to it.
     pub fn resolve(&self, refspec: impl AsRef<str>) -> Result<Sha, CloneError> {
-        resolve_commit(&source_repo(&self.root), refspec.as_ref()).map(Sha::new)
+        let mirror = source_repo(&self.root);
+        match &self.upstream {
+            Some(upstream) => resolve_bound(&mirror, refspec.as_ref(), upstream),
+            None => resolve_commit(&mirror, refspec.as_ref()),
+        }
+        .map(Sha::new)
     }
 
     /// Ensure a read-only worktree checked out at `branch`'s current tip
@@ -4679,8 +4936,12 @@ impl RepoPool {
     /// ls-remotes origin for the authoritative sha and lands its objects
     /// with a sha-direct fetch, never advancing `refs/heads/*`, so it stays
     /// lock-free and race-safe against concurrent allocations.
+    ///
+    /// A bound handle reads the tip from its upstream, and its worktree is
+    /// keyed by source and branch, so handles bound to different sources
+    /// never share one.
     pub fn tip_worktree(&self, branch: &str) -> Result<PathBuf, CloneError> {
-        tip_worktree(&self.root, branch)
+        tip_worktree(&self.root, branch, self.upstream.as_deref())
     }
 
     /// Record `sha` in the durable merged-sha ledger
@@ -4763,10 +5024,16 @@ impl RepoPool {
         dest: &Path,
         base_commit: impl AsRef<str>,
     ) -> Result<AllocatedClone, CloneError> {
-        allocate(&self.root, dest, base_commit.as_ref())?;
+        allocate_from(
+            &self.root,
+            dest,
+            base_commit.as_ref(),
+            self.upstream.as_deref(),
+        )?;
         Ok(AllocatedClone {
             path: dest.to_path_buf(),
             repo_root: self.root.clone(),
+            upstream: self.upstream.clone(),
         })
     }
 
@@ -4833,6 +5100,7 @@ impl RepoPool {
         Ok(AllocatedClone {
             path,
             repo_root: self.root.clone(),
+            upstream: self.upstream.clone(),
         })
     }
 
@@ -4973,7 +5241,7 @@ impl RepoPool {
         sha: &Sha,
         target_branch: &str,
     ) -> Result<PreflightResult, CloneError> {
-        let upstream_url = template_origin_url(&self.root)?;
+        let upstream_url = self.upstream_url()?;
         let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(CloneError::Other(io::Error::new(
@@ -5015,7 +5283,8 @@ impl RepoPool {
     /// stale lease, returns [`PushOutcome::LeaseStale`] with the current
     /// upstream SHA so the caller can re-preflight and retry.
     ///
-    /// Pushes directly from the mirror to its `origin` remote — no
+    /// Pushes directly from the mirror to the handle's upstream (the
+    /// mirror's `origin` when unbound) — no
     /// working clone is allocated. It reads (does not structurally mutate)
     /// the mirror and so does not take the retain lock; reading concurrently
     /// with a retain write is safe via git's object database, and the
@@ -5039,7 +5308,7 @@ impl RepoPool {
         target_branch: &str,
         expected_target_at: &Sha,
     ) -> Result<PushOutcome, CloneError> {
-        let upstream_url = template_origin_url(&self.root)?;
+        let upstream_url = self.upstream_url()?;
         let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(CloneError::Other(io::Error::new(
@@ -5404,17 +5673,19 @@ impl RepoPool {
         }
     }
 
-    /// Read the current upstream tip of `branch` (the template's `origin`),
+    /// Read the current tip of `branch` on the handle's upstream (the
+    /// mirror's `origin` when unbound),
     /// or `None` if the branch does not exist upstream. Pure read
     /// (`git ls-remote`); takes no locks, mutates nothing. Use to resolve a
     /// topic branch's live tip — e.g. when integrating it into another
     /// branch — without going through the staler template label.
     pub fn upstream_tip(&self, branch: &str) -> Result<Option<Sha>, CloneError> {
-        let upstream_url = template_origin_url(&self.root)?;
+        let upstream_url = self.upstream_url()?;
         Ok(ls_remote_branch(&upstream_url, branch)?.map(Sha::new))
     }
 
-    /// Create `branch` on the template's upstream at `base_ref`'s current
+    /// Create `branch` on the handle's upstream (the mirror's `origin` when
+    /// unbound) at `base_ref`'s current
     /// tip if it does not already exist. Idempotent: an existing branch is
     /// reported as [`EnsureBranchOutcome::AlreadyExists`] (with its current
     /// tip) and no push happens.
@@ -5423,7 +5694,7 @@ impl RepoPool {
     /// that targets a not-yet-existing branch creates it here, rooted at the
     /// repo's default branch. `base_ref` is resolved against the upstream
     /// (`ls-remote`), so the branch is rooted at the *live* base tip, not a
-    /// stale template label.
+    /// stale mirror label.
     ///
     /// The create push is plain (no `--force`): if a concurrent caller
     /// created the branch between the existence probe and the push, the push
@@ -5440,7 +5711,7 @@ impl RepoPool {
         branch: &str,
         base_ref: &str,
     ) -> Result<EnsureBranchOutcome, CloneError> {
-        let upstream_url = template_origin_url(&self.root)?;
+        let upstream_url = self.upstream_url()?;
         // Already present? Idempotent no-op.
         if let Some(at) = ls_remote_branch(&upstream_url, branch)? {
             return Ok(EnsureBranchOutcome::AlreadyExists {
@@ -5552,13 +5823,15 @@ impl RepoPool {
 /// typed handle through durable boundaries (workflow journals, IPC,
 /// on-disk state) instead of degrading it to a raw path and
 /// reconstructing via [`RepoPool::adopt`] on the other side. The wire
-/// format encodes both the clone path and the originating pool's
-/// umbrella, so a Deserialize'd handle remains bound to its
-/// originating pool.
+/// format encodes the clone path, the originating pool's umbrella, and
+/// the pool handle's upstream binding if it has one, so a deserialized
+/// handle keeps its pool and its source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocatedClone {
     path: PathBuf,
     repo_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upstream: Option<String>,
 }
 
 impl AllocatedClone {
@@ -5622,8 +5895,17 @@ impl AllocatedClone {
     /// unreachable from `commit`. Callers needing to preserve WIP must
     /// [`RepoPool::retain_commits`] first, just as they would before
     /// [`Self::release`].
+    ///
+    /// A clone of a bound handle ([`RepoPool::with_upstream`]) resolves
+    /// `commit` against its upstream, landing it in the mirror first.
     pub fn reuse_at(&self, commit: impl AsRef<str>) -> Result<(), CloneError> {
-        reuse_at(&self.path, &self.repo_root, commit.as_ref()).map_err(CloneError::from)
+        let commit = match &self.upstream {
+            Some(upstream) => {
+                resolve_bound(&source_repo(&self.repo_root), commit.as_ref(), upstream)?
+            }
+            None => commit.as_ref().to_owned(),
+        };
+        reuse_at(&self.path, &self.repo_root, &commit).map_err(CloneError::from)
     }
 
     /// Current HEAD as a full 40-char SHA.
@@ -5636,15 +5918,34 @@ impl AllocatedClone {
     /// Resolve any refspec (branch, tag, SHA, `HEAD`, ...) in the clone.
     /// Mirrors [`RepoPool::resolve`] but operates on the clone, useful
     /// after callers create or advance refs within it.
+    ///
+    /// The clone's own refs and `HEAD` answer first, so a branch the caller
+    /// created in it resolves to that branch. On a miss, a clone of a bound
+    /// handle asks its upstream ([`RepoPool::with_upstream`]).
     pub fn resolve(&self, refspec: impl AsRef<str>) -> Result<Sha, CloneError> {
-        resolve_commit(&self.path, refspec.as_ref()).map(Sha::new)
+        let refspec = refspec.as_ref();
+        if let Some(upstream) = &self.upstream {
+            if let Ok(sha) = canonicalize_commit(&self.path, refspec) {
+                return Ok(Sha::new(sha));
+            }
+            return resolve_bound(&self.path, refspec, upstream).map(Sha::new);
+        }
+        resolve_commit(&self.path, refspec).map(Sha::new)
     }
 
     /// Fetch any missing objects from the pool's mirror into the clone,
     /// without releasing or re-allocating. Use when the source repo has
     /// advanced since allocation and the caller needs to pick up new
     /// commits in-flight.
+    ///
+    /// A clone of a bound handle ([`RepoPool::with_upstream`]) fetches the
+    /// history behind its upstream's branches and tags instead, writing no
+    /// ref.
     pub fn fetch_from_template(&self) -> Result<(), CloneError> {
+        if let Some(upstream) = &self.upstream {
+            deepen_template_from_origin_refs(&self.path, Source::Url(upstream))?;
+            return Ok(());
+        }
         let template = source_repo(&self.repo_root);
         let template_str = template
             .to_str()
@@ -5906,7 +6207,11 @@ pub mod testing {
     /// [`super::RepoPool::adopt`]. Test-only — production code must use
     /// one of those instead.
     pub fn allocated_clone_for_tests(path: PathBuf, repo_root: PathBuf) -> AllocatedClone {
-        AllocatedClone { path, repo_root }
+        AllocatedClone {
+            path,
+            repo_root,
+            upstream: None,
+        }
     }
 }
 
@@ -10160,7 +10465,7 @@ mod tests {
                 let b = Arc::clone(&barrier);
                 let worker = thread::spawn(move || {
                     b.wait();
-                    tip_worktree(&rd_worker, &branch_worker)
+                    tip_worktree(&rd_worker, &branch_worker, None)
                 });
 
                 // Separate fd on the pool lock for non-blocking probing.
@@ -10263,6 +10568,7 @@ mod tests {
             &dest,
             "8f2e0f2",
             &AllocationClaim::RecycledSlot,
+            None,
         )
         .expect_err("an unresolvable commit-ish must not materialize");
 
