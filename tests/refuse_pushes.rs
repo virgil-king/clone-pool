@@ -147,7 +147,11 @@ fn a_push_from_a_recycled_clone_leaves_the_mirror_unchanged() {
 fn allocation_restores_the_refusal_on_a_mirror_without_it() {
     let (_tmp, pool_dir, repo, tip) = pool_with_main();
     let mirror = repo.source_path();
-    common::git(&mirror, &["config", "--unset-all", "receive.hideRefs"]);
+    // A later negation un-hides branches although `refs` is still listed.
+    common::git(
+        &mirror,
+        &["config", "--add", "receive.hideRefs", "!refs/heads/"],
+    );
     common::git(&mirror, &["config", "receive.maxInputSize", "0"]);
     let clone = repo
         .allocate(&pool_dir.join("upgraded"), tip.as_str())
@@ -156,8 +160,10 @@ fn allocation_restores_the_refusal_on_a_mirror_without_it() {
         common::git(
             &mirror,
             &["config", "--local", "--get-all", "receive.hideRefs"]
-        ),
-        "refs"
+        )
+        .lines()
+        .last(),
+        Some("refs")
     );
     assert_eq!(
         common::git(

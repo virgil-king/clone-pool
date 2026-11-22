@@ -1476,11 +1476,9 @@ const MAX_PUSH_INPUT: &str = "1";
 /// Callers hold the pool lock, so two writers never race on the config
 /// file's lock.
 fn refuse_pushes(mirror: &Path) -> io::Result<()> {
-    // Multi-valued: any entry equal to the value hides everything.
-    if !local_config_values(mirror, "receive.hideRefs")?
-        .iter()
-        .any(|value| value == HIDE_ALL_REFS)
-    {
+    // Multi-valued, and git takes the last entry that matches a ref, so
+    // `refs` hides everything only as the last entry; `--add` appends it.
+    if local_config_values(mirror, "receive.hideRefs")?.last() != Some(&HIDE_ALL_REFS.to_string()) {
         run_git(
             mirror,
             &[
@@ -1819,9 +1817,8 @@ fn allocate_from(
     //
     // Makes sure the mirror refuses pushes, establishes the anchor on
     // first use, reserves `dest` via an allocation record so a crash
-    // mid-materialize is recoverable, and
-    // either claims a recycled slot (renaming it to `dest`) or decides
-    // we'll fresh-clone. The lock is dropped when this block returns —
+    // mid-materialize is recoverable, and either claims a recycled slot
+    // (renaming it to `dest`) or decides we'll fresh-clone. The lock is dropped when this block returns —
     // before any slow git work runs.
     // ----------------------------------------------------------------
     debug!(target: "clone_pool::allocate", "allocate: acquiring pool lock");

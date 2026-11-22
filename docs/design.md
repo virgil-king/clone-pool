@@ -121,8 +121,8 @@ rules keep it:
   receive-pack moves it out of its own quarantine, and
   `receive.hideRefs=refs` hides every ref, so an update to one (including
   a delete, which carries no pack) is rejected. Hidden refs alone are not
-  enough: before git 2.36, receive-pack still moved the objects of a
-  rejected push into the store. A refused push leaves the mirror's refs
+  enough: on git before 2.36, receive-pack moves a rejected push's objects
+  into the store. A refused push leaves the mirror's refs
   and objects as they were; while it runs, receive-pack creates and
   removes its quarantine directory inside `objects/`. The refusal is
   mirror config rather than a `pre-receive` hook because receive-pack
@@ -225,9 +225,9 @@ phases:
 
 1. **Claim**, under the pool lock: make sure the mirror refuses pushes
    (see [Present means complete](#present-means-complete)); on a pool's
-   first allocation, write the anchor; write the allocation record that reserves `dest`; then rename a
-   recycled slot into `dest` (preferring one that already contains the
-   commit) or decide to clone fresh.
+   first allocation, write the anchor; write the allocation record that
+   reserves `dest`; then rename a recycled slot into `dest` (preferring one
+   that already contains the commit) or decide to clone fresh.
 2. **Materialize**, with no lock held: resolve the commit (which may ask
    upstream and fetch into the mirror, as in
    [Names and commits](#names-and-commits)), bring it from the mirror
