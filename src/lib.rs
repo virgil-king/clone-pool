@@ -5940,8 +5940,9 @@ impl AllocatedClone {
     /// build sandbox that needs to fetch a PR's head ref from a fork's
     /// URL, or a workflow that has pre-configured a named remote and
     /// wants to update a specific refspec from it. To move the clone onto
-    /// a commit the pool can serve, use [`Self::reuse_at`]; for a commit
-    /// the mirror retains, [`Self::stage_retained_commit`].
+    /// a commit the pool can serve, use [`Self::reuse_at`]; to bring a
+    /// commit the mirror retains into the clone without moving `HEAD`,
+    /// use [`Self::stage_retained_commit`].
     pub fn fetch(&self, remote: &str, refspec: &str) -> Result<(), CloneError> {
         run_git(&self.path, &["fetch", remote, refspec]).map_err(CloneError::from)
     }
