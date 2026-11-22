@@ -10940,8 +10940,17 @@ mod import_tests {
         sweep_stale_quarantines(&root);
         assert!(dir.exists(), "a live quarantine survives the sweep");
 
-        // A dead owner: its handle closes without the directory going.
+        // A dead owner: its lock is gone and its directory stays. The lock
+        // is released with `LOCK_UN` before the handle closes, because a
+        // `flock` lock belongs to the open file description: a `git` child
+        // another test forks while the handle is open holds a descriptor
+        // for it until that child execs, so closing the handle alone can
+        // leave the lock held past this line. `LOCK_UN` releases it through
+        // any descriptor.
         let (kept, owner) = live.into_parts();
+        // SAFETY: flock on a file descriptor this test owns.
+        let unlocked = unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_UN) };
+        assert_eq!(unlocked, 0, "{}", io::Error::last_os_error());
         drop(owner);
         sweep_stale_quarantines(&root);
         assert!(!kept.exists(), "a dead owner's quarantine is swept");
