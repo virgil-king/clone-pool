@@ -186,7 +186,6 @@ fn model_loop(harness: &Harness, pool: &Pool, seed: u64, iters: usize) {
                 assert_eq!(l.clone.resolve("HEAD").unwrap(), l.sha);
                 let owner = pool.repo(REPO_NAMES[l.repo_idx]);
                 assert_eq!(owner.adopt(l.clone.path()).unwrap().path(), l.clone.path());
-                l.clone.fetch_from_template().expect("fetch_from_template");
                 let known = &harness.shas[rng.below(harness.shas.len())];
                 assert_eq!(&owner.resolve(known).unwrap(), known);
                 let raw = l.sha.as_str().to_string();

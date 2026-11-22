@@ -9,9 +9,9 @@
 //!   reclaim, clean.
 //! - [`AllocatedClone`] — a live allocation. Path access, head/resolve,
 //!   cleanliness probes (`is_clean`, `has_uncommitted_changes`, and a
-//!   structured `status` snapshot), reset, discard, fetch (from the
-//!   mirror — or the bound upstream, for a bound clone — or any
-//!   remote/URL), release.
+//!   structured `status` snapshot), reset, reuse at another commit,
+//!   discard, stage a retained commit, fetch from any remote/URL,
+//!   release.
 //!
 //! The design — how objects enter the mirror, retention and the merge
 //! ledger, bound upstreams, locking and garbage collection — is described
@@ -5926,26 +5926,6 @@ impl AllocatedClone {
         resolve_commit(&self.path, refspec).map(Sha::new)
     }
 
-    /// Fetch any missing objects from the pool's mirror into the clone,
-    /// without releasing or re-allocating. Use when the source repo has
-    /// advanced since allocation and the caller needs to pick up new
-    /// commits in-flight.
-    ///
-    /// A clone of a bound handle ([`RepoPool::with_upstream`]) fetches the
-    /// history behind its upstream's branches and tags instead, writing no
-    /// ref.
-    pub fn fetch_from_template(&self) -> Result<(), CloneError> {
-        if let Some(upstream) = &self.upstream {
-            deepen_template_from_origin_refs(&self.path, Source::Url(upstream))?;
-            return Ok(());
-        }
-        let template = source_repo(&self.repo_root);
-        let template_str = template
-            .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
-        run_git(&self.path, &["fetch", template_str]).map_err(CloneError::from)
-    }
-
     /// Fetch from an arbitrary remote into the clone. Runs
     /// `git -C <clone> fetch <remote> <refspec>`.
     ///
@@ -5956,10 +5936,12 @@ impl AllocatedClone {
     /// caller's responsibility (e.g. via `git -C <clone.path()> remote
     /// add ...` before calling, or by passing a URL directly).
     ///
-    /// Use this when [`Self::fetch_from_template`] isn't enough — e.g. a
+    /// Use this to bring in history clone-pool does not track — e.g. a
     /// build sandbox that needs to fetch a PR's head ref from a fork's
     /// URL, or a workflow that has pre-configured a named remote and
-    /// wants to update a specific refspec from it.
+    /// wants to update a specific refspec from it. To move the clone onto
+    /// a commit the pool can serve, use [`Self::reuse_at`]; for a commit
+    /// the mirror retains, [`Self::stage_retained_commit`].
     pub fn fetch(&self, remote: &str, refspec: &str) -> Result<(), CloneError> {
         run_git(&self.path, &["fetch", remote, refspec]).map_err(CloneError::from)
     }
@@ -6507,43 +6489,6 @@ mod tests {
 
         assert_eq!(clone.resolve("HEAD").unwrap(), base);
         assert_eq!(clone.resolve(&base).unwrap(), base);
-    }
-
-    /// `AllocatedClone::fetch_from_template` brings in new commits that
-    /// landed on the template after the clone was allocated, without
-    /// needing a release/reallocate cycle.
-    #[test]
-    fn allocated_clone_fetch_from_template_picks_up_new_commits() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let base = head_commit(&source_repo(&rd));
-
-        let dest = tmp.path().join("alloc");
-        let clone = Pool::open(tmp.path())
-            .repo("repo")
-            .allocate(&dest, &base)
-            .unwrap();
-
-        // Advance the template's branch by committing directly to it —
-        // simpler than the source/fetch roundtrip and exercises the same
-        // refspec advertisement that fetch_from_template depends on.
-        let tpl = source_repo(&rd);
-        run_git(&tpl, &["config", "user.email", "test@test.com"]).unwrap();
-        run_git(&tpl, &["config", "user.name", "Test"]).unwrap();
-        fs::write(tpl.join("new.txt"), "new").unwrap();
-        run_git(&tpl, &["add", "."]).unwrap();
-        run_git(&tpl, &["commit", "--no-verify", "-m", "advanced"]).unwrap();
-        let new_head = Sha::new(git_output(&tpl, &["rev-parse", "--verify", "HEAD"]).unwrap());
-        assert_ne!(new_head, base, "fixture must advance the template HEAD");
-
-        // Before fetch, the clone does not have the new commit.
-        assert!(!clone.has_commit(&new_head).unwrap());
-        clone.fetch_from_template().unwrap();
-        assert!(
-            clone.has_commit(&new_head).unwrap(),
-            "fetch must pull in new objects"
-        );
     }
 
     /// `reuse_at` moves a live clone to a commit it doesn't yet have by

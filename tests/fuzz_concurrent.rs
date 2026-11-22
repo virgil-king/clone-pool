@@ -39,8 +39,8 @@
 //!          clean(op), recycled_slot_count(op+ver)}
 //!   AllocatedClone::{path(op), has_uncommitted_changes(op), is_clean(op),
 //!          discard_changes(op), has_commit(op+ver), reset_to(op),
-//!          reuse_at(op), head(op+ver), resolve(op), fetch_from_template(op),
-//!          fetch(op), stage_retained_commit(op), status(op), release(op)}
+//!          reuse_at(op), head(op+ver), resolve(op), fetch(op),
+//!          stage_retained_commit(op), status(op), release(op)}
 //!   Sha::{new, as_str, into_string, Display, From, AsRef} (op)
 //!   Status fields (op), CloneError::{is_retryable, Display} (op),
 //!   PreflightResult / PushOutcome / RemotePushOutcome (op)
@@ -367,10 +367,7 @@ fn worker(worker_id: usize, seed: u64, iters: usize, shared: Arc<Shared>) {
                     .unwrap_or_else(|e| panic!("adopt failed: {}", classify(&e)));
                 assert_eq!(re.path(), h.clone.path());
 
-                // fetches against template and an arbitrary remote.
-                h.clone
-                    .fetch_from_template()
-                    .unwrap_or_else(|e| panic!("fetch_from_template failed: {}", classify(&e)));
+                // fetch against an arbitrary remote.
                 let br = FEATURE_BRANCHES[rng.below(FEATURE_BRANCHES.len())];
                 h.clone
                     .fetch(&shared.upstream, br)

@@ -188,7 +188,7 @@ Other surface highlights:
   boundary (e.g. you persisted the path to a database).
 - `AllocatedClone` methods: `path`, `head`, `resolve`, `is_clean`,
   `has_uncommitted_changes`, `has_commit`, `reset_to`,
-  `reuse_at(commit)`, `discard_changes`, `fetch_from_template`,
+  `reuse_at(commit)`, `discard_changes`, `stage_retained_commit`,
   `fetch(remote, refspec)`, `status`, `release`.
 - `AllocatedClone::reuse_at(commit)` — re-base a live clone onto
   `commit` in place (fetching it if absent) so the same handle can be
@@ -198,10 +198,9 @@ Other surface highlights:
   no-fetch primitive that assumes the commit is already present.
 - `AllocatedClone::fetch(remote, refspec)` — run `git -C <clone>
   fetch <remote> <refspec>` against an arbitrary remote (URL, local
-  path, or named remote already configured in the clone). Pairs with
-  `fetch_from_template` when callers need to pull from somewhere
-  other than the mirror — e.g. a build sandbox fetching a PR head
-  ref from a fork. The method does not add/remove remotes; named-
+  path, or named remote already configured in the clone), for
+  history the pool does not serve — e.g. a build sandbox fetching a
+  PR head ref from a fork. The method does not add/remove remotes; named-
   remote management is the caller's responsibility.
 - `AllocatedClone::status() -> Status` — structured snapshot of `git
   status --porcelain` with `modified`, `untracked`, `staged`, and

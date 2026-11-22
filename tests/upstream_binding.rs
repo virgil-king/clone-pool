@@ -178,23 +178,6 @@ fn binding_retained_preflight_and_implicit_writes_use_selected_source() {
 }
 
 #[test]
-fn binding_fetch_from_template_stages_remote_history_without_changing_refs() {
-    let f = Fixture::new();
-    let clone = f
-        .bound()
-        .allocate(&f.tmp.path().join("allocated"), "main")
-        .unwrap();
-    let refs = git(clone.path(), &["show-ref"]);
-    std::fs::write(f.work.join("value"), "next").unwrap();
-    let next = add_and_commit(&f.work, "next");
-    git(&f.work, &["push", f.remote.to_str().unwrap(), "main"]);
-    clone.fetch_from_template().unwrap();
-    assert!(clone.has_commit(&next).unwrap());
-    assert_eq!(git(clone.path(), &["show-ref"]), refs);
-    clone.release().unwrap();
-}
-
-#[test]
 fn binding_resolves_unstaged_abbreviated_history_and_isolates_branch_paths() {
     let f = Fixture::new();
     std::fs::write(f.work.join("value"), "later").unwrap();
