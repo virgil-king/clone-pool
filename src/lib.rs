@@ -6355,12 +6355,15 @@ mod tests {
     /// hook with the served git dir as its cwd. The hook parks only when
     /// that directory holds the gate's sentinel, so fetches from every
     /// other repo go straight through. Each parked hook leaves a marker
-    /// file, which [`PackGate::wait_parked`] counts. Dropping the gate
-    /// releases it, so a failing test never leaves git parked; the hook
-    /// also gives up on its own after 30 minutes.
+    /// file, which [`PackGate::wait_parked`] counts. Hooks park only while
+    /// the gate's `hold` file exists. Releasing the gate deletes it, and
+    /// so does dropping the gate or deleting the test's temp directory.
+    /// A failing test therefore never leaves git parked, whichever of the
+    /// two is dropped first. The hook also gives up on its own after 30
+    /// minutes.
     struct PackGate {
         started: PathBuf,
-        release: PathBuf,
+        hold: PathBuf,
         _config: GitConfigGlobalGuard,
     }
 
@@ -6372,22 +6375,23 @@ mod tests {
             let gate = tmp.join("pack-gate");
             let started = gate.join("started");
             fs::create_dir_all(&started).unwrap();
-            let release = gate.join("release");
+            let hold = gate.join("hold");
+            fs::write(&hold, b"").unwrap();
             let hook = gate.join("hook.sh");
             fs::write(
                 &hook,
                 format!(
                     "#!/bin/sh\n\
-                     if [ -f \"$(pwd)/pack-gate-sentinel\" ] && [ ! -e '{release}' ]; then\n\
+                     if [ -f \"$(pwd)/pack-gate-sentinel\" ] && [ -e '{hold}' ]; then\n\
                      \t: > '{started}/'$$\n\
                      \ti=0\n\
-                     \twhile [ ! -e '{release}' ] && [ \"$i\" -lt 18000 ]; do\n\
+                     \twhile [ -e '{hold}' ] && [ \"$i\" -lt 18000 ]; do\n\
                      \t\tsleep 0.1\n\
                      \t\ti=$((i + 1))\n\
                      \tdone\n\
                      fi\n\
                      exec \"$@\"\n",
-                    release = release.display(),
+                    hold = hold.display(),
                     started = started.display(),
                 ),
             )
@@ -6402,12 +6406,14 @@ mod tests {
             fs::write(served_git_dir.join("pack-gate-sentinel"), b"").unwrap();
             Self {
                 started,
-                release,
+                hold,
                 _config: GitConfigGlobalGuard::set(&config),
             }
         }
 
-        /// How many fetches have parked at the gate so far.
+        /// How many fetches have parked at the gate so far. None leaves
+        /// before the gate is released, so before then this is also the
+        /// number parked right now.
         fn parked(&self) -> usize {
             fs::read_dir(&self.started).unwrap().count()
         }
@@ -6434,13 +6440,13 @@ mod tests {
 
         /// Let every parked fetch, and every later one, through.
         fn release(&self) {
-            fs::write(&self.release, b"").unwrap();
+            fs::remove_file(&self.hold).unwrap();
         }
     }
 
     impl Drop for PackGate {
         fn drop(&mut self) {
-            let _ = fs::write(&self.release, b"");
+            let _ = fs::remove_file(&self.hold);
         }
     }
 
@@ -10080,19 +10086,21 @@ mod tests {
     ///
     /// We prove that by:
     ///
-    /// 1. Pre-seeding several recycled slots whose HEAD is *behind* the
-    ///    target commit, so each `allocate` is forced into the
-    ///    fetch-from-template branch of `prepare_clone`.
+    /// 1. Pre-seeding several recycled slots, then advancing origin past
+    ///    them while leaving the template behind. Each `allocate` then
+    ///    misses the retain fast path, resolves the commit from origin into
+    ///    the template, and reaches `prepare_clone`'s fetch from the
+    ///    template.
     /// 2. Arming a [`PackGate`] on the template, so each of those fetches
     ///    parks inside `prepare_clone` until the test lets it go.
-    /// 3. Spawning N parallel allocators and waiting until all N are
-    ///    parked at the gate at once, then taking the pool lock from the
-    ///    test thread while they are still parked.
+    /// 3. Spawning N parallel allocators. Once one is parked, the test
+    ///    thread takes the pool lock. It then waits until all N are parked
+    ///    and takes the lock again.
     ///
     /// If `allocate` held the lock through finishing, the first allocator
-    /// would park while holding it and the rest would wait on the lock, so
-    /// no more than one could ever be parked and the test thread could
-    /// never take the lock. Nothing here depends on timing, so load cannot
+    /// would park while holding it and the rest would wait on the lock.
+    /// The test thread could not take the lock, and no more than one
+    /// allocator could ever be parked. Nothing here depends on timing, so load cannot
     /// change the outcome.
     #[test]
     fn allocate_drops_lock_before_prepare_clone_phase() {
@@ -10114,13 +10122,25 @@ mod tests {
                     release(&s, &rd).unwrap();
                 }
 
-                // Advance the template by one commit so every allocate has to
-                // fetch from the template — the recycled slots don't contain
-                // `new_commit` yet. That fetch is what the gate parks.
-                fs::write(template.join("c5_marker.txt"), "marker").unwrap();
-                run_git(&template, &["add", "."]).unwrap();
-                run_git(&template, &["commit", "--no-verify", "-m", "advance"]).unwrap();
-                let new_commit = Arc::new(head_commit(&template));
+                // Advance origin, not the template, by one commit. The
+                // template must not have `new_commit`: if it did, allocate
+                // would take the retain fast path (a fetch of the commit
+                // straight from the template) and never reach
+                // prepare_clone. Without it, each allocate first lands the
+                // commit in the template from origin, which the gate lets
+                // through, then has prepare_clone fetch it from the template
+                // into the recycled slot. That second fetch is what the gate
+                // parks.
+                let work = tmp.path().join("source-work");
+                fs::write(work.join("c5_marker.txt"), "marker").unwrap();
+                run_git(&work, &["add", "."]).unwrap();
+                run_git(&work, &["commit", "--no-verify", "-m", "advance"]).unwrap();
+                run_git(&work, &["push"]).unwrap();
+                let new_commit = Arc::new(head_commit(&work));
+                assert!(
+                    !has_commit(&template, new_commit.as_str()).unwrap(),
+                    "fixture: the template must not have the new commit yet",
+                );
 
                 let gate = PackGate::arm(tmp.path(), &template.join(".git"));
 
