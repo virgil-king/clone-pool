@@ -199,9 +199,10 @@ fn retain_lock_path(repo_dir: &Path) -> PathBuf {
 /// work; the retain variant ([`PoolLock::acquire_retain`]) serializes
 /// operations on retain namespaces. They lock different files, and no code
 /// holds one while taking the other, so the pair cannot deadlock. Advisory
-/// locking — same-host only,
-/// not NFS-safe. Released automatically on drop (including process
-/// death, since it's tied to the underlying file descriptor).
+/// locking — same-host only, not NFS-safe. Drop releases it with an
+/// explicit `LOCK_UN` (see the `Drop` impl for why closing the file is not
+/// enough). A process that dies while holding it releases it too, because
+/// the kernel closes its descriptors.
 struct PoolLock {
     file: File,
 }
@@ -323,6 +324,19 @@ impl PoolLock {
     /// Access the locked file for reading/writing its contents.
     fn file(&mut self) -> &mut File {
         &mut self.file
+    }
+}
+
+impl Drop for PoolLock {
+    /// Unlock explicitly instead of relying on the close. A `flock` lock
+    /// belongs to the open file description, not to one descriptor. A
+    /// `git` child that another thread forks while this handle is open
+    /// gets a copy of the descriptor and keeps it until it execs, so
+    /// closing only our copy would leave the lock held through that
+    /// window. `LOCK_UN` releases it for every copy at once.
+    fn drop(&mut self) {
+        // SAFETY: `self.file` owns the fd for the call's duration.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -6305,6 +6319,176 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    /// Points `GIT_CONFIG_GLOBAL` at a file for as long as it lives and
+    /// restores the previous value on drop, panics included. The variable
+    /// is process-global, so only a test running under [`run_isolated`]
+    /// may hold one.
+    struct GitConfigGlobalGuard(Option<std::ffi::OsString>);
+
+    impl GitConfigGlobalGuard {
+        fn set(config: &Path) -> Self {
+            let guard = Self(std::env::var_os("GIT_CONFIG_GLOBAL"));
+            std::env::set_var("GIT_CONFIG_GLOBAL", config);
+            guard
+        }
+    }
+
+    impl Drop for GitConfigGlobalGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(prev) => std::env::set_var("GIT_CONFIG_GLOBAL", prev),
+                None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
+            }
+        }
+    }
+
+    /// Parks every fetch served from one repo until the test releases
+    /// it, so a test can hold a pool operation inside its slow phase for
+    /// as long as it needs, with no sleeps and no timing assumptions.
+    ///
+    /// It installs an `uploadpack.packObjectsHook`. Git honors that key
+    /// only from protected configuration, so it goes in through
+    /// `GIT_CONFIG_GLOBAL` (see [`GitConfigGlobalGuard`]), and a test that
+    /// arms a gate must run under [`run_isolated`]. The config file holds
+    /// only the hook, so set up any commits before arming. Git runs the
+    /// hook with the served git dir as its cwd. The hook parks only when
+    /// that directory holds the gate's sentinel, so fetches from every
+    /// other repo go straight through. Each parked hook leaves a marker
+    /// file, which [`PackGate::wait_parked`] counts. Dropping the gate
+    /// releases it, so a failing test never leaves git parked; the hook
+    /// also gives up on its own after 30 minutes.
+    struct PackGate {
+        started: PathBuf,
+        release: PathBuf,
+        _config: GitConfigGlobalGuard,
+    }
+
+    impl PackGate {
+        /// Arm the gate for fetches served from `served_git_dir` (the
+        /// `.git` dir of a non-bare repo, or a bare repo itself).
+        fn arm(tmp: &Path, served_git_dir: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let gate = tmp.join("pack-gate");
+            let started = gate.join("started");
+            fs::create_dir_all(&started).unwrap();
+            let release = gate.join("release");
+            let hook = gate.join("hook.sh");
+            fs::write(
+                &hook,
+                format!(
+                    "#!/bin/sh\n\
+                     if [ -f \"$(pwd)/pack-gate-sentinel\" ] && [ ! -e '{release}' ]; then\n\
+                     \t: > '{started}/'$$\n\
+                     \ti=0\n\
+                     \twhile [ ! -e '{release}' ] && [ \"$i\" -lt 18000 ]; do\n\
+                     \t\tsleep 0.1\n\
+                     \t\ti=$((i + 1))\n\
+                     \tdone\n\
+                     fi\n\
+                     exec \"$@\"\n",
+                    release = release.display(),
+                    started = started.display(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            let config = gate.join("global.gitconfig");
+            fs::write(
+                &config,
+                format!("[uploadpack]\n\tpackObjectsHook = {}\n", hook.display()),
+            )
+            .unwrap();
+            fs::write(served_git_dir.join("pack-gate-sentinel"), b"").unwrap();
+            Self {
+                started,
+                release,
+                _config: GitConfigGlobalGuard::set(&config),
+            }
+        }
+
+        /// How many fetches have parked at the gate so far.
+        fn parked(&self) -> usize {
+            fs::read_dir(&self.started).unwrap().count()
+        }
+
+        /// Wait until `n` fetches are parked at once. Stops early if
+        /// `gave_up` returns true (say, a worker finished without
+        /// parking) or `within` runs out. Returns the number parked when
+        /// it stopped.
+        fn wait_parked(
+            &self,
+            n: usize,
+            within: std::time::Duration,
+            gave_up: impl Fn() -> bool,
+        ) -> usize {
+            let deadline = std::time::Instant::now() + within;
+            loop {
+                let parked = self.parked();
+                if parked >= n || gave_up() || std::time::Instant::now() > deadline {
+                    return parked;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        /// Let every parked fetch, and every later one, through.
+        fn release(&self) {
+            fs::write(&self.release, b"").unwrap();
+        }
+    }
+
+    impl Drop for PackGate {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.release, b"");
+        }
+    }
+
+    /// Whether the test can take `repo_dir`'s pool lock within `within`.
+    /// It polls `flock(LOCK_EX|LOCK_NB)` on its own open file description
+    /// and releases the lock as soon as one probe gets it. Waiting is
+    /// what keeps this independent of load. A starved machine may need
+    /// many probes before the probing thread runs at a moment when the
+    /// lock is free, but a lock that someone keeps holding never
+    /// succeeds.
+    fn pool_lock_taken_within(repo_dir: &Path, within: std::time::Duration) -> bool {
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path(repo_dir))
+            .unwrap();
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            // SAFETY: `probe` owns the fd for the call's duration.
+            if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                // SAFETY: as above.
+                unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+                return true;
+            }
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// How long a lock-scope test waits for its workers to park at a
+    /// [`PackGate`], and then for [`pool_lock_taken_within`] to take the
+    /// pool lock. Neither one judges speed. The outcome depends only on
+    /// whether the lock is free while the workers are parked, and these
+    /// limits exist only so a broken test ends instead of hanging. A lock
+    /// regression fails at the probe limit. The park limit only stops a
+    /// worker that is stuck.
+    ///
+    /// Both limits leave wide margins over what heavy load needs. In 384
+    /// runs of 16 parallel copies of this suite pinned to one CPU
+    /// (`taskset -c N`, `--test-threads=28`), the slowest park took 82s
+    /// and the slowest probe 15s. That probe was in the allocate test,
+    /// waiting for other allocators to finish their claims.
+    const LOCK_SCOPE_PARK_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+    const LOCK_SCOPE_PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
     use std::fs;
 
     fn create_source_repo(dir: &Path) -> PathBuf {
@@ -9897,137 +10081,110 @@ mod tests {
     /// We prove that by:
     ///
     /// 1. Pre-seeding several recycled slots whose HEAD is *behind* the
-    ///    target commit, so each `allocate` is forced into the slower
+    ///    target commit, so each `allocate` is forced into the
     ///    fetch-from-template branch of `prepare_clone`.
-    /// 2. Spawning N parallel allocators released by a barrier.
-    /// 3. From the test thread, probing the pool lock with
-    ///    `flock(LOCK_EX|LOCK_NB)` on a tight loop while the allocators
-    ///    run.
+    /// 2. Arming a [`PackGate`] on the template, so each of those fetches
+    ///    parks inside `prepare_clone` until the test lets it go.
+    /// 3. Spawning N parallel allocators and waiting until all N are
+    ///    parked at the gate at once, then taking the pool lock from the
+    ///    test thread while they are still parked.
     ///
-    /// If `allocate` held the lock continuously through finishing, the
-    /// lock would be busy whenever *any* of the N allocators was still
-    /// in flight, and every probe would fail (`EWOULDBLOCK`). In the
-    /// new lock scope, the lock is dropped within each `allocate` as
-    /// soon as the slot rename completes, so an outside probe must
-    /// succeed at least once during the run.
+    /// If `allocate` held the lock through finishing, the first allocator
+    /// would park while holding it and the rest would wait on the lock, so
+    /// no more than one could ever be parked and the test thread could
+    /// never take the lock. Nothing here depends on timing, so load cannot
+    /// change the outcome.
     #[test]
     fn allocate_drops_lock_before_prepare_clone_phase() {
-        use std::sync::{Arc, Barrier};
-        use std::thread;
-        use std::time::{Duration, Instant};
+        run_isolated(
+            "tests::allocate_drops_lock_before_prepare_clone_phase",
+            || {
+                use std::sync::Arc;
+                use std::thread;
 
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
-        let template = source_repo(&rd);
-        // Pre-seed N recycled slots, each at the template's current HEAD.
-        let n: usize = 4;
-        for i in 0..n {
-            let s = tmp.path().join(format!("seed-{i}"));
-            clone_local(&template, &s).unwrap();
-            release(&s, &rd).unwrap();
-        }
+                let tmp = tempfile::TempDir::new().unwrap();
+                let source = create_source_repo(tmp.path());
+                let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
+                let template = source_repo(&rd);
+                // Pre-seed N recycled slots, each at the template's current HEAD.
+                let n: usize = 4;
+                for i in 0..n {
+                    let s = tmp.path().join(format!("seed-{i}"));
+                    clone_local(&template, &s).unwrap();
+                    release(&s, &rd).unwrap();
+                }
 
-        // Advance the template by one commit so every allocate has to
-        // fetch from the template — the recycled slots don't contain
-        // `new_commit` yet. This makes `prepare_clone` do real work
-        // (the fetch path, not just a no-op reset).
-        fs::write(template.join("c5_marker.txt"), "marker").unwrap();
-        run_git(&template, &["add", "."]).unwrap();
-        run_git(&template, &["commit", "--no-verify", "-m", "advance"]).unwrap();
-        let new_commit = Arc::new(head_commit(&template));
+                // Advance the template by one commit so every allocate has to
+                // fetch from the template — the recycled slots don't contain
+                // `new_commit` yet. That fetch is what the gate parks.
+                fs::write(template.join("c5_marker.txt"), "marker").unwrap();
+                run_git(&template, &["add", "."]).unwrap();
+                run_git(&template, &["commit", "--no-verify", "-m", "advance"]).unwrap();
+                let new_commit = Arc::new(head_commit(&template));
 
-        let barrier = Arc::new(Barrier::new(n + 1));
-        let mut handles = Vec::with_capacity(n);
-        for i in 0..n {
-            let rd_i = Arc::clone(&rd);
-            let sha_i = Arc::clone(&new_commit);
-            let dest_i = tmp.path().join(format!("alloc-{i}"));
-            let b = Arc::clone(&barrier);
-            handles.push(thread::spawn(move || {
-                b.wait();
-                allocate(&rd_i, &dest_i, sha_i.as_str())
-            }));
-        }
+                let gate = PackGate::arm(tmp.path(), &template.join(".git"));
 
-        // Open a separate fd on the pool lock so we can probe it with
-        // LOCK_NB without disturbing the worker threads' acquisitions.
-        let probe = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path(&rd))
-            .unwrap();
+                let mut handles = Vec::with_capacity(n);
+                for i in 0..n {
+                    let rd_i = Arc::clone(&rd);
+                    let sha_i = Arc::clone(&new_commit);
+                    let dest_i = tmp.path().join(format!("alloc-{i}"));
+                    handles.push(thread::spawn(move || {
+                        allocate(&rd_i, &dest_i, sha_i.as_str())
+                    }));
+                }
 
-        // Release the workers and start probing.
-        barrier.wait();
+                let gave_up = || handles.iter().any(|h| h.is_finished());
+                // One call parked in its finishing phase while the others
+                // may still be claiming. If allocate held the lock through
+                // finishing, the parked call would hold it now, so this is
+                // where a regression fails, after the probe limit.
+                let parked = gate.wait_parked(1, LOCK_SCOPE_PARK_LIMIT, gave_up);
+                assert!(
+                    parked >= 1,
+                    "no allocate call reached prepare_clone's template fetch",
+                );
+                assert!(
+                    pool_lock_taken_within(&rd, LOCK_SCOPE_PROBE_LIMIT),
+                    "the pool lock stayed held while an allocate call was parked \
+                     in prepare_clone's template fetch. allocate must drop the \
+                     lock before prepare_clone."
+                );
+                // Every call in its finishing phase at once: only possible if
+                // none of them holds the lock there.
+                let parked = gate.wait_parked(n, LOCK_SCOPE_PARK_LIMIT, gave_up);
+                assert_eq!(
+                    parked, n,
+                    "only {parked} of {n} concurrent allocate calls reached \
+                     prepare_clone's template fetch together. allocate must drop \
+                     the pool lock before prepare_clone, so every call can be in \
+                     its finishing phase at once."
+                );
+                assert!(
+                    pool_lock_taken_within(&rd, LOCK_SCOPE_PROBE_LIMIT),
+                    "the pool lock stayed held while all {n} allocate calls were \
+                     parked in prepare_clone's template fetch. allocate must drop \
+                     the lock before prepare_clone."
+                );
+                gate.release();
 
-        let mut probes_total: u32 = 0;
-        let mut probes_succeeded: u32 = 0;
-        let probe_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            // SAFETY: `probe` owns the fd for the call's duration.
-            let ret = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            probes_total += 1;
-            if ret == 0 {
-                probes_succeeded += 1;
-                // Drop the lock so the workers can keep making progress.
-                let _ = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
-            }
-            // Are all workers done? Tear down the probe loop when yes.
-            if handles.iter().all(|h| h.is_finished()) {
-                break;
-            }
-            if Instant::now() > probe_deadline {
-                panic!("workers did not finish within 10s");
-            }
-            // Short backoff so we don't pin a core.
-            std::thread::sleep(Duration::from_micros(200));
-        }
+                for h in handles {
+                    h.join().unwrap().unwrap();
+                }
 
-        // Drain results.
-        for h in handles {
-            h.join().unwrap().unwrap();
-        }
-
-        // With the claim-only lock scope, the lock is held only for the brief
-        // claim phase (~1ms) and free for the longer finishing phase
-        // (fetch / reset / clean, tens of ms). Across N concurrent
-        // allocators the lock is therefore free for the *majority* of
-        // wall time. If the lock were held throughout,
-        // the lock is busy for essentially the entire run window;
-        // only the infinitesimal context-switch gap between one
-        // worker dropping and the next acquiring is observable, and
-        // that yields a small handful of opportunistic probe hits.
-        //
-        // A success rate above 25% distinguishes the two regimes
-        // robustly. The new code typically lands in the 80–95% range
-        // on a quiet machine; the old code lands at <5%.
-        let success_rate = (probes_succeeded as f64) / (probes_total.max(1) as f64);
-        assert!(
-            success_rate > 0.25,
-            "pool lock was observed busy on {}/{} probes \
-             ({:.1}%) during {} concurrent allocate calls. \
-             allocate must drop the lock before prepare_clone, \
-             so it should be free for most of the run window.",
-            probes_total - probes_succeeded,
-            probes_total,
-            (1.0 - success_rate) * 100.0,
-            n
+                // Sanity: every allocate produced a dest at the new commit.
+                for i in 0..n {
+                    let dest = tmp.path().join(format!("alloc-{i}"));
+                    assert!(dest.exists(), "alloc-{i} dest must exist");
+                    assert_eq!(
+                        head_commit(&dest),
+                        *new_commit,
+                        "alloc-{i} must be at the new commit"
+                    );
+                }
+                assert_eq!(count_records(&allocated_dir(&rd)), n);
+            },
         );
-
-        // Sanity: every allocate produced a dest at the new commit.
-        for i in 0..n {
-            let dest = tmp.path().join(format!("alloc-{i}"));
-            assert!(dest.exists(), "alloc-{i} dest must exist");
-            assert_eq!(
-                head_commit(&dest),
-                *new_commit,
-                "alloc-{i} must be at the new commit"
-            );
-        }
-        assert_eq!(count_records(&allocated_dir(&rd)), n);
     }
 
     // -----------------------------------------------------------------
@@ -10209,75 +10366,28 @@ mod tests {
     ///
     /// We prove it by:
     ///
-    /// 1. Installing a `uploadpack.packObjectsHook` that sleeps for a
-    ///    fixed window when fetched from the pool's template — making
-    ///    `reuse_at`'s template fetch deterministically slow. The hook is
-    ///    scoped to a sentinel file in the template's git dir, so it only
-    ///    affects this pool's template and leaves every other repo's
-    ///    fetch untouched.
-    /// 2. Advancing the template past the clone's commit so `reuse_at`
-    ///    is forced down the fetch path (the slow hook fires).
-    /// 3. Running `reuse_at` in a worker thread and, from the test
-    ///    thread, probing the pool lock with `flock(LOCK_EX|LOCK_NB)` on
-    ///    a tight loop while the worker runs.
+    /// 1. Advancing the template past the clone's commit, so `reuse_at`
+    ///    has to fetch from the template.
+    /// 2. Arming a [`PackGate`] on the template, so that fetch parks until
+    ///    the test lets it go.
+    /// 3. Running `reuse_at` in a worker thread, waiting until its fetch is
+    ///    parked, then taking the pool lock from the test thread while it
+    ///    is still parked.
     ///
-    /// If `reuse_at` held the lock across its fetch, the lock would be
-    /// busy for the whole multi-second fetch window and nearly every
-    /// probe would fail (`EWOULDBLOCK`). With the claim-then-release
-    /// scope, the lock is dropped after the brief anchor check, so an
-    /// outside probe succeeds for the overwhelming majority of the run.
+    /// If `reuse_at` held the lock across its fetch, the lock would stay
+    /// held for as long as the fetch is parked, and the test thread could
+    /// never take it. Nothing here depends on timing, so load cannot change
+    /// the outcome.
     #[test]
     fn reuse_at_drops_lock_before_fetch_phase() {
         run_isolated("tests::reuse_at_drops_lock_before_fetch_phase", || {
-            use std::os::unix::fs::PermissionsExt;
-            use std::sync::{Arc, Barrier};
+            use std::sync::Arc;
             use std::thread;
-            use std::time::{Duration, Instant};
 
             let tmp = tempfile::TempDir::new().unwrap();
             let source = create_source_repo(tmp.path());
             let rd = Arc::new(setup_repo(tmp.path(), "repo", &source));
             let template = source_repo(&rd);
-
-            // A pack-objects hook that sleeps only when the served repo
-            // carries the sentinel. `packObjectsHook` is honored solely from
-            // protected configuration, so we deliver it via GIT_CONFIG_GLOBAL
-            // (an env file is protected scope). The hook runs with cwd =
-            // served git dir, so the sentinel check keys off the template's
-            // own git dir: every other repo's fetch falls straight through to
-            // `exec "$@"`, even though the config is process-global.
-            let hook = tmp.path().join("slow-pack-hook.sh");
-            fs::write(
-                &hook,
-                "#!/bin/sh\nif [ -f \"$(pwd)/slow-fetch-sentinel\" ]; then sleep 2; fi\nexec \"$@\"\n",
-            )
-            .unwrap();
-            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-            let global_cfg = tmp.path().join("global.gitconfig");
-            fs::write(
-                &global_cfg,
-                format!("[uploadpack]\n\tpackObjectsHook = {}\n", hook.display()),
-            )
-            .unwrap();
-            // Arm the hook for *this* template only. A non-bare clone keeps
-            // its git dir under `<template>/.git`, which is the hook's cwd.
-            let sentinel = template.join(".git").join("slow-fetch-sentinel");
-            fs::write(&sentinel, b"").unwrap();
-            // `GIT_CONFIG_GLOBAL` is process-global, so this test runs in its own
-            // child process (`run_isolated`) where no other test can see it. The
-            // guard restores the variable's previous value on exit, panics
-            // included.
-            struct GitConfigGlobalGuard(Option<std::ffi::OsString>);
-            impl Drop for GitConfigGlobalGuard {
-                fn drop(&mut self) {
-                    match self.0.take() {
-                        Some(prev) => std::env::set_var("GIT_CONFIG_GLOBAL", prev),
-                        None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
-                    }
-                }
-            }
-            let _git_config_guard = GitConfigGlobalGuard(std::env::var_os("GIT_CONFIG_GLOBAL"));
-            std::env::set_var("GIT_CONFIG_GLOBAL", &global_cfg);
 
             // Allocate a live clone at the template's current HEAD.
             let base = head_commit(&template);
@@ -10285,7 +10395,7 @@ mod tests {
             allocate(&rd, &clone_dir, base.as_str()).unwrap();
 
             // Advance the template by a commit so `reuse_at` must fetch the
-            // new commit — driving it through the slow hook.
+            // new commit — the fetch the gate parks.
             run_git(&template, &["config", "user.email", "test@test.com"]).unwrap();
             run_git(&template, &["config", "user.name", "Test"]).unwrap();
             fs::write(template.join("advance.txt"), "advance").unwrap();
@@ -10297,68 +10407,28 @@ mod tests {
                 "fixture: clone must not yet have the new commit",
             );
 
-            // Run reuse_at in a worker, released by a barrier so the test
-            // thread starts probing at the same moment.
-            let barrier = Arc::new(Barrier::new(2));
+            // A non-bare template keeps its git dir under `<template>/.git`.
+            let gate = PackGate::arm(tmp.path(), &template.join(".git"));
+
             let rd_worker = Arc::clone(&rd);
             let sha_worker = Arc::clone(&new_commit);
             let clone_worker = clone_dir.clone();
-            let b = Arc::clone(&barrier);
-            let worker = thread::spawn(move || {
-                b.wait();
-                reuse_at(&clone_worker, &rd_worker, sha_worker.as_str())
-            });
+            let worker =
+                thread::spawn(move || reuse_at(&clone_worker, &rd_worker, sha_worker.as_str()));
 
-            // Separate fd on the pool lock for non-blocking probing.
-            let probe = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(lock_path(&rd))
-                .unwrap();
-
-            barrier.wait();
-
-            let mut probes_total: u32 = 0;
-            let mut probes_succeeded: u32 = 0;
-            let probe_deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                // SAFETY: `probe` owns the fd for the call's duration.
-                let ret = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                probes_total += 1;
-                if ret == 0 {
-                    probes_succeeded += 1;
-                    let _ = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
-                }
-                if worker.is_finished() {
-                    break;
-                }
-                if Instant::now() > probe_deadline {
-                    panic!("reuse_at worker did not finish within 15s");
-                }
-                std::thread::sleep(Duration::from_micros(200));
-            }
+            let parked = gate.wait_parked(1, LOCK_SCOPE_PARK_LIMIT, || worker.is_finished());
+            assert_eq!(
+                parked, 1,
+                "reuse_at never reached its fetch from the template",
+            );
+            assert!(
+                pool_lock_taken_within(&rd, LOCK_SCOPE_PROBE_LIMIT),
+                "the pool lock stayed held while reuse_at's fetch from the \
+                 template was parked. The fetch must run lock-free.",
+            );
+            gate.release();
 
             worker.join().unwrap().unwrap();
-            // GIT_CONFIG_GLOBAL is cleared by `_git_config_guard` on scope exit
-            // (panic-safe), so it is not removed inline here.
-
-            // With the claim-then-release scope the lock is held only for the
-            // brief anchor check (~1ms) and free for the multi-second fetch
-            // window, so probes succeed for the overwhelming majority of the
-            // run. Under the old lock-held-throughout behavior the lock is
-            // busy for the entire ~2s fetch and nearly every probe fails.
-            let success_rate = (probes_succeeded as f64) / (probes_total.max(1) as f64);
-            assert!(
-                success_rate > 0.5,
-                "pool lock was observed busy on {}/{} probes ({:.1}%) while \
-                 reuse_at ran a slow fetch. The fetch must run lock-free, so \
-                 the lock should be free for nearly the whole window.",
-                probes_total - probes_succeeded,
-                probes_total,
-                (1.0 - success_rate) * 100.0,
-            );
 
             // Sanity: reuse_at actually landed the new commit in place.
             assert_eq!(
@@ -10381,70 +10451,28 @@ mod tests {
     /// stall all of them on one reader refreshing a tip worktree.
     ///
     /// Proven the same way as `reuse_at_drops_lock_before_fetch_phase`:
-    /// install a `packObjectsHook` that sleeps for a fixed window when the
-    /// pool's origin serves a fetch, advance origin past the mirror's
-    /// locally-known tip so resolution is forced down the fetch path (the
-    /// slow hook fires), run `tip_worktree` in a worker thread, and probe
-    /// the pool lock with `flock(LOCK_EX|LOCK_NB)` from the test thread
-    /// while the worker runs. If resolution held the lock, the lock would
-    /// be busy for the whole sleep window and nearly every probe would
-    /// fail; with resolution hoisted above the lock, probes succeed for
-    /// the overwhelming majority of the run.
+    /// advance origin past the mirror's locally-known tip so resolution
+    /// has to fetch from origin, arm a [`PackGate`] on origin so that fetch
+    /// parks, run `tip_worktree` in a worker thread, and take the pool lock
+    /// from the test thread while the fetch is parked. If resolution held
+    /// the lock, the test thread could never take it. Nothing here depends
+    /// on timing, so load cannot change the outcome.
     #[test]
     fn tip_worktree_drops_lock_before_resolve_phase() {
         run_isolated(
             "tests::tip_worktree_drops_lock_before_resolve_phase",
             || {
-                use std::os::unix::fs::PermissionsExt;
-                use std::sync::{Arc, Barrier};
+                use std::sync::Arc;
                 use std::thread;
-                use std::time::{Duration, Instant};
 
                 let tmp = tempfile::TempDir::new().unwrap();
                 let source = create_source_repo(tmp.path());
                 let rd = Arc::new(init_mirror(tmp.path(), "repo", &source));
                 let branch = source_default_branch(&source);
 
-                // A pack-objects hook that sleeps only when the served repo
-                // carries the sentinel. `packObjectsHook` is honored solely from
-                // protected configuration, so we deliver it via GIT_CONFIG_GLOBAL
-                // (an env file is protected scope). The hook runs with cwd = the
-                // served git dir; `source` is bare, so it *is* its own git dir and
-                // the sentinel lives at its root.
-                let hook = tmp.path().join("slow-pack-hook.sh");
-                fs::write(
-                &hook,
-                "#!/bin/sh\nif [ -f \"$(pwd)/slow-fetch-sentinel\" ]; then sleep 2; fi\nexec \"$@\"\n",
-            )
-            .unwrap();
-                fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-                let global_cfg = tmp.path().join("global.gitconfig");
-                fs::write(
-                    &global_cfg,
-                    format!("[uploadpack]\n\tpackObjectsHook = {}\n", hook.display()),
-                )
-                .unwrap();
-                let sentinel = source.join("slow-fetch-sentinel");
-                fs::write(&sentinel, b"").unwrap();
-                // `GIT_CONFIG_GLOBAL` is process-global, so this test runs in its own
-                // child process (`run_isolated`) where no other test can see it. The
-                // guard restores the variable's previous value on exit, panics
-                // included.
-                struct GitConfigGlobalGuard(Option<std::ffi::OsString>);
-                impl Drop for GitConfigGlobalGuard {
-                    fn drop(&mut self) {
-                        match self.0.take() {
-                            Some(prev) => std::env::set_var("GIT_CONFIG_GLOBAL", prev),
-                            None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
-                        }
-                    }
-                }
-                let _git_config_guard = GitConfigGlobalGuard(std::env::var_os("GIT_CONFIG_GLOBAL"));
-                std::env::set_var("GIT_CONFIG_GLOBAL", &global_cfg);
-
                 // Advance origin by a commit so the mirror's cached tip is stale
                 // and `tip_worktree`'s resolve step must fetch the new commit —
-                // driving it through the slow hook.
+                // the fetch the gate parks.
                 let work = tmp.path().join("source-work");
                 fs::write(work.join("advance.txt"), "advance").unwrap();
                 run_git(&work, &["add", "."]).unwrap();
@@ -10452,64 +10480,27 @@ mod tests {
                 run_git(&work, &["push"]).unwrap();
                 let new_commit = Arc::new(head_commit(&work));
 
-                // Run tip_worktree in a worker, released by a barrier so the test
-                // thread starts probing at the same moment.
-                let barrier = Arc::new(Barrier::new(2));
+                // `source` is bare, so it is its own git dir.
+                let gate = PackGate::arm(tmp.path(), &source);
+
                 let rd_worker = Arc::clone(&rd);
                 let branch_worker = branch.clone();
-                let b = Arc::clone(&barrier);
-                let worker = thread::spawn(move || {
-                    b.wait();
-                    tip_worktree(&rd_worker, &branch_worker, None)
-                });
+                let worker = thread::spawn(move || tip_worktree(&rd_worker, &branch_worker, None));
 
-                // Separate fd on the pool lock for non-blocking probing.
-                let probe = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(lock_path(&rd))
-                    .unwrap();
-
-                barrier.wait();
-
-                let mut probes_total: u32 = 0;
-                let mut probes_succeeded: u32 = 0;
-                let probe_deadline = Instant::now() + Duration::from_secs(15);
-                loop {
-                    // SAFETY: `probe` owns the fd for the call's duration.
-                    let ret =
-                        unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                    probes_total += 1;
-                    if ret == 0 {
-                        probes_succeeded += 1;
-                        let _ = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
-                    }
-                    if worker.is_finished() {
-                        break;
-                    }
-                    if Instant::now() > probe_deadline {
-                        panic!("tip_worktree worker did not finish within 15s");
-                    }
-                    std::thread::sleep(Duration::from_micros(200));
-                }
+                let parked = gate.wait_parked(1, LOCK_SCOPE_PARK_LIMIT, || worker.is_finished());
+                assert_eq!(
+                    parked, 1,
+                    "tip_worktree never reached its fetch from origin",
+                );
+                assert!(
+                    pool_lock_taken_within(&rd, LOCK_SCOPE_PROBE_LIMIT),
+                    "the pool lock stayed held while tip_worktree's fetch from \
+                     origin was parked. Resolving the branch tip must run \
+                     lock-free.",
+                );
+                gate.release();
 
                 let worktree = worker.join().unwrap().unwrap();
-                // GIT_CONFIG_GLOBAL is cleared by `_git_config_guard` on scope exit
-                // (panic-safe), so it is not removed inline here.
-
-                let success_rate = (probes_succeeded as f64) / (probes_total.max(1) as f64);
-                assert!(
-                    success_rate > 0.5,
-                    "pool lock was observed busy on {}/{} probes ({:.1}%) while \
-                 tip_worktree resolved the branch tip against origin. That \
-                 resolution must run lock-free, so the lock should be free for \
-                 nearly the whole window.",
-                    probes_total - probes_succeeded,
-                    probes_total,
-                    (1.0 - success_rate) * 100.0,
-                );
 
                 // Sanity: tip_worktree actually landed at the new commit.
                 assert_eq!(
