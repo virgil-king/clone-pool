@@ -1453,10 +1453,16 @@ fn git_init_bare(dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The `receive.hideRefs` value that makes the mirror refuse pushes: it
-/// hides every ref under `refs/` from `git receive-pack`, which rejects an
-/// update to a hidden ref and discards the pushed objects with it.
+/// The `receive.hideRefs` value that makes the mirror refuse ref updates:
+/// it hides every ref under `refs/` from `git receive-pack`, which rejects
+/// an update to a hidden ref.
 const HIDE_ALL_REFS: &str = "refs";
+
+/// The `receive.maxInputSize` that makes the mirror refuse pushed objects:
+/// receive-pack aborts the unpack of any pack larger than one byte, before
+/// its own quarantine is migrated into the object store. Hidden refs alone
+/// do not stop that migration on git before 2.36.
+const MAX_PUSH_INPUT: &str = "1";
 
 /// Make the mirror refuse every push, so a `git push` run in a clone —
 /// whose `origin` is the mirror — fails instead of writing objects that skip
@@ -1465,45 +1471,65 @@ const HIDE_ALL_REFS: &str = "refs";
 /// refused. `docs/design.md` ("Present means complete") says why this is
 /// config rather than a `pre-receive` hook.
 ///
-/// Idempotent: the value
-/// is added only when the mirror's local config lacks it, so a mirror built
-/// without it gets it on the next call. Callers hold the pool lock, so two
-/// writers never race on the config file's lock.
+/// Idempotent: each setting is written only when the mirror's local config
+/// lacks it, so a mirror built without them gets them on the next call.
+/// Callers hold the pool lock, so two writers never race on the config
+/// file's lock.
 fn refuse_pushes(mirror: &Path) -> io::Result<()> {
+    // Multi-valued: any entry equal to the value hides everything.
+    if !local_config_values(mirror, "receive.hideRefs")?
+        .iter()
+        .any(|value| value == HIDE_ALL_REFS)
+    {
+        run_git(
+            mirror,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "receive.hideRefs",
+                HIDE_ALL_REFS,
+            ],
+        )?;
+    }
+    // Single-valued: the last entry is the one git uses.
+    if local_config_values(mirror, "receive.maxInputSize")?.last()
+        != Some(&MAX_PUSH_INPUT.to_string())
+    {
+        run_git(
+            mirror,
+            &[
+                "config",
+                "--local",
+                "--replace-all",
+                "receive.maxInputSize",
+                MAX_PUSH_INPUT,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Every value `key` has in `repo`'s own config file, in order; empty when
+/// the key is unset.
+fn local_config_values(repo: &Path, key: &str) -> io::Result<Vec<String>> {
     let out = Command::new("git")
-        .current_dir(mirror)
-        .args(["config", "--local", "--get-all", "receive.hideRefs"])
+        .current_dir(repo)
+        .args(["config", "--local", "--get-all", key])
         .output()
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("git config in mirror {}: {e}", mirror.display()),
-            )
-        })?;
+        .map_err(|e| io::Error::new(e.kind(), format!("git config in {}: {e}", repo.display())))?;
     // Exit 1 means the key is unset; anything else non-zero is an error.
     if !out.status.success() && out.status.code() != Some(1) {
         return Err(io::Error::other(format!(
-            "git config --get-all receive.hideRefs in {} failed: {}",
-            mirror.display(),
+            "git config --get-all {key} in {} failed: {}",
+            repo.display(),
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    if String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
-        .any(|value| value == HIDE_ALL_REFS)
-    {
-        return Ok(());
-    }
-    run_git(
-        mirror,
-        &[
-            "config",
-            "--local",
-            "--add",
-            "receive.hideRefs",
-            HIDE_ALL_REFS,
-        ],
-    )
+        .map(str::to_string)
+        .collect())
 }
 
 /// Resolve `branch` to upstream's current tip and make sure the mirror
@@ -1791,8 +1817,9 @@ fn allocate_from(
     // ----------------------------------------------------------------
     // Phase 1: lock-protected claim.
     //
-    // Establishes the anchor on first use, reserves `dest` via an
-    // allocation record so a crash mid-materialize is recoverable, and
+    // Makes sure the mirror refuses pushes, establishes the anchor on
+    // first use, reserves `dest` via an allocation record so a crash
+    // mid-materialize is recoverable, and
     // either claims a recycled slot (renaming it to `dest`) or decides
     // we'll fresh-clone. The lock is dropped when this block returns —
     // before any slow git work runs.

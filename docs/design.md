@@ -76,7 +76,7 @@ a later call would take for a ready pool. It is configured with
 maintenance job rewrites files inside the object store, and fresh clones
 hard-link that store while other work runs, so a file changing mid-copy
 would fail the clone. clone-pool never runs `gc`, `prune` or `repack`
-itself. It also refuses pushes (`receive.hideRefs=refs`); see
+itself. It also refuses pushes; see
 [Present means complete](#present-means-complete).
 
 A branch label records that a branch has landed. It is set when the
@@ -115,15 +115,21 @@ rules keep it:
 - **The mirror refuses pushes.** A clone's `origin` remote is the mirror
   (see [Clones](#clones)), and a push would write it outside these rules:
   its objects would skip the quarantine, and it could move a branch label
-  or `HEAD`. The mirror's config sets `receive.hideRefs=refs`, which hides
-  every ref from `git receive-pack`; receive-pack rejects an update to a
-  hidden ref and discards the pushed objects with it, so a `git push` from
-  a clone, to `origin` or to the mirror's path, fails and leaves the
-  mirror as it was. The setting is mirror config rather than a
-  `pre-receive` hook because receive-pack runs with the pusher's own git
-  config, where a global `core.hooksPath` would skip a hook in the
-  mirror. The mirror is built with it, and each allocation adds it, under
-  the pool lock, to a mirror that lacks it. Work reaches upstream through
+  or `HEAD`. Two settings in the mirror's config make `git receive-pack`
+  refuse every push, to `origin` or to the mirror's path:
+  `receive.maxInputSize=1` aborts the unpack of any pushed pack before
+  receive-pack moves it out of its own quarantine, and
+  `receive.hideRefs=refs` hides every ref, so an update to one (including
+  a delete, which carries no pack) is rejected. Hidden refs alone are not
+  enough: before git 2.36, receive-pack still moved the objects of a
+  rejected push into the store. A refused push leaves the mirror's refs
+  and objects as they were; while it runs, receive-pack creates and
+  removes its quarantine directory inside `objects/`. The refusal is
+  mirror config rather than a `pre-receive` hook because receive-pack
+  runs with the pusher's own git config, where a global `core.hooksPath`
+  would skip a hook in the mirror. The mirror is built with both
+  settings, and each allocation restores them, under the pool lock, on a
+  mirror that lacks them. Work reaches upstream through
   [Pushing](#pushing), which pushes from the mirror, never into it.
 
 No fetch into the mirror writes `FETCH_HEAD`, and no code reads it: a
@@ -217,8 +223,9 @@ checked out at `commit`. **`dest` must not exist**: nothing checks, and a
 failed allocation removes whatever is at `dest`. Allocation has two
 phases:
 
-1. **Claim**, under the pool lock: on a pool's first allocation, write the
-   anchor; write the allocation record that reserves `dest`; then rename a
+1. **Claim**, under the pool lock: make sure the mirror refuses pushes
+   (see [Present means complete](#present-means-complete)); on a pool's
+   first allocation, write the anchor; write the allocation record that reserves `dest`; then rename a
    recycled slot into `dest` (preferring one that already contains the
    commit) or decide to clone fresh.
 2. **Materialize**, with no lock held: resolve the commit (which may ask
@@ -266,8 +273,9 @@ The guarantee is against *accidental* modification. A caller that
 deliberately changed the permissions of a hard-linked object file in its
 own clone and overwrote it would change the mirror's copy too, since they
 are the same file. That case, and a caller that removes the mirror's push
-refusal, are outside clone-pool's trust model; a deployment that needs to rule them out can
-run callers under a separate user who cannot write the pool's files.
+refusal, are outside clone-pool's trust model; a deployment that needs to
+rule them out can run callers under a separate user who cannot write the
+pool's files.
 
 A repack inside a clone replaces its links with copies, so a long-lived
 clone that keeps fetching and repacking grows toward a full copy; a fresh

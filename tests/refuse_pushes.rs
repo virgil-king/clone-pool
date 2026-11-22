@@ -97,6 +97,13 @@ fn assert_pushes_are_refused(clone: &Path, mirror: &Path) {
     );
 }
 
+/// How many recycled slots the `alpha` repo holds.
+fn slot_count(pool_dir: &Path) -> usize {
+    std::fs::read_dir(pool_dir.join("alpha").join("clones"))
+        .map(|d| d.count())
+        .unwrap_or(0)
+}
+
 #[test]
 fn a_push_from_a_fresh_clone_leaves_the_mirror_unchanged() {
     let (_tmp, pool_dir, repo, tip) = pool_with_main();
@@ -113,13 +120,16 @@ fn a_push_from_a_recycled_clone_leaves_the_mirror_unchanged() {
         .expect("allocate")
         .release()
         .expect("release");
+    assert_eq!(
+        slot_count(&pool_dir),
+        1,
+        "the release should have produced a recycled slot"
+    );
     let clone = repo
         .allocate(&pool_dir.join("second"), tip.as_str())
         .expect("allocate a recycled slot");
     assert_eq!(
-        std::fs::read_dir(pool_dir.join("alpha").join("clones"))
-            .map(|d| d.count())
-            .unwrap_or(0),
+        slot_count(&pool_dir),
         0,
         "the second allocation should have taken the recycled slot"
     );
@@ -127,16 +137,35 @@ fn a_push_from_a_recycled_clone_leaves_the_mirror_unchanged() {
 }
 
 /// A mirror built without the refusal — by an older clone-pool, or with
-/// the setting removed — gets it back on the next allocation.
+/// the settings removed or changed — gets it back on the next allocation.
+///
+/// The pack-size limit matters only on git before 2.36, where a push to a
+/// hidden ref is refused but its objects still land, so on a newer git the
+/// push assertions alone cannot tell it is set; the config is checked
+/// directly.
 #[test]
 fn allocation_restores_the_refusal_on_a_mirror_without_it() {
     let (_tmp, pool_dir, repo, tip) = pool_with_main();
     let mirror = repo.source_path();
-    // Exits non-zero when the key is absent, which is fine here.
-    git_raw(&mirror, &["config", "--unset-all", "receive.hideRefs"]);
+    common::git(&mirror, &["config", "--unset-all", "receive.hideRefs"]);
+    common::git(&mirror, &["config", "receive.maxInputSize", "0"]);
     let clone = repo
         .allocate(&pool_dir.join("upgraded"), tip.as_str())
         .expect("allocate");
+    assert_eq!(
+        common::git(
+            &mirror,
+            &["config", "--local", "--get-all", "receive.hideRefs"]
+        ),
+        "refs"
+    );
+    assert_eq!(
+        common::git(
+            &mirror,
+            &["config", "--local", "--get-all", "receive.maxInputSize"]
+        ),
+        "1"
+    );
     assert_pushes_are_refused(clone.path(), &mirror);
 }
 
