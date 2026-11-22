@@ -79,10 +79,11 @@ would fail the clone. clone-pool never runs `gc`, `prune` or `repack`
 itself.
 
 A branch label records that a branch has landed. It is set when the
-branch first lands and never advanced. `ensure_branch`, allocation and
-tip worktrees never read it as the answer to "where is this branch now";
-they ask upstream. An unbound `RepoPool::resolve` does read it, and can
-therefore trail upstream (see [Names and commits](#names-and-commits)).
+branch first lands and never advanced. `ensure_branch` never reads it as
+the answer to "where is this branch now"; it asks upstream. Allocation and
+tip worktrees ask upstream first and fall back to the label only when
+upstream no longer has the branch. An unbound `RepoPool::resolve` reads it
+first. See [Names and commits](#names-and-commits).
 
 ### Present means complete
 
@@ -132,8 +133,8 @@ into a commit. They differ in where they look first.
 
 **`RepoPool::resolve` looks locally first.**
 
-1. If the mirror already resolves the input — a full id it holds, or a
-   name it has a label or tag for — that is the answer. A branch name
+1. If the mirror already resolves the input — a commit id it holds, or a
+   name it has a label for — that is the answer. A branch name
    therefore resolves to its label, which can trail upstream
    indefinitely.
 2. Otherwise upstream is asked what the input names (`ls-remote`: a
@@ -141,20 +142,29 @@ into a commit. They differ in where they look first.
    exactly that commit is fetched by sha.
 3. Otherwise a full id is fetched by sha, where the server allows that.
 4. Otherwise the history behind every branch and tag upstream advertises
-   is fetched and the input matched against it. This is the only way to
-   resolve an abbreviated id, which can never be sent over the wire; it
-   also catches a full id the server will not serve directly. Any commit
+   is fetched and the input matched against it. This is how an
+   abbreviated id the mirror does not hold resolves, since an abbreviation
+   can never be sent over the wire; it also catches a full id the server
+   will not serve directly. Any commit
    upstream publishes therefore resolves, whether or not it sits at a
    branch tip.
 
-**Allocation and tip worktrees ask upstream first.** A full commit id the
-mirror holds is served straight from the mirror. Any other input — a
-name, or an abbreviated id, since a short hex string is a branch or tag
-first and a commit prefix second, as in git itself — is asked of upstream
-first, then resolved as in steps 2–4 above. So `allocate(dest, "main")`
-always gets upstream's current tip, never the label, and allocating by
-any name or abbreviated id needs upstream reachable, even for a commit
-the pool already holds.
+**Allocation and tip worktrees ask upstream first.** Allocation serves a
+full commit id the mirror holds straight from the mirror; a tip worktree
+asks upstream even then. Every other input — a name, or an abbreviated
+id, since a short hex string is a branch or tag first and a commit prefix
+second, as in git itself — goes to upstream first:
+
+1. If upstream names it, that commit is used, fetched by sha if the
+   mirror lacks it. So `allocate(dest, "main")` gets upstream's current
+   tip.
+2. Otherwise it is matched against the mirror. This is where a branch
+   upstream has deleted still resolves, to its stale label, rather than
+   failing; only `ensure_branch` reports a deleted branch as an error.
+3. Otherwise it is resolved as in steps 3–4 above.
+
+Allocating by any name or abbreviated id therefore needs upstream
+reachable, even for a commit the pool already holds.
 
 **`RepoPool::ensure_branch`** is the call for upstream's current tip: it
 always asks upstream, fetches the tip by sha if the mirror lacks it, and
@@ -225,9 +235,10 @@ clone's own refs first, so it can find a previous user's branch.
 
 `AllocatedClone::reuse_at(commit)` moves a live clone to another commit in
 place, for callers that want to reuse a handle without a release and
-allocate. On an unbound clone it takes the commit from the mirror only,
-and fails for one the mirror lacks; a bound clone resolves against its
-source.
+allocate. On an unbound clone it fetches the commit from the mirror into
+the clone, and fails for one the mirror lacks; a bound clone resolves
+against its source. Given a name, it uses the clone's own ref first, which
+can be a previous user's branch.
 
 ### Each clone has its own object store
 
@@ -254,10 +265,10 @@ clone-pool's trust model; a deployment that needs to rule them out can
 run callers under a separate user who cannot write the pool's files.
 
 A repack inside a clone replaces its links with copies, so a long-lived
-clone that fetches or repacks grows toward a full copy; prefer `reuse_at`
-or a fresh allocation to fetching inside a clone. On a filesystem without
-hard links, git copies the store instead, which works but costs the full
-size per clone.
+clone that keeps fetching and repacking grows toward a full copy; a fresh
+allocation starts again from hard links. On a filesystem without hard
+links, git copies the store instead, which works but costs the full size
+per clone.
 
 ### Releasing
 
@@ -405,9 +416,10 @@ the mirror, through the quarantine, but write no ref there.
 
 `RepoPool::tip_worktree(branch)` keeps a read-only linked worktree of the
 mirror checked out at a branch's current upstream tip, refreshed on each
-call. An unbound handle's worktree is named after the branch, with
-characters a directory name cannot hold replaced, so two branch names
-that differ only in those characters (`a/b` and `a-b`) share one. A bound
+call. An unbound handle's worktree is named after the branch, with every
+character other than ASCII letters, digits, `.`, `_` and `-` (including
+`/`) turned into `-`, so distinct branch names can share one (`a/b` and
+`a-b`). A bound
 handle's is keyed by a hash of source and branch, so handles bound to
 different sources never share one. A worktree shares the mirror's object
 store, so only its working files cost disk, and because it writes to the

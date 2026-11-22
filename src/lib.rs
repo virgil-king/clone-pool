@@ -38,14 +38,9 @@
 //! ## Session ownership
 //!
 //! [`record_ownership`], [`clear_ownership`], and [`list_ownership`]
-//! durably track which clones a *session id* (an opaque caller-supplied
-//! string — in practice a Claude Code session id) has acquired but not
-//! yet released. This is unrelated to [`RepoPool::reclaim_orphans_in`]'s
-//! process-PID-based crash recovery: a session id doesn't correspond to
-//! one OS process, so PID liveness can't answer "does this session still
-//! own this clone." One JSON file per session under a caller-chosen state
-//! directory, guarded by a third `PoolLock` variant that never nests
-//! with the pool or retain locks.
+//! durably track which clones a caller-supplied session id has acquired
+//! but not yet released, independently of process liveness; see
+//! `docs/design.md` ("Session ownership").
 //!
 //! # Example
 //!
@@ -1503,8 +1498,9 @@ fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
 }
 
 /// Build the mirror at `dest` (a bare `pool.git`): `git init --bare`,
-/// `gc.auto=0` (so a stray repack never prunes objects a live slot or read
-/// worktree borrows), an `origin` remote, a **non-shallow** fetch of
+/// `gc.auto=0` and `maintenance.auto=false` (so no automatic repack or
+/// maintenance rewrites files fresh clones are hard-linking), an `origin`
+/// remote, a **non-shallow** fetch of
 /// `branch`, and the branch landed as both `refs/remotes/origin/<branch>`
 /// (the tracking ref the pool keeps present-but-not-current) and
 /// `refs/heads/<branch>` + `HEAD` (so a local `git clone` of this bare
@@ -2207,8 +2203,9 @@ fn could_not_confirm(input: &str, e: io::Error) -> CloneError {
 /// resolved nowhere.
 ///
 /// The message is written for whoever has to act on it — often a program
-/// or an agent reading a failure reason with no human in the loop. It therefore names the offending input, lists what
-/// was already tried so a retry of the same thing is visibly pointless,
+/// or an agent reading a failure reason with no human in the loop. It
+/// therefore names the offending input, lists what was already tried so a
+/// retry of the same thing is visibly pointless,
 /// and ends with the concrete correction: supply a branch, a tag, or a
 /// complete object id. Abbreviations get one extra sentence, because
 /// theirs is the one case where the input can be *almost* right — a
@@ -3710,8 +3707,8 @@ fn retain_commits(
 
     // Retained WIP refs land in the pool's mirror, built by
     // `RepoPool::init`. The mirror carries the `origin` remote a later
-    // `init` call's `ensure_branch` needs and the `gc.auto=0` that
-    // protects retained objects from a repack; a lazily `git init
+    // `init` call's `ensure_branch` needs and the `gc.auto=0` the pool
+    // relies on; a lazily `git init
     // --bare`'d stand-in would have neither, and would then permanently
     // wedge the pool (a later `init` would see the mirror already
     // present and skip straight to `ensure_branch`, which fails forever
@@ -3872,7 +3869,7 @@ fn record_merged(repo_dir: &Path, sha: &str, upstream: Option<&str>) -> Result<(
 
     // The mirror is `RepoPool::init`'s responsibility: it carries the
     // `origin` remote the fetch-if-absent step below needs and the
-    // `gc.auto=0` that protects retained objects from a repack. A
+    // `gc.auto=0` the pool relies on. A
     // lazily `git init --bare`'d stand-in would have neither, and would
     // then permanently wedge the pool — a later `init` would see the
     // mirror already present and skip straight to `ensure_branch`,
