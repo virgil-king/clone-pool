@@ -50,14 +50,14 @@ cargo finds the file by walking up from the directory you invoke it in.
 ## How it works
 
 Each repository in a pool gets an umbrella directory, `<pool>/<name>/`.
-It holds one non-shallow bare **mirror** (`pool.git/`), which is the pool's
-only object store, plus a stack of **recycled clones** and the records
+It holds one non-shallow bare **mirror** (`pool.git/`), the pool's shared
+object store, plus a stack of **recycled clones** and the records
 that track live ones. Allocating a clone takes a recycled one and moves it
 to the requested commit, or makes a fresh local clone of the mirror whose
 objects are hard links to the mirror's. Releasing it cleans it and puts
 it back for the next caller. Commits made in a clone can be **retained**
 in the mirror before release, and merge results recorded in a durable
-**ledger**, so anything the pool has seen can be read later by sha.
+**ledger**, so they can be read later by sha.
 
 [`docs/design.md`](docs/design.md) covers the layout, how objects enter
 the mirror, retention and the ledger, bound upstreams, locking, garbage
@@ -153,11 +153,9 @@ Other surface highlights:
 - `RepoPool::resolve(refspec)`, `RepoPool::ensure_branch(branch)`,
   `RepoPool::reclaim_orphans_in(scope)`, `RepoPool::clean()`.
 - `RepoPool::reclaim_orphans_in(scope)` recycles clones whose owning
-  PID is dead **and** whose destination is under `scope`. There is no
-  unscoped "reclaim everything" — PID liveness is unsafe as a global
-  signal for workflow runtimes where the OS process can die while the
-  logical run lives on, so every caller must name the dead subtree.
-  `scope` is matched lexically (`dest_path.starts_with(scope)`).
+  process is dead **and** whose destination is under `scope`, matched
+  lexically; there is no unscoped variant (see
+  [crash recovery](docs/design.md#records-adoption-and-crash-recovery)).
 - `RepoPool::retain_commits(clone, namespace, &shas)` /
   `RepoPool::drop_retained(namespace)` — preserve in-progress commits
   across `release`. `retain_commits` requires an `AllocatedClone`
@@ -169,11 +167,10 @@ Other surface highlights:
   — GitHub-style pre-merge check + atomic apply. Preflight snapshots
   upstream's current branch tip and checks fast-forward eligibility;
   push does a `--force-with-lease` compare-and-swap from the mirror to
-  the handle's upstream (the mirror's `origin` when unbound). No clone
-  allocated and no mirror
-  mutation. Concurrent mergers see `Pushed` (winner), `AlreadyAtTip`
-  (same SHA), `LeaseStale` (retry after re-preflight), or
-  `NotFastForward` (terminal — must rebase).
+  the handle's upstream (the mirror's `origin` when unbound). No clone is
+  allocated, and no ref in the mirror changes. See
+  [Pushing](docs/design.md#pushing) for the outcomes concurrent mergers
+  see.
 - `RepoPool::push_retained_branch_to_remote(sha, remote_url, target_branch)`
   — companion to `push_retained_to_upstream` for *creating* a per-PR-
   head ref on an arbitrary remote (e.g. a fork, for a PR-publication
@@ -242,31 +239,30 @@ it.
 
 ## Caveats
 
-**Recycled slots aren't auto-evicted.** Slot names (`clones/0`,
-`clones/1`, ...) grow monotonically as identifiers, but the *count* of
-slots present is bounded by the high-water-mark of concurrent
-allocations: a slot only exists in `clones/` while no caller holds it,
-and the next allocate consumes it. In steady-state with constant load,
-the slot count converges to your concurrent-user count.
+**Allocate only into a path that does not exist.** Nothing checks, and a
+failed allocation removes whatever is at the destination.
 
-What this *does* mean: if your load drops permanently (a build cluster
-scaled down, a project paused), the old slots stay until something
-removes them. `RepoPool::clean()` is the only built-in eviction. Call
-it after load drops, on a schedule, or at operator request.
+**Don't push from a clone.** A clone's `origin` is the pool's mirror, and
+a push there writes it outside clone-pool's guarantees (see
+[Present means complete](docs/design.md#present-means-complete)).
 
-**An unbound `RepoPool::resolve` of a branch name can be stale.** A
-branch the mirror already knows resolves to its label there, which is set
-when the branch first lands and never advanced. For upstream's current tip,
-use the SHA `RepoPool::ensure_branch(branch)` returns. A short hex string
-is a branch or tag first and a commit prefix second, as in git itself, so
-allocating at an abbreviated sha needs origin reachable even for a commit
-only the pool holds. See [Names and commits](docs/design.md#names-and-commits).
+**Recycled slots aren't auto-evicted.** Their number tracks the peak of
+concurrent allocations; when load drops for good, call
+`RepoPool::clean()` (see [Eviction](docs/design.md#eviction)).
+
+**An unbound `RepoPool::resolve` of a branch name can be stale**: it
+returns the mirror's label for the branch, set when the branch first
+landed. Use the SHA `RepoPool::ensure_branch(branch)` returns for
+upstream's current tip. Allocating by a name or an abbreviated sha asks
+origin, so it needs origin reachable. See
+[Names and commits](docs/design.md#names-and-commits).
 
 **Retained refs accumulate.** Retained commits stay in the mirror until
 their namespace is dropped (`RepoPool::drop_retained`, at job teardown)
 and a `git -C <repo_dir>/pool.git gc --prune=now` runs. Run that only
 while no clone-pool call is in flight against the pool; clone-pool does
-not coordinate with an external `gc`. See
+not coordinate with an external `gc`. A gc also deletes any upstream
+commit the pool fetched by sha that no ref reaches. See
 [Retention](docs/design.md#retention) and
 [Garbage collection](docs/design.md#garbage-collection).
 

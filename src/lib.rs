@@ -10,7 +10,8 @@
 //! - [`AllocatedClone`] — a live allocation. Path access, head/resolve,
 //!   cleanliness probes (`is_clean`, `has_uncommitted_changes`, and a
 //!   structured `status` snapshot), reset, discard, fetch (from the
-//!   mirror or any remote/URL), release.
+//!   mirror — or the bound upstream, for a bound clone — or any
+//!   remote/URL), release.
 //!
 //! The design — how objects enter the mirror, retention and the merge
 //! ledger, bound upstreams, locking and garbage collection — is described
@@ -27,32 +28,12 @@
 //!
 //! ## Locking
 //!
-//! Coordination uses two distinct advisory file locks (the details below
-//! are a high-level overview; the exact mechanics remain internal):
-//!
-//! - **Pool lock** (`lock` file): serializes structural mutation of a
-//!   repo's pool state. For [`RepoPool::allocate`] it is held only during
-//!   the *claim* phase — initializing the anchor, writing the allocation
-//!   record, and reserving a slot (either renaming a recycled slot into
-//!   place or deciding to fresh-clone) — and released before the slow git
-//!   work, so clone materialization (fetch / clone / reset / clean) runs
-//!   lock-free and concurrent allocations proceed in parallel. It is also
-//!   held by a pool's first-ever mirror build (a full, non-shallow origin
-//!   fetch, taken only while no mirror yet exists to observe lock-free)
-//!   and by the local worktree checkout step of [`RepoPool::tip_worktree`]
-//!   — registering a linked worktree and creating a directory under the
-//!   repo root. It resolves the target tip against origin *before* taking
-//!   the lock, so that network round-trip never holds it.
-//! - **Retain lock** (`retained.lock` file): a separate lock serializing
-//!   operations on retain namespaces — retaining, borrowing, and
-//!   dropping — because a drop reads a namespace's refs and then deletes
-//!   what it read, which git's per-ref transactions cannot order. The merged ledger does not take
-//!   it: its entries are named by their own sha and never dropped. It is
-//!   deliberately kept distinct from the pool lock and is held only across
-//!   local work, never across network I/O.
-//!
-//! The two never nest: no code holds one while taking the other, so they
-//! cannot deadlock.
+//! Two advisory file locks, which never nest: the **pool lock** (`lock`)
+//! serializes moving clone directories in and out of the recycled slots,
+//! and the **retain lock** (`retained.lock`) serializes writing retained
+//! refs with dropping a namespace. Ref writes themselves go through git's
+//! own transactions. `docs/design.md` ("Concurrency") lists what each lock
+//! covers and why.
 //!
 //! ## Session ownership
 //!
@@ -1659,15 +1640,15 @@ enum AllocationClaim {
     RecycledSlot,
     /// No recycled slot was available; the allocation record reserves
     /// `dest` and the finishing phase must produce a clone there from
-    /// scratch (retain-repo fast path, or full template clone).
+    /// scratch (a clone of the mirror).
     FreshClone,
 }
 
 /// Allocate a clone that contains `base_commit`, checked out to that commit.
 ///
 /// Tries recycled clones first. If a recycled clone doesn't have the commit,
-/// fetches it from the template (local, fast). Falls back to a fresh clone
-/// if no recycled slots exist.
+/// fetches it from the mirror (local, fast). Falls back to a fresh clone of
+/// the mirror if no recycled slots exist.
 ///
 /// # Lock scope
 ///
@@ -1691,13 +1672,13 @@ enum AllocationClaim {
 /// - For the fresh-clone fallback, `dest` is a caller-supplied path
 ///   outside the pool's slot namespace and is reserved by the
 ///   allocation record; no other process touches it.
-/// - The retain repo is bare and its writers ([`retain_commits`]) take
-///   a *separate* retain lock, not the pool lock, so reading it with or
+/// - Retained refs in the mirror are written under the *separate* retain
+///   lock ([`retain_commits`]), not the pool lock, so reading them with or
 ///   without the pool lock has the same semantics. The read here
-///   (`has_commit` + a local fetch from the retain repo) is safe to run
+///   (`has_commit` + a local fetch from the mirror) is safe to run
 ///   concurrently with a retain write: git's object database tolerates
 ///   concurrent readers and writers, and a missed in-flight object only
-///   sends this allocate down the slower fresh-template-clone path.
+///   sends this allocate down the slower fresh-clone path.
 /// - `reclaim_orphans_in` (which holds the same lock) walks records
 ///   atomically with respect to the claim phase; it sees a
 ///   self-consistent record set and decides per record by PID
@@ -1955,9 +1936,7 @@ fn tip_worktree(
 /// (`git fetch --no-write-fetch-head origin <sha>`). The resolver
 /// **never reads or writes `FETCH_HEAD`** and **never touches
 /// `refs/heads/*`** in any way that could race a concurrent allocator's
-/// own Phase 2 fetch. This is the load-bearing property that
-/// distinguishes this design (Shape A) from FETCH_HEAD-based shapes
-/// rejected for clone-pool's lock-free Phase 2.
+/// own Phase 2 fetch. That is what lets Phase 2 run with no lock held.
 ///
 /// # Decision tree
 ///
@@ -2089,7 +2068,7 @@ fn resolve_input_to_sha(template: &Path, input: &str) -> Result<String, CloneErr
     // Step 3: the commit is not in the template's object store, so
     // deepen the store from origin and retry step 2. `tried` accumulates
     // one human-readable clause per attempt; if every attempt misses it
-    // becomes the body of the terminal error, so a manager reading the
+    // becomes the body of the terminal error, so whoever reads the
     // failure knows what was already ruled out.
     let mut tried = vec![
         "asked origin for an advertised ref of that name (no match)".to_string(),
@@ -2227,9 +2206,8 @@ fn could_not_confirm(input: &str, e: io::Error) -> CloneError {
 /// Build the terminal [`CloneError::UnresolvableRef`] for an input that
 /// resolved nowhere.
 ///
-/// The message is written for whoever has to act on it — typically an
-/// orchestrator's manager agent reading a job's failure reason with no
-/// human in the loop. It therefore names the offending input, lists what
+/// The message is written for whoever has to act on it — often a program
+/// or an agent reading a failure reason with no human in the loop. It therefore names the offending input, lists what
 /// was already tried so a retry of the same thing is visibly pointless,
 /// and ends with the concrete correction: supply a branch, a tag, or a
 /// complete object id. Abbreviations get one extra sentence, because
@@ -2482,8 +2460,8 @@ fn is_local_sha_input(repo_dir: &Path, input: &str, upstream: Option<&str>) -> i
     Ok(true)
 }
 
-/// Collapse a multi-line git error into one line for embedding in a
-/// message a manager reads.
+/// Collapse a multi-line git error into one line for embedding in an
+/// error message.
 fn stderr_summary(text: &str) -> String {
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() > 200 {
@@ -3145,8 +3123,8 @@ fn materialize_allocation(
         AllocationClaim::FreshClone => {
             // Check the retain repo for the requested commit before
             // falling back to a fresh template clone. This handles the
-            // AskManager yield path: after a yield, the WIP commit lives
-            // only among the retained refs, not in any slot. Without
+            // case of work retained before its clone was released: the WIP
+            // commit lives only among the retained refs, not in any slot. Without
             // this check, allocate would fall through to `clone_local +
             // reset_to`, which fails with "fatal: reference is not a
             // tree" for a SHA the template's checked-out branches don't
@@ -3541,9 +3519,8 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
     }
     run_git(clone_dir, &["reset", "--hard", "HEAD"])?;
     run_git(clone_dir, &["clean", "-fd"])?;
-    // Strip any `refs/retained/**` refs the clone accumulated (e.g. via
-    // the wildcard fetch path that predated C6, or any future code that
-    // writes such refs into a clone). Without this, a recycled slot
+    // Strip any `refs/retained/**` refs the clone accumulated (from any
+    // code that writes such refs into a clone). Without this, a recycled slot
     // would carry one job's retained refs into the next allocator that
     // picks it up. Done under the pool lock, after the dirty/anchor
     // checks pass and before the slot rename, so concurrent allocators
@@ -3844,9 +3821,9 @@ fn retain_commits(
 /// Remove all retained refs under the encoded `namespace` from the pool's
 /// mirror, in one atomic transaction: every ref goes, or none do.
 ///
-/// This is called at PR-job teardown (Merged / Abandoned / NoChanges) to
-/// reclaim objects stored during AskManager yield cycles and to prevent the
-/// retain repo from accumulating stale entries across jobs.
+/// Callers drop a namespace when the work it held is finished, so retained
+/// refs do not accumulate across jobs; the objects themselves stay until a
+/// garbage collection.
 ///
 /// The function is idempotent: if no refs exist for the given namespace (or
 /// if the mirror doesn't exist at all), it returns `Ok(())` without error.
@@ -3875,7 +3852,7 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
 /// Record `sha` in the durable merged-sha ledger:
 /// `refs/retained/merged/<sha>` in the mirror. The **write-through
 /// record** of a merge result — written on every successful merge and
-/// never auto-dropped, so a manager can read a merged sha long after the
+/// never auto-dropped, so a merged sha stays readable long after the
 /// job that produced it is gone. (Job WIP namespaces are still dropped at
 /// teardown; only `merged/` persists.)
 ///
@@ -4409,17 +4386,10 @@ impl CloneError {
     /// it does **not** guarantee a retry will succeed (the underlying
     /// cause may still be permanent, e.g. a pool never initialized).
     ///
-    /// Known follow-up: a `fatal: unable to read tree` or
-    /// `reference is not a tree` failure currently routes through
-    /// [`CloneError::Other`] and reports as retryable. After the
-    /// `acquire`-time origin refresh in [`allocate_from`], that error
-    /// indicates a real inconsistency (corrupted bare, partial fetch)
-    /// rather than the stale-template race it used to mask — a future
-    /// classification pass should escalate it (probably via a new
-    /// non-retryable variant) so callers don't spend their full retry
-    /// budget on it. Leaving as-is for now keeps the public API
-    /// stable for v0.2 consumers; the upstream refresh already makes
-    /// the bad case exceedingly rare in practice.
+    /// A `fatal: unable to read tree` or `reference is not a tree` failure
+    /// is a [`CloneError::Other`] and reports as retryable, although it
+    /// indicates a real inconsistency (a corrupted repository, a partial
+    /// fetch) that a retry is unlikely to clear. It is rare in practice.
     pub fn is_retryable(&self) -> bool {
         !matches!(self, CloneError::UnresolvableRef { .. })
     }
@@ -4741,7 +4711,7 @@ pub enum RemotePushOutcome {
 }
 
 /// Outcome of [`RepoPool::ensure_upstream_branch`] — a create-if-missing
-/// for a branch ref on the template's upstream. Idempotent: a branch that
+/// for a branch ref on the handle's upstream. Idempotent: a branch that
 /// already exists is reported as [`EnsureBranchOutcome::AlreadyExists`]
 /// (with its current tip) rather than an error, so a replay/retry that
 /// re-runs the call converges.
@@ -5175,7 +5145,7 @@ impl RepoPool {
     ///   corruption). Subject to [`CloneError::is_retryable`].
     ///
     /// The clone handle ties the operation to a pool-owned working
-    /// directory at the type level (Rule 4: newtype discipline). The
+    /// directory at the type level. The
     /// caller is still responsible for exclusive access — concurrent
     /// writers on the same clone are unsafe regardless of pool
     /// ownership.
@@ -5699,7 +5669,7 @@ impl RepoPool {
     /// or `None` if the branch does not exist upstream. Pure read
     /// (`git ls-remote`); takes no locks, mutates nothing. Use to resolve a
     /// topic branch's live tip — e.g. when integrating it into another
-    /// branch — without going through the staler template label.
+    /// branch — without going through the mirror's stale branch label.
     pub fn upstream_tip(&self, branch: &str) -> Result<Option<Sha>, CloneError> {
         let upstream_url = self.upstream_url()?;
         Ok(ls_remote_branch(&upstream_url, branch)?.map(Sha::new))
@@ -8577,7 +8547,7 @@ mod tests {
         );
     }
 
-    /// C6 regression: after `allocate` materializes via the retain-repo
+    /// Regression: after `allocate` materializes via the retained-commit
     /// path, the destination clone must contain the requested SHA's
     /// objects but must NOT carry any `refs/retained/**` refs. The old
     /// wildcard refspec (`+refs/retained/*:refs/retained/*`) pulled
@@ -8664,12 +8634,11 @@ mod tests {
         );
     }
 
-    /// C6 regression: even if a clone somehow carries `refs/retained/**`
+    /// Regression: even if a clone somehow carries `refs/retained/**`
     /// refs at release time, `release` must strip them before the slot
     /// rename so the recycled slot never serves stale retained refs to
     /// the next allocator. Simulates the leak by writing a retained ref
-    /// directly into the clone (mirrors what the pre-C6 wildcard fetch
-    /// would have left behind).
+    /// directly into the clone.
     #[test]
     fn release_strips_retained_refs_before_recycling_slot() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -8682,9 +8651,8 @@ mod tests {
         let dest = tmp.path().join("dest");
         allocate(&rd, &dest, &base_commit).unwrap();
 
-        // Plant a refs/retained/** ref pointing at HEAD, simulating what
-        // a wildcard-fetch (pre-C6) or any future code path that writes
-        // retained refs into a clone would have left.
+        // Plant a refs/retained/** ref pointing at HEAD, simulating any
+        // code path that writes retained refs into a clone.
         let stale_ref = "refs/retained/leftover/abc";
         run_git(&dest, &["update-ref", stale_ref, base_commit.as_str()]).unwrap();
         let before = git_output(
@@ -9918,7 +9886,7 @@ mod tests {
         assert!(source_repo(&rd).exists(), "mirror must survive clean");
     }
 
-    /// C5 regression: `allocate` must release the pool lock *before* its
+    /// Regression: `allocate` must release the pool lock *before* its
     /// slow finishing phase (`prepare_clone`'s fetch / reset / clean on a
     /// recycled slot, or `clone_local` + reset on a fresh clone). Two
     /// concurrent `allocate` calls should therefore be able to overlap
@@ -10022,11 +9990,11 @@ mod tests {
             h.join().unwrap().unwrap();
         }
 
-        // With the C5 lock scope, the lock is held only for the brief
+        // With the claim-only lock scope, the lock is held only for the brief
         // claim phase (~1ms) and free for the longer finishing phase
         // (fetch / reset / clean, tens of ms). Across N concurrent
         // allocators the lock is therefore free for the *majority* of
-        // wall time. With the pre-C5 lock-held-throughout behavior,
+        // wall time. If the lock were held throughout,
         // the lock is busy for essentially the entire run window;
         // only the infinitesimal context-switch gap between one
         // worker dropping and the next acquiring is observable, and
@@ -10040,7 +10008,7 @@ mod tests {
             success_rate > 0.25,
             "pool lock was observed busy on {}/{} probes \
              ({:.1}%) during {} concurrent allocate calls. \
-             C5 requires the lock be dropped before prepare_clone, \
+             allocate must drop the lock before prepare_clone, \
              so it should be free for most of the run window.",
             probes_total - probes_succeeded,
             probes_total,

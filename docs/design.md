@@ -16,10 +16,12 @@ agents. It is built around four requirements:
 1. **Cheap working copies.** Allocating a clone should usually reuse a
    recycled one, build caches included, and a fresh one should cost
    little more than hard-linking objects.
-2. **Read any commit by sha.** A caller holding a commit id the pool has
-   seen — an upstream commit, a retained commit, a recorded merge — can
-   read it with its full history, without knowing in advance which
-   commits it will need.
+2. **Read retained work by sha.** A commit retained in the pool, or
+   recorded as a merge, can be read with its full history by anyone
+   holding its id, without knowing in advance which commits will be
+   needed. Upstream commits the pool has fetched are readable the same
+   way until a garbage collection (see
+   [Garbage collection](#garbage-collection)).
 3. **Work survives a release.** A commit made in a clone can be retained
    in the pool before the clone is recycled, and found again by sha.
 4. **Callers never run git themselves.** When an internal git detail
@@ -33,101 +35,131 @@ A pool directory holds one umbrella directory per repository:
 ```
 <pool-dir>/
 └── <name>/
-    ├── pool.git/       # the mirror: the pool's one object store
-    ├── clones/         # recycled clones, numbered 0, 1, 2, ...
-    ├── allocated/      # one JSON record per live allocation
-    ├── tip-<key>/      # read-only tip worktrees of the mirror
-    ├── anchor          # commit every released clone must contain
-    ├── lock            # pool lock
-    └── retained.lock   # retain lock
+    ├── pool.git/           # the mirror: the pool's shared object store
+    ├── clones/             # recycled clones, numbered 0, 1, 2, ...
+    ├── allocated/          # one JSON record per live allocation
+    ├── tip-<branch>/       # read-only tip worktrees (unbound handles)
+    ├── bound-tip-<hash>/   # read-only tip worktrees (bound handles)
+    ├── anchor              # commit every released clone must contain
+    ├── lock                # pool lock
+    └── retained.lock       # retain lock
 ```
 
-Nothing outside the library reads these paths; callers hold opaque
-handles (`Pool`, `RepoPool`, `AllocatedClone`). A directory in an older
-two-repo layout (a `template/` checkout or a `retained.git/`) is refused
-by `RepoPool::init` with an error telling the operator to delete it and
-initialize again. There is no migration.
+While the mirror is first being built it lives at `pool.git.tmp/`. Callers
+reach all of this through opaque handles (`Pool`, `RepoPool`,
+`AllocatedClone`); the paths a handle exposes (`RepoPool::root`,
+`RepoPool::source_path`, a tip worktree's path) are for reading and
+diagnostics. A pool directory that holds `template/` or `retained.git/` —
+clone-pool's legacy two-repo layout — is refused by `RepoPool::init`, with
+an error telling the operator to delete it and initialize again.
 
 ## The mirror
 
 `pool.git/` is one non-shallow bare repository per pool. It holds:
 
-- upstream's branch tips, fetched as they are needed;
+- upstream's history, fetched as it is needed;
+- branch labels (`refs/heads/<branch>`), and the tracking ref
+  `refs/remotes/origin/<branch>` for the branch the pool was initialized
+  with;
 - retained work, under `refs/retained/wip/…` (see
   [Retention](#retention));
 - the merge ledger, under `refs/retained/merged/<sha>` (see
   [The merge ledger](#the-merge-ledger)).
 
-Because it is one store and it is never shallow, every commit it holds
-carries its whole history, and a reader can look at any of them by sha.
+Because it is never shallow, every commit it holds carries its whole
+history.
 
-The mirror is built into a temporary directory and renamed into place, so
-a crash during the first build never leaves a half-formed `pool.git/`
-that a later call would take for a ready pool. It is configured with
-`gc.auto=0`: an automatic repack could otherwise prune objects that are
-on their way in but not yet named by a ref (see
-[Garbage collection](#garbage-collection)).
+The mirror is built into `pool.git.tmp/` and renamed into place, so a
+crash during the first build never leaves a half-formed `pool.git/` that
+a later call would take for a ready pool. It is configured with
+`gc.auto=0` and `maintenance.auto=false`: an automatic repack or
+maintenance job rewrites files inside the object store, and fresh clones
+hard-link that store while other work runs, so a file changing mid-copy
+would fail the clone. clone-pool never runs `gc`, `prune` or `repack`
+itself.
 
-The mirror's own branch labels (`refs/heads/<branch>`) are bookkeeping.
-They record that a branch has landed, and are never read back as the
-answer to "where is this branch now"; that question always goes to
-upstream (see [Names and commits](#names-and-commits)).
+A branch label records that a branch has landed. It is set when the
+branch first lands and never advanced. `ensure_branch`, allocation and
+tip worktrees never read it as the answer to "where is this branch now";
+they ask upstream. An unbound `RepoPool::resolve` does read it, and can
+therefore trail upstream (see [Names and commits](#names-and-commits)).
 
 ### Present means complete
 
-The mirror keeps one invariant: **any commit it holds is complete** —
-its trees, blobs and ancestors are all there. Two rules keep it:
+The mirror keeps one invariant: **a commit that clone-pool put in the
+mirror is complete** — its trees, blobs and ancestors are all there. Two
+rules keep it:
 
 - **Every fetch into the mirror is quarantined** (`quarantined_fetch`).
   The fetch lands in a fresh directory outside the object store, with the
   store as a read-only alternate, as a single pack. The history of each
   commit the fetch was for is then walked (`rev-list --objects`, down to
   what existing refs already reach) and must be complete. Only then are
-  the new objects moved into the store, by atomic renames with each pack's
-  index last. This holds for fetches from upstream as well as from
-  callers' clones: an upstream can be complete on one branch and shallow
-  on another, so no source is trusted. A fetch that fails, is refused or
-  is killed partway leaves nothing in the store, and the store never holds
-  a file still being written, which matters because fresh clones copy it
-  by hard links while other work runs. A quarantine left by a process
-  that died is swept by the next fetch. The one exception is the first
-  fetch, into a directory no one can see until it is published.
-- **Nothing pushes into the mirror.** Objects arrive only by fetch: from
+  the new objects moved into the store, each pack's index last. A move is
+  a hard link followed by an unlink, so a file already in the store is
+  never replaced: a fresh clone may be hard-linking it at that moment.
+  This holds for fetches from upstream as well as from callers' clones:
+  an upstream can be complete on one branch and shallow on another, so no
+  source is trusted. A fetch that fails, is refused or is killed partway
+  leaves nothing in the store, and the store never holds a file still
+  being written. A quarantine left by a process that died is swept by the
+  next fetch. The one exception is the first fetch, into a directory no
+  one can see until it is published.
+- **clone-pool only fetches into the mirror.** Objects arrive from
   upstream by sha, or from a caller's clone when retaining. A shallow
-  source clone is deepened first (`ensure_source_complete`), so the
-  mirror's completeness never depends on how a caller's clone was made.
+  source clone is deepened first (`ensure_source_complete`), and an import
+  fails if the clone is still shallow afterwards, so the mirror's
+  completeness never depends on how a caller's clone was made.
 
-No code reads or writes `FETCH_HEAD`. A fetch by sha names the commit it
-wants, and a ref, where one is needed, is written afterwards in a
-separate transaction.
+The invariant covers what clone-pool writes. A clone's `origin` remote is
+the mirror (see [Clones](#clones)), and git accepts a push into a bare
+repository, so a caller that runs `git push` in its clone writes the
+mirror outside these rules: its objects skip the quarantine, and it can
+move a branch label or `HEAD`. Callers must not push to `origin` from a
+clone; a deployment that cannot trust them not to should keep the pool's
+files unwritable to them (see
+[Each clone has its own object store](#each-clone-has-its-own-object-store)).
+
+No fetch into the mirror writes `FETCH_HEAD`, and no code reads it: a
+fetch by sha names the commit it wants, and a ref, where one is needed, is
+written afterwards. Fetches into callers' clones do write their own
+`FETCH_HEAD`, which clone-pool never reads.
 
 ## Names and commits
 
-`RepoPool::resolve` turns a branch, tag, `HEAD`, or full or abbreviated
-commit id into a commit.
+Two resolvers turn a branch, tag, `HEAD`, or full or abbreviated commit id
+into a commit. They differ in where they look first.
 
-- **A name** — branch, tag, `HEAD` — resolves locally if the mirror
-  knows it. Otherwise upstream is asked what it names (`ls-remote`), and
-  exactly that commit is fetched by sha.
-- **A commit id** resolves locally if the mirror holds it. A full id the
-  mirror lacks is fetched by sha where the server allows that; an
-  abbreviated id can never be sent over the wire, so for one (or a full id
-  the server will not serve directly) the history behind every branch and
-  tag upstream advertises is fetched, and the id matched against that.
-  Any commit upstream publishes therefore resolves, whether or not it sits
-  at a branch tip.
-- **A short hex string** is a branch or tag first and a commit prefix
-  second, as in git itself. So allocating at an abbreviated id asks
-  upstream first, and needs upstream reachable even for a commit only the
-  pool holds; a full id needs no such check.
+**`RepoPool::resolve` looks locally first.**
 
-A branch name the mirror already knows resolves to its label, which is set
-when the branch first lands and never advanced, so an unbound `resolve` of
-a branch can trail upstream indefinitely. `RepoPool::ensure_branch` is the
-call for upstream's current tip: it always asks upstream, fetches the tip
-by sha if the mirror lacks it, and creates the label only if absent, with
-compare-and-swap. A branch deleted upstream is an error, not its last
-recorded tip.
+1. If the mirror already resolves the input — a full id it holds, or a
+   name it has a label or tag for — that is the answer. A branch name
+   therefore resolves to its label, which can trail upstream
+   indefinitely.
+2. Otherwise upstream is asked what the input names (`ls-remote`: a
+   branch, then a tag, then other refs, annotated tags peeled), and
+   exactly that commit is fetched by sha.
+3. Otherwise a full id is fetched by sha, where the server allows that.
+4. Otherwise the history behind every branch and tag upstream advertises
+   is fetched and the input matched against it. This is the only way to
+   resolve an abbreviated id, which can never be sent over the wire; it
+   also catches a full id the server will not serve directly. Any commit
+   upstream publishes therefore resolves, whether or not it sits at a
+   branch tip.
+
+**Allocation and tip worktrees ask upstream first.** A full commit id the
+mirror holds is served straight from the mirror. Any other input — a
+name, or an abbreviated id, since a short hex string is a branch or tag
+first and a commit prefix second, as in git itself — is asked of upstream
+first, then resolved as in steps 2–4 above. So `allocate(dest, "main")`
+always gets upstream's current tip, never the label, and allocating by
+any name or abbreviated id needs upstream reachable, even for a commit
+the pool already holds.
+
+**`RepoPool::ensure_branch`** is the call for upstream's current tip: it
+always asks upstream, fetches the tip by sha if the mirror lacks it, and
+creates the label only if absent, with compare-and-swap. A branch deleted
+upstream is an error, not its last recorded tip.
 
 A refspec that resolves nowhere is `CloneError::UnresolvableRef`, the one
 error clone-pool reports as terminal. When upstream could not be asked,
@@ -143,15 +175,17 @@ pool's storage: the mirror, retained refs, locks, slots and allocation
 records. This lets one pool serve several sources of the same history,
 such as a fork and its parent, without a second copy of the objects.
 
-A bound handle never lets a name in the mirror answer for its source:
+A ref in the mirror never answers for a bound handle's source:
 
-- branch and tag names, and `HEAD`, are asked of the source on every
-  call;
-- a commit id is matched against objects only, never against ref names,
-  so a branch that happens to be named like a commit id cannot be
-  mistaken for one;
-- the full id of a commit the mirror already holds is served without
-  asking the source at all.
+- `resolve`, `ensure_branch` and `tip_worktree` ask the source first
+  whether the input names a ref there, every time, and only then match it
+  against the mirror's objects. They need the source reachable even for a
+  commit the mirror holds. A source branch named like a commit prefix
+  wins over the prefix, as in git.
+- Allocation and `AllocatedClone::reuse_at` serve the full id of a commit
+  the mirror holds without asking the source.
+- A bound `ensure_branch` is `resolve`: it creates no label, and accepts
+  any ref the source has.
 
 Commits a bound handle fetches land in the shared mirror through the same
 quarantine and write no ref. Clones a bound handle allocates or adopts
@@ -164,35 +198,48 @@ handle serializes as its umbrella path, a bound one as an object holding
 ### Allocating
 
 `RepoPool::allocate(dest, commit)` gives the caller a clone at `dest`
-checked out at `commit`. It has two phases:
+checked out at `commit`. **`dest` must not exist**: nothing checks, and a
+failed allocation removes whatever is at `dest`. Allocation has two
+phases:
 
-1. **Claim**, under the pool lock: write the anchor on a pool's first
-   allocation, write the allocation record that reserves `dest`, and
-   either rename a recycled slot into `dest` or decide to clone fresh.
-2. **Materialize**, with no lock held: bring the commit into the clone
-   (from the mirror, which is local and fast) and check it out, or make a
-   fresh clone of the mirror.
+1. **Claim**, under the pool lock: on a pool's first allocation, write the
+   anchor; write the allocation record that reserves `dest`; then rename a
+   recycled slot into `dest` (preferring one that already contains the
+   commit) or decide to clone fresh.
+2. **Materialize**, with no lock held: resolve the commit (which may ask
+   upstream and fetch into the mirror, as in
+   [Names and commits](#names-and-commits)), bring it from the mirror
+   into the clone, and check it out — or make a fresh clone of the mirror
+   at it.
 
-Concurrent allocations serialize only on the claim; their fetches and
-checkouts run in parallel. Once a slot is renamed into `dest`, no other
-allocator can see it.
+Concurrent allocations serialize only on the claim; their resolution,
+fetches and checkouts run in parallel. Once a slot is renamed into `dest`,
+no other allocator can see it.
 
 Release removes untracked files but keeps ignored ones, so a recycled
 clone keeps its ignored build output, and with it the build cache, from
-one allocation to the next.
+one allocation to the next. It also keeps whatever else lives in the
+clone's own repository: local branches, unretained commits, stashes and
+config from the previous user. `AllocatedClone::resolve` checks the
+clone's own refs first, so it can find a previous user's branch.
+
 `AllocatedClone::reuse_at(commit)` moves a live clone to another commit in
 place, for callers that want to reuse a handle without a release and
-allocate.
+allocate. On an unbound clone it takes the commit from the mirror only,
+and fails for one the mirror lacks; a bound clone resolves against its
+source.
 
 ### Each clone has its own object store
 
-A fresh clone is a plain local `git clone` of the mirror: git hard-links
-the mirror's object files into the clone instead of copying them, and the
-clone then has an object store of its own. It does not borrow the mirror
-through alternates (`--shared`). This gives three properties:
+A fresh clone is a plain local `git clone` of the mirror, so its `origin`
+remote is the mirror. Git hard-links the mirror's object files into the
+clone instead of copying them, and the clone then has an object store of
+its own. It does not borrow the mirror through alternates (`--shared`).
+This gives three properties:
 
-- **A clone's git operations never write the mirror.** Commits, fetches
-  and checkouts in a clone touch only the clone's store.
+- **A clone's commits, fetches and checkouts touch only the clone's
+  store.** A push to `origin` is the exception; see
+  [Present means complete](#present-means-complete).
 - **A clone does not depend on the mirror's garbage collection.** It
   holds its own links to every object it has.
 - **Sharing is nearly free.** Hard links cost no space until the mirror
@@ -202,26 +249,30 @@ through alternates (`--shared`). This gives three properties:
 The guarantee is against *accidental* modification. A caller that
 deliberately changed the permissions of a hard-linked object file in its
 own clone and overwrote it would change the mirror's copy too, since they
-are the same file. That case is outside clone-pool's trust model; a
-deployment that needs to rule it out can run callers under a separate
-user who cannot write the pool's files. A repack inside a clone replaces
-its links with copies, so long-lived clones that repack grow toward a
-full copy each.
+are the same file. That case, and a deliberate push, are outside
+clone-pool's trust model; a deployment that needs to rule them out can
+run callers under a separate user who cannot write the pool's files.
 
-Hard links require the clones and the pool to be on one filesystem.
+A repack inside a clone replaces its links with copies, so a long-lived
+clone that fetches or repacks grows toward a full copy; prefer `reuse_at`
+or a fresh allocation to fetching inside a clone. On a filesystem without
+hard links, git copies the store instead, which works but costs the full
+size per clone.
 
 ### Releasing
 
 `AllocatedClone::release` returns a clone to `clones/` as a new slot. In
 one pool-lock hold, it:
 
-1. checks the **anchor**: the clone must contain the commit recorded at
-   the pool's first allocation, so a clone handed to the wrong pool is
-   rejected before anything touches it;
+1. checks the **anchor**: the clone must contain the commit that was the
+   mirror's `HEAD` at the pool's first allocation, so a clone handed to the
+   wrong pool is rejected before anything touches it;
 2. refuses a clone with uncommitted changes to tracked files;
 3. resets and removes untracked files (`reset --hard`, `clean -fd`);
-4. renames the clone into the next free slot;
-5. removes the allocation record.
+4. strips any `refs/retained/**` refs from the clone, so one user's
+   retained refs never reach the next;
+5. renames the clone into the next free slot;
+6. removes the allocation record.
 
 The anchor check is under the lock so it cannot race the first
 allocation that writes the anchor. The lock is held for as long as
@@ -244,8 +295,8 @@ its destination and the owning process. It makes three things possible:
   whose clone is gone is dropped. There is deliberately no unscoped
   variant: a workflow can outlive the process that started it, so process
   liveness is only a safe signal for a subtree the caller knows is dead.
-- **A failed allocation** removes its partial destination and its record
-  before returning.
+- **A failed allocation** puts a recycled slot back into `clones/`, or
+  removes a fresh clone's partial destination, and drops its record.
 
 ### Eviction
 
@@ -273,8 +324,17 @@ sha later.
 - **`RepoPool::drop_retained(namespace)`** removes every ref under
   `namespace` in one transaction: all of them go, or none do and the error
   says which could not. The objects stay until a garbage collection.
-- **`AllocatedClone::stage_retained_commit(sha)`** brings a commit the
-  mirror holds into a live clone, for a caller that needs it there.
+- **`RepoPool::stage_retained_commit`** (also
+  `AllocatedClone::stage_retained_commit`) brings a commit the mirror
+  holds into a live clone, for a caller that needs it there.
+- **`RepoPool::retain_has_commit`** and
+  **`RepoPool::retain_reachable_in_namespace`** are read-only checks:
+  whether the mirror holds an object, and whether a given namespace
+  anchors it.
+
+Nothing drops a namespace on its own: there is no expiry and no sweep for
+namespaces whose owner is gone. Dropping is the caller's job, at its own
+teardown points.
 
 ### Namespaces and ref names
 
@@ -316,80 +376,102 @@ namespaces when done.
 merge result. Ledger entries are never dropped, so a merged commit stays
 readable long after whatever produced it is gone. If the commit is not in
 the mirror yet — a merge commit made by a hosting service, for instance —
-it is fetched by sha from upstream first; if it still cannot be landed,
-the call fails rather than writing a ref to a missing object. Recording
-the same sha again is a no-op, so a caller that retries after a crash is
-safe.
+it is fetched by sha from upstream (or the bound source) first; if it
+still cannot be landed, the call fails rather than writing a ref to a
+missing object. Recording the same sha again is a no-op, so a caller that
+retries after a crash is safe.
 
 ## Pushing
 
 The push primitives move retained commits from the mirror to a remote
-without allocating a clone and without changing the mirror:
+without allocating a clone. They may fetch upstream's current tips into
+the mirror, through the quarantine, but write no ref there.
 
 - **`preflight_push_retained(sha, branch)`** snapshots upstream's tip and
   reports whether `sha` would land as a fast-forward. It is advisory:
   upstream can move before the push.
-- **`push_retained_to_upstream(sha, branch, expected)`** pushes with a
-  lease (`--force-with-lease`), a compare-and-swap on the tip the
-  preflight saw. Concurrent mergers each get `Pushed`, `AlreadyAtTip`,
-  `LeaseStale` (re-preflight and retry) or `NotFastForward` (terminal:
-  rebase first).
+- **`push_retained_to_upstream(sha, branch, expected)`** checks
+  fast-forward ancestry itself, then pushes with a lease
+  (`--force-with-lease`), a compare-and-swap on the tip the preflight saw.
+  The outcome is `Pushed`, `AlreadyAtTip`, `LeaseStale` (re-preflight and
+  retry), `NotFastForward` (terminal: rebase first), `TargetBranchMissing`
+  or `OtherGitError`.
 - **`push_retained_branch_to_remote`** creates a branch on any remote,
-  such as a fork; `force_push_retained_branch_to_remote` overwrites one.
+  such as a fork; `force_push_retained_branch_to_remote` moves one.
 - **`upstream_tip` and `ensure_upstream_branch`** read and create branches
   on upstream.
 
 ## Tip worktrees
 
 `RepoPool::tip_worktree(branch)` keeps a read-only linked worktree of the
-mirror checked out at a branch's current upstream tip, one per branch (and
-per source, for a bound handle), refreshed on each call. It shares the
-mirror's object store, so only its working files cost disk. Because a
-worktree writes to the store it shares, it is for reading only: a caller
-that fetched inside one would bypass the quarantine. Callers that need to
-work in a checkout should allocate a clone.
+mirror checked out at a branch's current upstream tip, refreshed on each
+call. An unbound handle's worktree is named after the branch, with
+characters a directory name cannot hold replaced, so two branch names
+that differ only in those characters (`a/b` and `a-b`) share one. A bound
+handle's is keyed by a hash of source and branch, so handles bound to
+different sources never share one. A worktree shares the mirror's object
+store, so only its working files cost disk, and because it writes to the
+store it shares it is for reading only: a caller that fetched inside one
+would bypass the quarantine. Callers that need to work in a checkout
+should allocate a clone.
 
 ## Concurrency
 
 clone-pool coordinates with git's own ref transactions where it can, and
 with two file locks where it must.
 
-- **Ref writes are transactions.** Every ref change goes through
-  `git update-ref --stdin` (`reftxn`): a new ref is created only if
-  absent, an update names the value it expects, and a batch applies
-  completely or not at all. Concurrent writers serialize on git's per-ref
-  locks, and a loser fails cleanly and reads the winner's value instead
-  of overwriting it.
+- **Ref writes.** A new label is created with a compare-and-swap
+  (`reftxn::create_ref`): it is written only if absent, and a loser reads
+  the winner's value instead of overwriting it. Retention and ledger refs
+  are written unconditionally, which is safe because each is named by the
+  sha it points at, so every writer writes the same value. A namespace's
+  refs are deleted in one all-or-nothing transaction. These go through
+  `git update-ref --stdin` (`reftxn`). The mirror's first build, a
+  release's strip of a clone's retained refs, and checkouts use plain git
+  commands.
 - **The pool lock** (`lock`) serializes moving clone directories in and
   out of `clones/`, which no git transaction can express: allocation's
-  claim, release, `clean`, orphan reclamation, the first build of the
+  claim, release, `clean`, orphan reclamation, putting a slot back after
+  a failed allocation, `reuse_at`'s anchor check, the first build of the
   mirror, and a tip worktree's checkout.
-- **The retain lock** (`retained.lock`) serializes retaining, borrowing
-  and dropping. A drop lists a namespace and then deletes the list, and a
-  transaction cannot stop a ref being added between the two. The ledger
-  takes neither lock: its entries are named by their own sha, written
-  once, and never dropped.
-- **No network under a lock.** Anything that needs upstream resolves it
-  to a commit id first, and only then takes a lock for the local, fast
-  part.
+- **The retain lock** (`retained.lock`) serializes the ref writes of
+  retaining and borrowing with dropping. A drop lists a namespace and then
+  deletes the list, and a transaction cannot stop a ref being added
+  between the two. `retain_commits` deepens and imports with no lock held
+  and takes the lock only to write refs. The ledger takes neither lock:
+  its entries are named by their own sha, written once, and never dropped.
+- **No network under a lock, except the first build.** Anything that
+  needs upstream resolves it to a commit id first, and only then takes a
+  lock for the local, fast part. The one exception is the mirror's first
+  build, which fetches from upstream under the pool lock; nothing else can
+  use the pool until a mirror exists.
 
 The two locks never nest, so they cannot deadlock. Session ownership
 records (below) use a third lock that never nests with either.
 
 ## Garbage collection
 
-clone-pool never collects garbage itself, and the mirror's `gc.auto=0`
-keeps git from doing it implicitly. Retained objects stay until an
-operator runs `git -C <name>/pool.git gc --prune=now`, which is safe only
-while the pool is quiescent: several operations land objects before a ref
-names them (retaining, recording a merge, resolving an unseen commit,
-allocating), and a prune between the two steps can delete an object a
-ref is about to name. Since clones hold hard links to the mirror's
-objects, a collection frees only what no live clone still links to.
+clone-pool never collects garbage, and the mirror's `gc.auto=0` keeps git
+from doing it implicitly. An operator can run
+`git -C <name>/pool.git gc --prune=now`. It keeps every object reachable
+from a branch label, the tracking ref, a retained or ledger ref, or a tip
+worktree's `HEAD`, and deletes everything else. That includes the objects
+of dropped namespaces, but also every upstream commit the pool fetched by
+sha that no label reaches. Those are fetched again on demand, or lost if
+upstream no longer serves them (a force-pushed branch, a pull-request head
+fetched by id).
+
+Run it only while the pool is quiescent: several operations land objects
+before a ref names them (retaining, recording a merge, resolving an unseen
+commit, allocating), and a prune between the two steps can delete an
+object a ref is about to name. clone-pool does not coordinate with an
+external `gc`. Since clones hold hard links to the mirror's objects, a
+collection frees only what no live clone still links to, and disk use can
+rise right after one, while clones still link the old packs.
 
 ## Errors
 
-Every public call returns `CloneError`, which has two variants:
+Every fallible public call returns `CloneError`, which has two variants:
 
 - `UnresolvableRef` — a commit-ish that cannot resolve, locally or from
   upstream. Terminal: the same input will never succeed.
@@ -397,18 +479,20 @@ Every public call returns `CloneError`, which has two variants:
   `CloneError::is_retryable` reports `true`, which means a retry is not
   ruled out, not that it will succeed.
 
-Helpers that probe git state follow one rule: a definite "it does not
-exist" becomes `false`, `NotHeld` or `None`; anything else — a failed
-subprocess, unexpected output, an I/O error — propagates as an error.
-Nothing infers "permanently absent" from "the last probe failed".
+Probes never conclude "permanently absent" from a failure. `reachable` and
+the ref-existence checks behind it turn only a definite "no such ref" into
+`NotHeld` or `false`, and propagate anything else — a failed subprocess,
+unexpected output, an I/O error — as an error. The resolvers treat a
+failed local lookup as "not known locally" and go on to ask upstream.
 
 ## Session ownership
 
 `record_ownership`, `clear_ownership` and `list_ownership` track which
 clones a caller-supplied session id has acquired and not yet released,
-one JSON file per session under a state directory the caller chooses.
-This is separate from allocation records: a session can outlive any one
-process, so process liveness cannot say whether it still owns a clone.
-The CLI exposes it as `acquire --session`, `release --session` and
-`sessions`, and the agent plugin builds on it to hold each coding agent
-to releasing its own clones; see [`plugin/README.md`](../plugin/README.md).
+one JSON file per session under a state directory the caller chooses. A
+record whose clone directory no longer exists is pruned whenever records
+are read. This is separate from allocation records: a session can outlive
+any one process, so process liveness cannot say whether it still owns a
+clone. The CLI exposes it as `acquire --session`, `release --session` and
+`sessions`, and the agent plugin builds on it to hold each coding agent to
+releasing its own clones; see [`plugin/README.md`](../plugin/README.md).
