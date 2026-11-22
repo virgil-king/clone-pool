@@ -9,18 +9,19 @@ push-to-upstream primitives.
 
 - Callers never need to run git themselves. The public API must work
   without manual git surgery around it; when an internal git detail leaks
-  (e.g. a shallow template lacking an object a caller needs), fix it
+  (e.g. a shallow source clone lacking history a caller needs), fix it
   inside the library rather than documenting a git workaround for
   callers.
 
 ## Doc map
 
-- `README.md` — orientation: pool layout, CLI commands, the library
+- `README.md` — orientation: what the pool is, CLI commands, the library
   surface, caveats.
-- `docs/` — dated design records (`2026-*.md`). Each captures the
-  reasoning behind a decision at the time it was made and is not
-  rewritten afterward; current behavior belongs in `README.md` and
-  rustdoc, which may link to a record for the deeper rationale.
+- `docs/design.md` — the design and architecture: the mirror and how
+  objects enter it, clones, retention and the merge ledger, bound
+  upstreams, concurrency, garbage collection, errors. It describes the
+  code as it is and changes with it.
+- `plugin/README.md` — how the agent plugin works.
 - API detail: rustdoc in `src/`.
 
 ## Documentation process

@@ -4,13 +4,17 @@
 //! The public API is three opaque handle types:
 //!
 //! - [`Pool`] — the pool's root directory; enumerates and groups repos.
-//! - [`RepoPool`] — a single named repo's pool (template, recycled slots,
-//!   retain repo, anchor, allocation records). Init, allocate, retain,
+//! - [`RepoPool`] — a single named repo's pool (its mirror, recycled
+//!   slots, anchor, allocation records). Init, allocate, retain,
 //!   reclaim, clean.
 //! - [`AllocatedClone`] — a live allocation. Path access, head/resolve,
 //!   cleanliness probes (`is_clean`, `has_uncommitted_changes`, and a
 //!   structured `status` snapshot), reset, discard, fetch (from the
-//!   template or any remote/URL), release.
+//!   mirror or any remote/URL), release.
+//!
+//! The design — how objects enter the mirror, retention and the merge
+//! ledger, bound upstreams, locking and garbage collection — is described
+//! in `docs/design.md`.
 //!
 //! Construction is cheap (no I/O). On-disk state appears lazily as you
 //! call methods. The pool is commit-addressed: allocation takes a base
@@ -1665,7 +1669,7 @@ enum AllocationClaim {
 /// fetches it from the template (local, fast). Falls back to a fresh clone
 /// if no recycled slots exist.
 ///
-/// # Lock scope (C5)
+/// # Lock scope
 ///
 /// The per-repo exclusive `flock` is held only for the **claim phase**:
 ///
@@ -3876,10 +3880,10 @@ fn drop_retained_refs(repo_dir: &Path, namespace: &str) -> io::Result<()> {
 /// teardown; only `merged/` persists.)
 ///
 /// Idempotent: re-recording an already-ledgered sha is a no-op, so a
-/// kedge crash/replay between merge and ledger-write is harmless (INV-4,
-/// G3).
+/// caller that crashes between merging and recording, and records again
+/// on retry, is harmless.
 ///
-/// **Fetch-if-absent (G4).** A merge oid created by a backend the pool
+/// **Fetch-if-absent.** A merge oid created by a backend the pool
 /// never saw — GitHub's merge commit being the motivating case — is not
 /// yet in the mirror. When `sha` is absent, this sha-direct fetches it
 /// from origin before writing the ref. If it still can't be landed (not
@@ -3908,7 +3912,7 @@ fn record_merged(repo_dir: &Path, sha: &str, upstream: Option<&str>) -> Result<(
         )));
     }
 
-    // G4 fetch-if-absent. Git's object DB tolerates a concurrent retain
+    // Fetch-if-absent. Git's object DB tolerates a concurrent retain
     // writer, and the ancestry-free sha-direct fetch can't perturb another
     // caller's refs.
     // Probe with `unwrap_or(false)`: a probe error (e.g. `cat-file -e` on a
@@ -3976,7 +3980,7 @@ fn record_merged(repo_dir: &Path, sha: &str, upstream: Option<&str>) -> Result<(
 /// target — even when the object is already retained under a *different*
 /// namespace.
 ///
-/// This is the G5 primitive: a dependent/stacked job building on a base a
+/// A dependent/stacked job building on a base a
 /// sibling produced must hold its **own** job-scoped retain ref on that
 /// base, so the producer's teardown (`drop_retained` of the producer's
 /// namespace) can't reclaim the borrowed base out from under it.
@@ -4371,8 +4375,8 @@ fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> Result<usize, CloneError
 /// [`CloneError::UnresolvableRef`]: a commit-ish that does not resolve
 /// will never resolve until the refspec itself is corrected. Every
 /// other failure is reported as [`CloneError::Other`], for which a
-/// retry *may* help (a transient fetch failure) or may not (a missing
-/// template) — clone-pool does not claim to tell those apart. Use
+/// retry *may* help (a transient fetch failure) or may not (a pool
+/// never initialized) — clone-pool does not claim to tell those apart. Use
 /// [`CloneError::is_retryable`] to branch on this.
 ///
 /// Marked `#[non_exhaustive]`: future versions may distinguish more
@@ -4403,7 +4407,7 @@ impl CloneError {
     /// (currently just [`CloneError::UnresolvableRef`]). A `true` result
     /// means the failure is not one clone-pool can prove is permanent —
     /// it does **not** guarantee a retry will succeed (the underlying
-    /// cause may still be permanent, e.g. a missing template).
+    /// cause may still be permanent, e.g. a pool never initialized).
     ///
     /// Known follow-up: a `fatal: unable to read tree` or
     /// `reference is not a tree` failure currently routes through
@@ -4633,9 +4637,8 @@ impl From<RepoPool> for RepoPoolWire {
 }
 
 /// Result of [`RepoPool::reachable`] — whether a sha is durably held by
-/// the pool (G10). Typed so callers branch on a real
-/// distinction rather than parsing `git`'s `bad object` stderr; mirrors
-/// the spirit of curia's `dispatch_invariant::assert_shas_reachable`.
+/// the pool. Typed so callers branch on a real distinction rather than
+/// parsing `git`'s `bad object` stderr.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reachable {
     /// A ref in the pool points directly at the object — a
@@ -4963,16 +4966,16 @@ impl RepoPool {
     /// Record `sha` in the durable merged-sha ledger
     /// (`refs/retained/merged/<sha>`). The write-through record of a
     /// merge result: written on every successful merge, never
-    /// auto-dropped, and idempotent under replay (G3, INV-4). If `sha` is
+    /// auto-dropped, and idempotent under replay. If `sha` is
     /// not yet in the pool (a GitHub-created merge oid), it is sha-direct
-    /// fetched from origin first (G4); a sha that can't be landed fails
+    /// fetched from origin first; a sha that can't be landed fails
     /// loudly rather than leaving a dangling ledger ref. Errors if this
     /// repo hasn't been [`Self::init`]-ed yet.
     pub fn record_merged(&self, sha: &Sha) -> Result<(), CloneError> {
         record_merged(&self.root, sha.as_str(), self.upstream.as_deref())
     }
 
-    /// Anchor an already-retained `sha` under `namespace` (G5): create a
+    /// Anchor an already-retained `sha` under `namespace`: create a
     /// ref under `namespace`'s encoded prefix (see [`refname::wip_ref`])
     /// so a dependent job holds its own ref on a base a sibling produced,
     /// surviving the producer's teardown drop. `Ok(true)` if anchored,
@@ -4984,7 +4987,7 @@ impl RepoPool {
     }
 
     /// Classify whether `sha` is durably retained in this pool. Consults
-    /// the retention ledger (G10): [`Reachable::Held`] means a
+    /// the retention ledger: [`Reachable::Held`] means a
     /// `refs/retained/merged/<sha>` ledger entry or a retained WIP anchor
     /// points directly at the sha, so a clone can be allocated at it and a
     /// GC preserves it. It checks exact retention, not bare object
@@ -5146,7 +5149,7 @@ impl RepoPool {
     /// Stage a retained commit into an existing clone by fetching it
     /// directly from this pool's mirror.
     ///
-    /// Use when a caller (e.g. council driving a rebase iteration)
+    /// Use when a caller (rebasing earlier work onto a new target, say)
     /// holds a working clone that was allocated at the new merge
     /// target but also needs an *earlier in-flight* artifact — a
     /// commit that lives only in the pool because it has not yet been
@@ -5195,8 +5198,8 @@ impl RepoPool {
     ///
     /// Use when a caller needs to test retain reachability without
     /// performing the side-effectful fetch [`Self::stage_retained_commit`]
-    /// would do (e.g. council's `validate_starting_refs` checking that
-    /// a manager-supplied sha is known before accepting it).
+    /// would do (e.g. checking that a sha supplied from elsewhere is known
+    /// before accepting it).
     pub fn retain_has_commit(&self, commit: &Sha) -> Result<bool, CloneError> {
         let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() {

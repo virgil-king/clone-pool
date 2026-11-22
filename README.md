@@ -47,67 +47,21 @@ whether the suite passes. `.cargo/config.toml` overrides that for every git
 the tests spawn; run `cargo` from inside the repository so it applies, as
 cargo finds the file by walking up from the directory you invoke it in.
 
-## Pool layout
+## How it works
 
-A pool directory holds one or more named repos. Each repo's state lives
-under its own umbrella directory `<pool>/<name>/`:
+Each repository in a pool gets an umbrella directory, `<pool>/<name>/`.
+It holds one non-shallow bare **mirror** (`pool.git/`), which is the pool's
+only object store, plus a stack of **recycled clones** and the records
+that track live ones. Allocating a clone takes a recycled one and moves it
+to the requested commit, or makes a fresh local clone of the mirror whose
+objects are hard links to the mirror's. Releasing it cleans it and puts
+it back for the next caller. Commits made in a clone can be **retained**
+in the mirror before release, and merge results recorded in a durable
+**ledger**, so anything the pool has seen can be read later by sha.
 
-```
-<pool-dir>/
-└── <name>/
-    ├── pool.git/          # non-shallow bare mirror: origin tips,
-    │                      #   refs/retained/wip/**    (in-flight WIP),
-    │                      #   refs/retained/merged/** (durable ledger)
-    ├── clones/            # recycled slots, numbered 0, 1, 2, ...
-    ├── allocated/         # JSON record per live allocation
-    ├── tip-<branch>/      # read-only tip worktrees (`tip_worktree`), one per branch
-    ├── anchor             # commit every released clone must contain
-    ├── lock               # flock target for serializing allocate/release/clean
-    └── retained.lock      # flock target for serializing retain-namespace operations
-```
-
-Two locks. `lock` serializes the clone-slot directory
-moves, which git ref transactions cannot express. `retained.lock`
-serializes operations on retain namespaces — `retain_commits`,
-`retain_borrowed` and `drop_retained` — because a drop lists a
-namespace's refs and then deletes that list, and git's per-ref
-transactions keep each write atomic but cannot stop a ref added between
-the read and the write. The merged ledger takes neither lock: its
-entries are named by their own sha, written once, and never dropped. No
-code holds one lock while taking the other, so they cannot deadlock.
-
-Allocating a clone moves a slot from `clones/` to your destination path
-(or fresh-clones from the mirror if no slots are free) and checks out
-the requested commit. The first allocate writes `anchor` (the mirror's
-HEAD at that moment); subsequent releases verify the clone contains
-that commit, so a clone misrouted to the wrong pool is rejected instead
-of silently parked as a recycled slot. Releasing then puts the clone
-back as a new numbered slot after verifying there are no tracked
-uncommitted changes.
-
-Pool-level names (the `<name>` directory) carry no naming convention —
-any identifier works. Internal subdirectories (`pool.git/`, `clones/`,
-`allocated/`, `tip-<branch>/`) and files (`anchor`, `lock`,
-`retained.lock`) are
-fixed-named; the umbrella keeps them from colliding with sibling repos.
-
-The mirror is non-shallow and holds full history for every commit that
-reaches it — origin's branches, every retained commit, and every merge
-recorded in the ledger — so an engine can inspect any of those by sha
-with no advance knowledge of which and no fetch. A commit a session made
-but never retained stays in that session's clone only. Selected public
-surface (see rustdoc for contracts):
-
-- `init(source_url, branch)` — build the mirror for a base branch, or for
-  the source's default branch when `branch` is `None`.
-- `record_merged(sha)` — write the durable `refs/retained/merged/<sha>`
-  ledger entry on a merge (fetching a not-yet-present merge oid first); the
-  write-through record of a merge result.
-- `retain_borrowed(namespace, sha)` — anchor an already-retained sha under a
-  new namespace, so a dependent job holds its own ref on a base a sibling
-  produced and survives the producer's teardown drop.
-- `reachable(sha)` — classify a sha as durably held (a ref points directly
-  at it) vs not, so a caller can tell recorded work from a permanent miss.
+[`docs/design.md`](docs/design.md) covers the layout, how objects enter
+the mirror, retention and the ledger, bound upstreams, locking, garbage
+collection and errors.
 
 ## Quickstart
 
@@ -185,6 +139,17 @@ Other surface highlights:
   upstream operations (resolving, fetching, preflight and push) while
   sharing the pool's storage; see its rustdoc for what a bound handle
   resolves and how it serializes.
+- `RepoPool::init(source_url, branch)` builds the mirror for a base branch,
+  or for the source's default branch when `branch` is `None`.
+- `RepoPool::record_merged(sha)` writes the durable
+  `refs/retained/merged/<sha>` ledger entry for a merge result, fetching
+  the commit first if the mirror lacks it.
+- `RepoPool::retain_borrowed(namespace, sha)` anchors a commit the mirror
+  already holds under another namespace, so it outlives the namespace
+  that retained it first.
+- `RepoPool::reachable(sha)` reports whether a ref points directly at a
+  commit (`Held`) or not (`NotHeld`), and returns an error when it cannot
+  tell.
 - `RepoPool::resolve(refspec)`, `RepoPool::ensure_branch(branch)`,
   `RepoPool::reclaim_orphans_in(scope)`, `RepoPool::clean()`.
 - `RepoPool::reclaim_orphans_in(scope)` recycles clones whose owning
@@ -197,7 +162,8 @@ Other surface highlights:
   `RepoPool::drop_retained(namespace)` — preserve in-progress commits
   across `release`. `retain_commits` requires an `AllocatedClone`
   handle (the source of the objects); the retained refs live in the
-  mirror under the encoded namespace (see *Retained refs accumulate* below).
+  mirror under the encoded namespace (see
+  [Namespaces and ref names](docs/design.md#namespaces-and-ref-names)).
 - `RepoPool::preflight_push_retained(sha, target_branch)` /
   `RepoPool::push_retained_to_upstream(sha, target_branch, expected_target_at)`
   — GitHub-style pre-merge check + atomic apply. Preflight snapshots
@@ -288,51 +254,21 @@ scaled down, a project paused), the old slots stay until something
 removes them. `RepoPool::clean()` is the only built-in eviction. Call
 it after load drops, on a schedule, or at operator request.
 
-**An unbound `RepoPool::resolve(refspec)` returns the pool's local view, which
-may be stale.** Resolution tries `git rev-parse` against the mirror's
-local refs first; it only falls back to a fetch when the ref name isn't
-known locally. A branch name resolves to the mirror's label for it, set
-when the branch first landed and never advanced, so it can trail
-upstream's current tip indefinitely. When you need the current tip, use
-the SHA `RepoPool::ensure_branch(branch)` returns: it always asks origin
-and lands that commit in the mirror. For commit SHAs the staleness
-question doesn't apply — a SHA names one commit whatever any branch has
-since done. A SHA the pool has not seen, **including an abbreviated
-one**, resolves by fetching the
-history behind origin's branches and tags into the mirror and matching
-against that, so any commit origin publishes resolves whether or not it
-sits at a branch tip. A refspec that resolves nowhere is reported as the
-terminal `CloneError::UnresolvableRef`, whose message names what was
-tried and what to supply instead; when origin could not be asked, the
-error is retryable instead, since nothing established the absence.
+**An unbound `RepoPool::resolve` of a branch name can be stale.** A
+branch the mirror already knows resolves to its label there, which is set
+when the branch first lands and never advanced. For upstream's current tip,
+use the SHA `RepoPool::ensure_branch(branch)` returns. A short hex string
+is a branch or tag first and a commit prefix second, as in git itself, so
+allocating at an abbreviated sha needs origin reachable even for a commit
+only the pool holds. See [Names and commits](docs/design.md#names-and-commits).
 
-A short hex string is a branch or tag first and a sha prefix second, as
-in git itself, so `allocate` asks origin about an abbreviated sha before
-serving it from the pool — allocating one needs origin reachable, even
-for a commit that lives only in the pool. A full sha needs no such
-check.
-
-**Retained refs accumulate.** `RepoPool::retain_commits` writes refs
-under `refs/retained/wip/` in the mirror, encoded from the caller's
-`namespace` so a namespace can never collide with the durable
-`refs/retained/merged/` ledger; the objects stay until git GC. Use
-`RepoPool::drop_retained(namespace)` at job teardown (an atomic,
-all-or-nothing delete) and run `git -C <repo_dir>/pool.git gc
---prune=now` periodically if the mirror grows large. See
-[`docs/2026-05-17-retained-objects.md`](docs/2026-05-17-retained-objects.md)
-for the full lifecycle.
-
-Run that `gc` only while the pool is quiescent — no clone-pool call of
-any kind in flight against it. Several operations land objects in the
-mirror before a ref anchors them (retaining, recording a merge,
-resolving an unseen sha, allocating), and a
-`--prune=now` that runs between those two steps can delete an object a
-ref is about to name. clone-pool does not coordinate with an external
-`gc`, so quiescence is the caller's to establish. Because recycled slots
-hardlink objects out of the
-mirror, a `gc --prune=now` reclaims only what no live slot still
-references — expect it to free less than the mirror's on-disk growth
-would suggest while slots are in use.
+**Retained refs accumulate.** Retained commits stay in the mirror until
+their namespace is dropped (`RepoPool::drop_retained`, at job teardown)
+and a `git -C <repo_dir>/pool.git gc --prune=now` runs. Run that only
+while no clone-pool call is in flight against the pool; clone-pool does
+not coordinate with an external `gc`. See
+[Retention](docs/design.md#retention) and
+[Garbage collection](docs/design.md#garbage-collection).
 
 See `src/lib.rs` for the full API and tests.
 
