@@ -581,13 +581,9 @@ fn a_branch_origin_holds_only_shallowly_is_refused() {
 fn a_pool_opened_through_a_relative_path_fetches() {
     let base = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let (bare, sha_a) = make_bare_with_initial_commit(base.path());
-    let cwd = std::env::current_dir().unwrap();
-    let relative = base
-        .path()
-        .join("pool")
-        .strip_prefix(&cwd)
-        .unwrap()
-        .to_path_buf();
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let pool = base.path().canonicalize().unwrap().join("pool");
+    let relative = relative_path(&cwd, &pool);
     assert!(relative.is_relative(), "fixture: the pool path is relative");
     let repo = Pool::open(&relative).repo("r");
     repo.init(bare.to_str().unwrap(), Some("master")).unwrap();
@@ -595,4 +591,20 @@ fn a_pool_opened_through_a_relative_path_fetches() {
     let sha_b = advance_bare_one_commit(&bare, &sha_a, "b\n");
 
     assert_eq!(repo.ensure_branch("master").unwrap().as_str(), sha_b);
+}
+
+/// `to` expressed relative to `from`, climbing out of `from` with `..` as far
+/// as needed, so it works when the two share no prefix but the root (e.g. a
+/// `CARGO_TARGET_DIR` outside the repository). Both must be absolute,
+/// symlink-free paths.
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut out = PathBuf::new();
+    for _ in common..from.len() {
+        out.push("..");
+    }
+    out.extend(&to[common..]);
+    out
 }
