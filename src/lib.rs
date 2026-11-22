@@ -1453,6 +1453,59 @@ fn git_init_bare(dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The `receive.hideRefs` value that makes the mirror refuse pushes: it
+/// hides every ref under `refs/` from `git receive-pack`, which rejects an
+/// update to a hidden ref and discards the pushed objects with it.
+const HIDE_ALL_REFS: &str = "refs";
+
+/// Make the mirror refuse every push, so a `git push` run in a clone —
+/// whose `origin` is the mirror — fails instead of writing objects that skip
+/// the quarantine or moving a branch label or `HEAD`. clone-pool itself only
+/// fetches into the mirror and never pushes to it, so nothing of its own is
+/// refused. `docs/design.md` ("Present means complete") says why this is
+/// config rather than a `pre-receive` hook.
+///
+/// Idempotent: the value
+/// is added only when the mirror's local config lacks it, so a mirror built
+/// without it gets it on the next call. Callers hold the pool lock, so two
+/// writers never race on the config file's lock.
+fn refuse_pushes(mirror: &Path) -> io::Result<()> {
+    let out = Command::new("git")
+        .current_dir(mirror)
+        .args(["config", "--local", "--get-all", "receive.hideRefs"])
+        .output()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("git config in mirror {}: {e}", mirror.display()),
+            )
+        })?;
+    // Exit 1 means the key is unset; anything else non-zero is an error.
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(io::Error::other(format!(
+            "git config --get-all receive.hideRefs in {} failed: {}",
+            mirror.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    if String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|value| value == HIDE_ALL_REFS)
+    {
+        return Ok(());
+    }
+    run_git(
+        mirror,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "receive.hideRefs",
+            HIDE_ALL_REFS,
+        ],
+    )
+}
+
 /// Resolve `branch` to upstream's current tip and make sure the mirror
 /// holds that commit. Returns the tip's SHA.
 ///
@@ -1499,7 +1552,8 @@ fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
 
 /// Build the mirror at `dest` (a bare `pool.git`): `git init --bare`,
 /// `gc.auto=0` and `maintenance.auto=false` (so no automatic repack or
-/// maintenance rewrites files fresh clones are hard-linking), an `origin`
+/// maintenance rewrites files fresh clones are hard-linking), the push
+/// refusal ([`refuse_pushes`]), an `origin`
 /// remote, a **non-shallow** fetch of
 /// `branch`, and the branch landed as both `refs/remotes/origin/<branch>`
 /// (the tracking ref the pool keeps present-but-not-current) and
@@ -1515,6 +1569,8 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
     // the object store, which fresh clones copy with hardlinks while other
     // work runs, and a file appearing or changing mid-copy fails the clone.
     run_git(dest, &["config", "maintenance.auto", "false"])?;
+    // Refuse pushes from clones before any clone can exist.
+    refuse_pushes(dest)?;
     run_git(dest, &["remote", "add", "origin", source_url])?;
     // Non-shallow fetch: lands the objects + `refs/remotes/origin/<branch>`
     // via origin's default tracking refspec; the tip is read from that ref,
@@ -1748,6 +1804,9 @@ fn allocate_from(
             target: "clone_pool::allocate",
             "allocate: pool lock held; entering claim phase"
         );
+        // A mirror built without the push refusal gets it before the clone
+        // this call hands out can push.
+        refuse_pushes(&template)?;
         if read_pool_anchor(repo_dir)?.is_none() {
             // Local-only: the mirror's own HEAD, read under the pool lock,
             // which must never wait on origin.
@@ -7224,32 +7283,7 @@ mod tests {
         // artifact1 (so it would be a valid fast-forward against the
         // *current* tip), but pass `base` as `expected_target_at` to
         // simulate a stale preflight.
-        let work = tmp.path().join("source-work");
-        // Bring artifact1 into source-work so we can branch from it.
-        run_git(&work, &["fetch", "origin"]).unwrap();
-        run_git(&work, &["reset", "--hard", artifact1.as_str()]).unwrap();
-        fs::write(work.join("v2.txt"), "v2").unwrap();
-        run_git(&work, &["add", "."]).unwrap();
-        run_git(&work, &["commit", "--no-verify", "-m", "v2 from source"]).unwrap();
-        let artifact2 =
-            Sha::new(git_output(&work, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap());
-        // Push artifact2 into the retain repo so the pool has it.
-        let retain_repo = source_repo(&rd);
-        let retain_str = retain_repo.to_str().unwrap();
-        run_git(
-            &work,
-            &[
-                "push",
-                "--no-verify",
-                retain_str,
-                &format!(
-                    "{}:{}",
-                    artifact2.as_str(),
-                    refname::wip_ref("test-ns", artifact2.as_str()).unwrap()
-                ),
-            ],
-        )
-        .unwrap();
+        let artifact2 = build_and_retain_artifact(tmp.path(), &pool, &artifact1, "v2");
 
         let outcome2 = pool
             .push_retained_to_upstream(&artifact2, &branch, &base)

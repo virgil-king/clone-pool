@@ -76,7 +76,8 @@ a later call would take for a ready pool. It is configured with
 maintenance job rewrites files inside the object store, and fresh clones
 hard-link that store while other work runs, so a file changing mid-copy
 would fail the clone. clone-pool never runs `gc`, `prune` or `repack`
-itself.
+itself. It also refuses pushes (`receive.hideRefs=refs`); see
+[Present means complete](#present-means-complete).
 
 A branch label records that a branch has landed. It is set when the
 branch first lands and never advanced. `ensure_branch` never reads it as
@@ -88,7 +89,7 @@ first. See [Names and commits](#names-and-commits).
 ### Present means complete
 
 The mirror keeps one invariant: **a commit that clone-pool put in the
-mirror is complete** — its trees, blobs and ancestors are all there. Two
+mirror is complete** — its trees, blobs and ancestors are all there. Three
 rules keep it:
 
 - **Every fetch into the mirror is quarantined** (`quarantined_fetch`).
@@ -111,15 +112,19 @@ rules keep it:
   source clone is deepened first (`ensure_source_complete`), and an import
   fails if the clone is still shallow afterwards, so the mirror's
   completeness never depends on how a caller's clone was made.
-
-The invariant covers what clone-pool writes. A clone's `origin` remote is
-the mirror (see [Clones](#clones)), and git accepts a push into a bare
-repository, so a caller that runs `git push` in its clone writes the
-mirror outside these rules: its objects skip the quarantine, and it can
-move a branch label or `HEAD`. Callers must not push to `origin` from a
-clone; a deployment that cannot trust them not to should keep the pool's
-files unwritable to them (see
-[Each clone has its own object store](#each-clone-has-its-own-object-store)).
+- **The mirror refuses pushes.** A clone's `origin` remote is the mirror
+  (see [Clones](#clones)), and a push would write it outside these rules:
+  its objects would skip the quarantine, and it could move a branch label
+  or `HEAD`. The mirror's config sets `receive.hideRefs=refs`, which hides
+  every ref from `git receive-pack`; receive-pack rejects an update to a
+  hidden ref and discards the pushed objects with it, so a `git push` from
+  a clone, to `origin` or to the mirror's path, fails and leaves the
+  mirror as it was. The setting is mirror config rather than a
+  `pre-receive` hook because receive-pack runs with the pusher's own git
+  config, where a global `core.hooksPath` would skip a hook in the
+  mirror. The mirror is built with it, and each allocation adds it, under
+  the pool lock, to a mirror that lacks it. Work reaches upstream through
+  [Pushing](#pushing), which pushes from the mirror, never into it.
 
 No fetch into the mirror writes `FETCH_HEAD`, and no code reads it: a
 fetch by sha names the commit it wants, and a ref, where one is needed, is
@@ -249,7 +254,7 @@ its own. It does not borrow the mirror through alternates (`--shared`).
 This gives three properties:
 
 - **A clone's commits, fetches and checkouts touch only the clone's
-  store.** A push to `origin` is the exception; see
+  store.** A push to `origin` is refused; see
   [Present means complete](#present-means-complete).
 - **A clone does not depend on the mirror's garbage collection.** It
   holds its own links to every object it has.
@@ -260,8 +265,8 @@ This gives three properties:
 The guarantee is against *accidental* modification. A caller that
 deliberately changed the permissions of a hard-linked object file in its
 own clone and overwrote it would change the mirror's copy too, since they
-are the same file. That case, and a deliberate push, are outside
-clone-pool's trust model; a deployment that needs to rule them out can
+are the same file. That case, and a caller that removes the mirror's push
+refusal, are outside clone-pool's trust model; a deployment that needs to rule them out can
 run callers under a separate user who cannot write the pool's files.
 
 A repack inside a clone replaces its links with copies, so a long-lived

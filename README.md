@@ -241,9 +241,11 @@ it.
 **Allocate only into a path that does not exist.** Nothing checks, and a
 failed allocation removes whatever is at the destination.
 
-**Don't push from a clone.** A clone's `origin` is the pool's mirror, and
-a push there writes it outside clone-pool's guarantees (see
-[Present means complete](docs/design.md#present-means-complete)).
+**A clone cannot push to `origin`.** A clone's `origin` is the pool's
+mirror, which refuses pushes so that nothing enters it outside clone-pool's
+guarantees (see
+[Present means complete](docs/design.md#present-means-complete)). Send work
+upstream with the push primitives above.
 
 **Recycled slots aren't auto-evicted.** Their number tracks the peak of
 concurrent allocations; when load drops for good, call
