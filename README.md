@@ -189,7 +189,8 @@ Other surface highlights:
 - `AllocatedClone` methods: `path`, `head`, `resolve`, `is_clean`,
   `has_uncommitted_changes`, `has_commit`, `reset_to`,
   `reuse_at(commit)`, `discard_changes`, `stage_retained_commit`,
-  `fetch(remote, refspec)`, `status`, `release`.
+  `stage_retained_namespace(namespace)`, `fetch(remote, refspec)`,
+  `status`, `release`.
 - `AllocatedClone::reuse_at(commit)` — re-base a live clone onto
   `commit` in place (fetching it if absent) so the same handle can be
   recycled for a new job without a `release` + `allocate` round-trip.

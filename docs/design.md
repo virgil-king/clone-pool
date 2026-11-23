@@ -351,6 +351,11 @@ sha later.
 - **`RepoPool::stage_retained_commit`** (also
   `AllocatedClone::stage_retained_commit`) brings a commit the mirror
   holds into a live clone, for a caller that needs it there.
+- **`AllocatedClone::stage_retained_namespace(namespace)`** brings every
+  commit retained under a namespace, nested namespaces included, into a live
+  clone with its retained ref, so whoever works there can read any of them
+  by sha. Calling it again follows the namespace: new commits arrive and
+  dropped refs go. Release strips these refs with the others.
 - **`RepoPool::retain_has_commit`** and
   **`RepoPool::retain_reachable_in_namespace`** are read-only checks:
   whether the mirror holds an object, and whether a given namespace

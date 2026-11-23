@@ -2879,6 +2879,46 @@ fn parse_ls_remote_line(line: &str) -> Option<(String, String)> {
     Some((sha.to_string(), refname.to_string()))
 }
 
+/// Bring every ref retained under `namespace` (nested namespaces included)
+/// from the mirror into the clone at `dest`, under the same ref names, and
+/// return how many such refs the clone then holds.
+///
+/// One `fetch --prune` with a glob refspec over the namespace's ref prefix
+/// ([`refname::wip_prefix`]): commits retained since an earlier call arrive,
+/// and refs dropped since go. The encoded prefix ends in `,/`, so a sibling
+/// namespace that only shares a name prefix (`proj2` beside `proj`) is never
+/// matched. The fetch writes no `FETCH_HEAD`, and lands objects in the
+/// clone only — the mirror is read, never written. The refs live under
+/// `refs/retained/**`, which [`release`] strips, so they never reach the
+/// clone's next user.
+fn stage_retained_namespace(repo_dir: &Path, dest: &Path, namespace: &str) -> io::Result<usize> {
+    let prefix = refname::wip_prefix(namespace)?;
+    let mirror = source_repo(repo_dir);
+    if !mirror.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("the pool's mirror {} does not exist", mirror.display()),
+        ));
+    }
+    let mirror_str = mirror
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 mirror path"))?;
+    let refspec = format!("+{prefix}*:{prefix}*");
+    run_git(
+        dest,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--prune",
+            mirror_str,
+            &refspec,
+        ],
+    )?;
+    let listed = git_output(dest, &["for-each-ref", "--format=%(refname)", &prefix])?;
+    Ok(listed.lines().filter(|line| !line.is_empty()).count())
+}
+
 /// Fetch `commit` from the retain repo directly into `dest` if the
 /// retain repo holds it.
 ///
@@ -6057,6 +6097,23 @@ impl AllocatedClone {
     pub fn stage_retained_commit(&self, commit: &Sha) -> Result<bool, CloneError> {
         try_fetch_retain_only_commit_into(&self.repo_root, &self.path, commit.as_str())
             .map_err(CloneError::from)
+    }
+
+    /// Bring every commit retained under `namespace` — and under every
+    /// namespace nested in it — into this clone, each with its retained ref,
+    /// so whoever works in the clone can read any of them by sha. Returns how
+    /// many retained refs the namespace has in the clone afterwards.
+    ///
+    /// Calling it again brings the clone in line with the namespace as it is
+    /// then: commits retained since arrive, and refs dropped since go.
+    /// Another namespace is never included, even one whose name starts the
+    /// same way. The refs are stripped when the clone is released, so they
+    /// stay with this allocation. The mirror is only read.
+    ///
+    /// Errors when `namespace` is not a legal namespace (see
+    /// [`RepoPool::retain_commits`]) or the fetch fails.
+    pub fn stage_retained_namespace(&self, namespace: &str) -> Result<usize, CloneError> {
+        stage_retained_namespace(&self.repo_root, &self.path, namespace).map_err(CloneError::from)
     }
 
     /// Snapshot of the working tree and index, parsed from
