@@ -17,7 +17,7 @@
 //! ledger, bound upstreams, locking and garbage collection — is described
 //! in `docs/design.md`.
 //!
-//! Construction is cheap (no I/O). On-disk state appears lazily as you
+//! Construction is cheap (no filesystem I/O). On-disk state appears lazily as you
 //! call methods. The pool is commit-addressed: allocation takes a base
 //! commit SHA, and the anchor mechanism rejects clones released to the
 //! wrong pool.
@@ -2887,10 +2887,13 @@ fn parse_ls_remote_line(line: &str) -> Option<(String, String)> {
 /// ([`refname::wip_prefix`]): commits retained since an earlier call arrive,
 /// and refs dropped since go. The encoded prefix ends in `,/`, so a sibling
 /// namespace that only shares a name prefix (`proj2` beside `proj`) is never
-/// matched. The fetch writes no `FETCH_HEAD`, and lands objects in the
-/// clone only — the mirror is read, never written. The refs live under
-/// `refs/retained/**`, which [`release`] strips, so they never reach the
-/// clone's next user.
+/// matched. The fetch writes no `FETCH_HEAD`, does not recurse into
+/// submodules, and lands objects in the clone only — the mirror is read,
+/// never written. The refs live under `refs/retained/**`, which [`release`]
+/// and [`reuse_at`] strip, so they never reach the clone's next user or
+/// outlive the commit it is moved off. It takes no lock: a retain or drop
+/// running at the same moment may be only partly visible, and the next call
+/// catches up.
 fn stage_retained_namespace(repo_dir: &Path, dest: &Path, namespace: &str) -> io::Result<usize> {
     let prefix = refname::wip_prefix(namespace)?;
     let mirror = source_repo(repo_dir);
@@ -2910,6 +2913,7 @@ fn stage_retained_namespace(repo_dir: &Path, dest: &Path, namespace: &str) -> io
             "fetch",
             "--no-tags",
             "--no-write-fetch-head",
+            "--recurse-submodules=no",
             "--prune",
             mirror_str,
             &refspec,
@@ -4638,11 +4642,22 @@ pub struct Pool {
     root: PathBuf,
 }
 
+/// `path` made absolute against the current directory, lexically: no
+/// filesystem access and no symlink resolution. Handles keep their roots
+/// absolute because clone-pool runs git in many directories — a clone, a
+/// quarantine, the mirror — and a relative root would name a different place
+/// from each. A path that cannot be made absolute (an empty one, or an
+/// unreadable current directory) is kept as given.
+fn absolute_root(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 impl Pool {
-    /// Construct a handle for the pool rooted at `path`. No I/O performed.
+    /// Construct a handle for the pool rooted at `path`, made absolute against
+    /// the current directory when relative. No filesystem I/O.
     pub fn open(path: impl AsRef<Path>) -> Self {
         Self {
-            root: path.as_ref().to_path_buf(),
+            root: absolute_root(path.as_ref()),
         }
     }
 
@@ -4720,10 +4735,13 @@ impl From<RepoPoolWire> for RepoPool {
     fn from(wire: RepoPoolWire) -> Self {
         match wire {
             RepoPoolWire::Root(root) => Self {
-                root,
+                root: absolute_root(&root),
                 upstream: None,
             },
-            RepoPoolWire::Bound { root, upstream } => Self { root, upstream },
+            RepoPoolWire::Bound { root, upstream } => Self {
+                root: absolute_root(&root),
+                upstream,
+            },
         }
     }
 }
@@ -4905,12 +4923,13 @@ fn classify_push_porcelain_success(stdout: &str) -> Option<PushSuccessClass> {
 }
 
 impl RepoPool {
-    /// Construct a handle for the repo at umbrella directory `repo_dir`.
-    /// No I/O. Equivalent to `Pool::open(repo_dir.parent()).repo(repo_dir.file_name())`
+    /// Construct a handle for the repo at umbrella directory `repo_dir`, made
+    /// absolute against the current directory when relative. No filesystem
+    /// I/O. Equivalent to `Pool::open(repo_dir.parent()).repo(repo_dir.file_name())`
     /// but more direct when the caller already has the umbrella path.
     pub fn open(repo_dir: impl AsRef<Path>) -> Self {
         Self {
-            root: repo_dir.as_ref().to_path_buf(),
+            root: absolute_root(repo_dir.as_ref()),
             upstream: None,
         }
     }
@@ -6107,11 +6126,14 @@ impl AllocatedClone {
     /// Calling it again brings the clone in line with the namespace as it is
     /// then: commits retained since arrive, and refs dropped since go.
     /// Another namespace is never included, even one whose name starts the
-    /// same way. The refs are stripped when the clone is released, so they
-    /// stay with this allocation. The mirror is only read.
+    /// same way. The refs are stripped when the clone is released or moved
+    /// with [`Self::reuse_at`]. The mirror is only read, and no lock is
+    /// taken: a retain or drop running at the same moment may be only partly
+    /// visible, and the next call catches up.
     ///
     /// Errors when `namespace` is not a legal namespace (see
-    /// [`RepoPool::retain_commits`]) or the fetch fails.
+    /// [`RepoPool::retain_commits`]), when the pool has no mirror yet, or when
+    /// the fetch fails.
     pub fn stage_retained_namespace(&self, namespace: &str) -> Result<usize, CloneError> {
         stage_retained_namespace(&self.repo_root, &self.path, namespace).map_err(CloneError::from)
     }

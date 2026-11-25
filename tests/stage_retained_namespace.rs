@@ -4,9 +4,9 @@
 //! sha without fetching.
 
 use clone_pool::{AllocatedClone, Pool, RepoPool, Sha};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use tempfile::{tempdir, TempDir};
+use tempfile::TempDir;
 
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -41,6 +41,7 @@ fn has_commit(dir: &Path, sha: &str) -> bool {
     Command::new("git")
         .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
         .current_dir(dir)
+        .stderr(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -69,7 +70,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let tmp = tempdir().unwrap();
+        Self::with_pool_path(|pool| pool)
+    }
+
+    /// [`Fixture::new`], opening the pool through `pool_path(absolute)`.
+    fn with_pool_path(pool_path: impl FnOnce(PathBuf) -> PathBuf) -> Self {
+        let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let bare = tmp.path().join("upstream.git");
         run_git(
             tmp.path(),
@@ -92,7 +98,8 @@ impl Fixture {
         run_git(&work, &["add", "."]);
         run_git(&work, &["commit", "--no-verify", "-m", "initial"]);
         run_git(&work, &["push", "-u", "origin", "main"]);
-        let pool = Pool::open(tmp.path().join("pool")).repo("repo");
+        let pool =
+            Pool::open(pool_path(tmp.path().canonicalize().unwrap().join("pool"))).repo("repo");
         let base = pool
             .init(bare.to_str().unwrap(), Some("main"))
             .unwrap()
@@ -226,4 +233,76 @@ fn an_illegal_namespace_is_refused() {
     let working = fx.allocate("working");
     assert!(working.stage_retained_namespace("proj/../x").is_err());
     assert!(working.stage_retained_namespace("").is_err());
+}
+
+/// `to` expressed relative to `from`, climbing out of `from` with `..` as far
+/// as needed. Both must be absolute, symlink-free paths.
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut out = PathBuf::new();
+    for _ in common..from.len() {
+        out.push("..");
+    }
+    out.extend(&to[common..]);
+    out
+}
+
+/// A pool opened through a relative path stages like any other: the mirror is
+/// handed to git as a path that does not depend on the clone it runs in. The
+/// same holds for staging one commit.
+#[test]
+fn a_pool_opened_through_a_relative_path_stages() {
+    let fx = Fixture::with_pool_path(|pool| {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let relative = relative_path(&cwd, &pool);
+        assert!(relative.is_relative(), "fixture: the pool path is relative");
+        relative
+    });
+    let working = fx.allocate("working");
+    let own = fx.retain("proj/pr-1", "own");
+
+    assert_eq!(working.stage_retained_namespace("proj").unwrap(), 1);
+    assert!(has_commit(working.path(), &own));
+
+    let other = fx.allocate("other");
+    let single = fx.retain("solo/pr-1", "single");
+    assert!(other
+        .stage_retained_commit(&Sha::new(single.clone()))
+        .unwrap());
+    assert!(has_commit(other.path(), &single));
+}
+
+/// Two namespaces staged into one clone: each count is that namespace's own,
+/// and staging one never removes the other's refs.
+#[test]
+fn staging_one_namespace_leaves_another_in_place() {
+    let fx = Fixture::new();
+    let working = fx.allocate("working");
+    let a = fx.retain("alpha/pr-1", "a");
+    let b1 = fx.retain("beta/pr-1", "b1");
+    let b2 = fx.retain("beta/pr-2", "b2");
+
+    assert_eq!(working.stage_retained_namespace("alpha").unwrap(), 1);
+    assert_eq!(working.stage_retained_namespace("beta").unwrap(), 2);
+    assert_eq!(working.stage_retained_namespace("alpha").unwrap(), 1);
+
+    let mut expected = vec![a, b1, b2];
+    expected.sort();
+    assert_eq!(retained_ref_targets(working.path()), expected);
+}
+
+/// A namespace whose component differs only by a comma is another namespace:
+/// the encoding doubles a literal comma, so `proj,x` never falls under `proj`.
+#[test]
+fn a_comma_lookalike_is_another_namespace() {
+    let fx = Fixture::new();
+    let working = fx.allocate("working");
+    let own = fx.retain("proj/pr-1", "own");
+    let lookalike = fx.retain("proj,x/pr-1", "lookalike");
+
+    assert_eq!(working.stage_retained_namespace("proj").unwrap(), 1);
+    assert!(has_commit(working.path(), &own));
+    assert!(!has_commit(working.path(), &lookalike));
 }

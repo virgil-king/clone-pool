@@ -49,9 +49,13 @@ While the mirror is first being built it lives at `pool.git.tmp/`. Callers
 reach all of this through opaque handles (`Pool`, `RepoPool`,
 `AllocatedClone`); the paths a handle exposes (`RepoPool::root`,
 `RepoPool::source_path`, a tip worktree's path) are for reading and
-diagnostics. A pool directory that holds `template/` or `retained.git/` —
-clone-pool's legacy two-repo layout — is refused by `RepoPool::init`, with
-an error telling the operator to delete it and initialize again.
+diagnostics. A handle keeps its root as an absolute path, made from a
+relative one against the current directory when it is opened, because
+clone-pool runs git in many directories and a relative root would name a
+different place from each. A pool directory that holds `template/` or
+`retained.git/` — clone-pool's legacy two-repo layout — is refused by
+`RepoPool::init`, with an error telling the operator to delete it and
+initialize again.
 
 ## The mirror
 
@@ -134,7 +138,7 @@ rules keep it:
 
 No fetch into the mirror writes `FETCH_HEAD`, and no code reads it: a
 fetch by sha names the commit it wants, and a ref, where one is needed, is
-written afterwards. Fetches into callers' clones do write their own
+written afterwards. Some fetches into callers' clones write their own
 `FETCH_HEAD`, which clone-pool never reads.
 
 ## Names and commits
@@ -355,7 +359,7 @@ sha later.
   commit retained under a namespace, nested namespaces included, into a live
   clone with its retained ref, so whoever works there can read any of them
   by sha. Calling it again follows the namespace: new commits arrive and
-  dropped refs go. Release strips these refs with the others.
+  dropped refs go. Release and `reuse_at` strip these refs with the others.
 - **`RepoPool::retain_has_commit`** and
   **`RepoPool::retain_reachable_in_namespace`** are read-only checks:
   whether the mirror holds an object, and whether a given namespace
