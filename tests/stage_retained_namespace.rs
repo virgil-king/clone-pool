@@ -306,3 +306,44 @@ fn a_comma_lookalike_is_another_namespace() {
     assert!(has_commit(working.path(), &own));
     assert!(!has_commit(working.path(), &lookalike));
 }
+
+/// The pool's umbrella directory relative to the current directory.
+fn relative_to_cwd(path: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let relative = relative_path(&cwd, path);
+    assert!(relative.is_relative(), "fixture: the path is relative");
+    relative
+}
+
+/// A `Pool` read back from a relative path — a config a caller saved, say —
+/// stages like one opened from it.
+#[test]
+fn a_pool_read_back_from_a_relative_path_stages() {
+    let fx = Fixture::new();
+    let own = fx.retain("proj/pr-1", "own");
+    let pool_dir = fx.pool.root().parent().unwrap().to_path_buf();
+    let json = serde_json::to_string(&relative_to_cwd(&pool_dir)).unwrap();
+    let pool: Pool = serde_json::from_str(&json).unwrap();
+
+    let working = pool
+        .repo("repo")
+        .allocate(&fx.tmp.path().join("working"), &fx.base)
+        .unwrap();
+    assert_eq!(working.stage_retained_namespace("proj").unwrap(), 1);
+    assert!(has_commit(working.path(), &own));
+}
+
+/// A clone handle read back with a relative pool root — saved by a process
+/// that opened its pool through a relative path — stages like any other.
+#[test]
+fn a_clone_handle_read_back_with_a_relative_pool_root_stages() {
+    let fx = Fixture::new();
+    let own = fx.retain("proj/pr-1", "own");
+    let working = fx.allocate("working");
+    let mut saved = serde_json::to_value(&working).unwrap();
+    saved["repo_root"] = serde_json::to_value(relative_to_cwd(fx.pool.root())).unwrap();
+    let read_back: AllocatedClone = serde_json::from_value(saved).unwrap();
+
+    assert_eq!(read_back.stage_retained_namespace("proj").unwrap(), 1);
+    assert!(has_commit(read_back.path(), &own));
+}

@@ -50,12 +50,13 @@ reach all of this through opaque handles (`Pool`, `RepoPool`,
 `AllocatedClone`); the paths a handle exposes (`RepoPool::root`,
 `RepoPool::source_path`, a tip worktree's path) are for reading and
 diagnostics. A handle keeps its root as an absolute path, made from a
-relative one against the current directory when it is opened, because
-clone-pool runs git in many directories and a relative root would name a
-different place from each. A pool directory that holds `template/` or
-`retained.git/` — clone-pool's legacy two-repo layout — is refused by
-`RepoPool::init`, with an error telling the operator to delete it and
-initialize again.
+relative one against the current directory when it is opened or read back
+from a serialized form, and the mirror's path is made absolute wherever it
+is handed to git, because clone-pool runs git in many directories and a
+relative root would name a different place from each. A pool directory
+that holds `template/` or `retained.git/` — clone-pool's legacy two-repo
+layout — is refused by `RepoPool::init`, with an error telling the
+operator to delete it and initialize again.
 
 ## The mirror
 

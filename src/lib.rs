@@ -98,8 +98,12 @@ fn allocated_dir(repo_dir: &Path) -> PathBuf {
 /// `refs/retained/wip/**` archive, and the durable
 /// `refs/retained/merged/**` ledger. It is the source fresh slots clone
 /// from. Being non-shallow, every commit in it carries its full history.
+///
+/// Always absolute: the mirror is handed to git commands that run in other
+/// directories (a clone fetching from it, a quarantine), where a relative
+/// path would name somewhere else.
 fn mirror_dir(repo_dir: &Path) -> PathBuf {
-    repo_dir.join("pool.git")
+    absolute_root(repo_dir).join("pool.git")
 }
 
 /// The pool's object store: the non-shallow bare mirror at
@@ -4633,13 +4637,26 @@ impl From<&str> for Sha {
 /// does not create on-disk state. Per-repo state is created lazily by
 /// [`RepoPool::init`] or [`RepoPool::allocate`].
 ///
-/// Serializes transparently as its root path string (via `serde`), so
-/// callers can persist a `Pool` field in their config without writing
-/// custom (de)serialization.
+/// Serializes as its root path string (via `serde`), so callers can persist
+/// a `Pool` field in their config without writing custom (de)serialization.
+/// A path read back goes through [`Pool::open`], so a relative one is made
+/// absolute against the current directory then.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(from = "PathBuf", into = "PathBuf")]
 pub struct Pool {
     root: PathBuf,
+}
+
+impl From<PathBuf> for Pool {
+    fn from(root: PathBuf) -> Self {
+        Self::open(root)
+    }
+}
+
+impl From<Pool> for PathBuf {
+    fn from(pool: Pool) -> Self {
+        pool.root
+    }
 }
 
 /// `path` made absolute against the current directory, lexically: no
@@ -4650,6 +4667,15 @@ pub struct Pool {
 /// unreadable current directory) is kept as given.
 fn absolute_root(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Deserialize a pool root through [`absolute_root`].
+fn deserialize_absolute_root<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let root = PathBuf::deserialize(deserializer)?;
+    Ok(absolute_root(&root))
 }
 
 impl Pool {
@@ -5973,6 +5999,8 @@ impl RepoPool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocatedClone {
     path: PathBuf,
+    /// Made absolute when read back, as [`RepoPool::open`] makes a root.
+    #[serde(deserialize_with = "deserialize_absolute_root")]
     repo_root: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upstream: Option<String>,
