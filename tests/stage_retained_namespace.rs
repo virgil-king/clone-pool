@@ -322,8 +322,15 @@ fn a_pool_read_back_from_a_relative_path_stages() {
     let fx = Fixture::new();
     let own = fx.retain("proj/pr-1", "own");
     let pool_dir = fx.pool.root().parent().unwrap().to_path_buf();
-    let json = serde_json::to_string(&relative_to_cwd(&pool_dir)).unwrap();
+    let relative = relative_to_cwd(&pool_dir);
+    let json = serde_json::to_string(&relative).unwrap();
     let pool: Pool = serde_json::from_str(&json).unwrap();
+    assert!(
+        pool.root().is_absolute(),
+        "the pool reads back with an absolute root: {}",
+        pool.root().display()
+    );
+    assert_eq!(pool, Pool::open(&relative), "read back is opened");
 
     let working = pool
         .repo("repo")
@@ -343,6 +350,11 @@ fn a_clone_handle_read_back_with_a_relative_pool_root_stages() {
     let mut saved = serde_json::to_value(&working).unwrap();
     saved["repo_root"] = serde_json::to_value(relative_to_cwd(fx.pool.root())).unwrap();
     let read_back: AllocatedClone = serde_json::from_value(saved).unwrap();
+    let root = serde_json::to_value(&read_back).unwrap()["repo_root"].clone();
+    assert!(
+        Path::new(root.as_str().unwrap()).is_absolute(),
+        "the handle reads back with an absolute pool root: {root}"
+    );
 
     assert_eq!(read_back.stage_retained_namespace("proj").unwrap(), 1);
     assert!(has_commit(read_back.path(), &own));
