@@ -33,8 +33,8 @@ fn upstream(root: &Path, default_branch: &str) -> (PathBuf, String) {
 /// `template/` checkout and a `retained.git/` retain repo) is one this
 /// version does not read. `init` refuses it and builds nothing, rather than
 /// building a mirror beside the legacy directories: that would silently
-/// strand whatever the legacy retain repo held, and the legacy `tip-*`
-/// worktrees would then shadow the mirror's own.
+/// strand whatever the legacy retain repo held and leave the legacy `tip-*`
+/// worktrees behind.
 #[test]
 fn init_refuses_a_pool_in_the_legacy_layout() {
     for marker in ["template", "retained.git"] {

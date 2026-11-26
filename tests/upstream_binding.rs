@@ -95,23 +95,6 @@ fn binding_reads_divergent_sources_without_mutating_shared_refs() {
 }
 
 #[test]
-fn binding_read_worktrees_are_isolated() {
-    let f = Fixture::new();
-    let local = f.pool.tip_worktree("main").unwrap();
-    let remote = f.bound().tip_worktree("main").unwrap();
-    assert_ne!(local, remote);
-    assert_eq!(
-        std::fs::read_to_string(local.join("value")).unwrap(),
-        "local"
-    );
-    assert_eq!(
-        std::fs::read_to_string(remote.join("value")).unwrap(),
-        "remote"
-    );
-    assert_eq!(f.bound().tip_worktree("main").unwrap(), remote);
-}
-
-#[test]
 fn binding_survives_serde_allocation_reuse_and_retained_fallback() {
     let f = Fixture::new();
     let legacy = serde_json::to_string(&f.pool).unwrap();
@@ -178,7 +161,7 @@ fn binding_retained_preflight_and_implicit_writes_use_selected_source() {
 }
 
 #[test]
-fn binding_resolves_unstaged_abbreviated_history_and_isolates_branch_paths() {
+fn binding_resolves_unstaged_abbreviated_history_and_similar_branch_names() {
     let f = Fixture::new();
     std::fs::write(f.work.join("value"), "later").unwrap();
     let later = add_and_commit(&f.work, "later");
@@ -199,18 +182,9 @@ fn binding_resolves_unstaged_abbreviated_history_and_isolates_branch_paths() {
         bound.resolve(&f.remote_tip.as_str()[..12]).unwrap(),
         f.remote_tip
     );
-    let slash = bound.tip_worktree("topic/a").unwrap();
-    let dash = bound.tip_worktree("topic-a").unwrap();
-    assert_ne!(slash, dash);
-    assert_eq!(git(&slash, &["rev-parse", "HEAD"]), later);
-    assert_eq!(git(&dash, &["rev-parse", "HEAD"]), f.remote_tip.as_str());
-    assert_eq!(
-        RepoPool::open(bound.root())
-            .with_upstream(f.remote.to_string_lossy())
-            .tip_worktree("topic/a")
-            .unwrap(),
-        slash
-    );
+    // Branch names that differ only in `/` and `-` resolve apart.
+    assert_eq!(bound.resolve("topic/a").unwrap().as_str(), later);
+    assert_eq!(bound.resolve("topic-a").unwrap(), f.remote_tip);
 }
 
 #[test]
@@ -280,7 +254,6 @@ fn binding_rejects_hex_named_refs_present_only_in_shared_mirror() {
             bound.ensure_branch(name).is_err(),
             "ensured mirror-only {name}"
         );
-        assert!(bound.tip_worktree(name).is_err(), "read mirror-only {name}");
         assert!(
             bound.allocate(&f.tmp.path().join(name), name).is_err(),
             "allocated mirror-only {name}"

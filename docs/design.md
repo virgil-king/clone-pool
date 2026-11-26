@@ -38,8 +38,6 @@ A pool directory holds one umbrella directory per repository:
     ├── pool.git/           # the mirror: the pool's shared object store
     ├── clones/             # recycled clones, numbered 0, 1, 2, ...
     ├── allocated/          # one JSON record per live allocation
-    ├── tip-<branch>/       # read-only tip worktrees (unbound handles)
-    ├── bound-tip-<hash>/   # read-only tip worktrees (bound handles)
     ├── anchor              # commit every released clone must contain
     ├── lock                # pool lock
     └── retained.lock       # retain lock
@@ -48,15 +46,15 @@ A pool directory holds one umbrella directory per repository:
 While the mirror is first being built it lives at `pool.git.tmp/`. Callers
 reach all of this through opaque handles (`Pool`, `RepoPool`,
 `AllocatedClone`); the paths a handle exposes (`RepoPool::root`,
-`RepoPool::source_path`, a tip worktree's path) are for reading and
-diagnostics. A handle keeps its root as an absolute path, made from a
-relative one against the current directory when it is opened or read back
-from a serialized form, and the mirror's path is made absolute wherever it
-is handed to git, because clone-pool runs git in many directories and a
-relative root would name a different place from each. A pool directory
-that holds `template/` or `retained.git/` — clone-pool's legacy two-repo
-layout — is refused by `RepoPool::init`, with an error telling the
-operator to delete it and initialize again.
+`RepoPool::source_path`) are for reading and diagnostics. A handle keeps
+its root as an absolute path, made from a relative one against the current
+directory when it is opened or read back from a serialized form, and the
+mirror's path is made absolute wherever it is handed to git, because
+clone-pool runs git in many directories and a relative root would name a
+different place from each. A pool directory that holds `template/` or
+`retained.git/` — clone-pool's legacy two-repo layout — is refused by
+`RepoPool::init`, with an error telling the operator to delete it and
+initialize again.
 
 ## The mirror
 
@@ -86,9 +84,9 @@ itself. It also refuses pushes; see
 
 A branch label records that a branch has landed. It is set when the
 branch first lands and never advanced. `ensure_branch` never reads it as
-the answer to "where is this branch now"; it asks upstream. Allocation and
-tip worktrees ask upstream first and fall back to the label only when
-upstream no longer has the branch. An unbound `RepoPool::resolve` reads it
+the answer to "where is this branch now"; it asks upstream. Allocation
+asks upstream first and falls back to the label only when upstream no
+longer has the branch. An unbound `RepoPool::resolve` reads it
 first. See [Names and commits](#names-and-commits).
 
 ### Present means complete
@@ -165,11 +163,10 @@ into a commit. They differ in where they look first.
    upstream publishes therefore resolves, whether or not it sits at a
    branch tip.
 
-**Allocation and tip worktrees ask upstream first.** Allocation serves a
-full commit id the mirror holds straight from the mirror; a tip worktree
-asks upstream even then. Every other input — a name, or an abbreviated
-id, since a short hex string is a branch or tag first and a commit prefix
-second, as in git itself — goes to upstream first:
+**Allocation asks upstream first.** Allocation serves a full commit id the
+mirror holds straight from the mirror. Every other input — a name, or an
+abbreviated id, since a short hex string is a branch or tag first and a
+commit prefix second, as in git itself — goes to upstream first:
 
 1. If upstream names it, that commit is used, fetched by sha if the
    mirror lacks it. So `allocate(dest, "main")` gets upstream's current
@@ -203,7 +200,7 @@ such as a fork and its parent, without a second copy of the objects.
 
 A ref in the mirror never answers for a bound handle's source:
 
-- `resolve`, `ensure_branch` and `tip_worktree` ask the source first
+- `resolve` and `ensure_branch` ask the source first
   whether the input names a ref there, every time, and only then match it
   against the mirror's objects. They need the source reachable even for a
   commit the mirror holds. A source branch named like a commit prefix
@@ -435,21 +432,6 @@ the mirror, through the quarantine, but write no ref there.
 - **`upstream_tip` and `ensure_upstream_branch`** read and create branches
   on upstream.
 
-## Tip worktrees
-
-`RepoPool::tip_worktree(branch)` keeps a read-only linked worktree of the
-mirror checked out at a branch's current upstream tip, refreshed on each
-call. An unbound handle's worktree is named after the branch, with every
-character other than ASCII letters, digits, `.`, `_` and `-` (including
-`/`) turned into `-`, so distinct branch names can share one (`a/b` and
-`a-b`). A bound
-handle's is keyed by a hash of source and branch, so handles bound to
-different sources never share one. A worktree shares the mirror's object
-store, so only its working files cost disk, and because it writes to the
-store it shares it is for reading only: a caller that fetched inside one
-would bypass the quarantine. Callers that need to work in a checkout
-should allocate a clone.
-
 ## Concurrency
 
 clone-pool coordinates with git's own ref transactions where it can, and
@@ -467,8 +449,8 @@ with two file locks where it must.
 - **The pool lock** (`lock`) serializes moving clone directories in and
   out of `clones/`, which no git transaction can express: allocation's
   claim, release, `clean`, orphan reclamation, putting a slot back after
-  a failed allocation, `reuse_at`'s anchor check, the first build of the
-  mirror, and a tip worktree's checkout.
+  a failed allocation, `reuse_at`'s anchor check, and the first build of
+  the mirror.
 - **The retain lock** (`retained.lock`) serializes the ref writes of
   retaining and borrowing with dropping. A drop lists a namespace and then
   deletes the list, and a transaction cannot stop a ref being added
@@ -489,12 +471,11 @@ records (below) use a third lock that never nests with either.
 clone-pool never collects garbage, and the mirror's `gc.auto=0` keeps git
 from doing it implicitly. An operator can run
 `git -C <name>/pool.git gc --prune=now`. It keeps every object reachable
-from a branch label, the tracking ref, a retained or ledger ref, or a tip
-worktree's `HEAD`, and deletes everything else. That includes the objects
-of dropped namespaces, but also every upstream commit the pool fetched by
-sha that no label reaches. Those are fetched again on demand, or lost if
-upstream no longer serves them (a force-pushed branch, a pull-request head
-fetched by id).
+from a branch label, the tracking ref, or a retained or ledger ref, and
+deletes everything else. That includes the objects of dropped namespaces,
+but also every upstream commit the pool fetched by sha that no label
+reaches. Those are fetched again on demand, or lost if upstream no longer
+serves them (a force-pushed branch, a pull-request head fetched by id).
 
 Run it only while the pool is quiescent: several operations land objects
 before a ref names them (retaining, recording a merge, resolving an unseen

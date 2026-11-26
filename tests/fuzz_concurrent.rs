@@ -31,7 +31,7 @@
 //!          clean_all(ver)}
 //!   RepoPool::{open(ver), root(ver), name(ver), source_path(ver),
 //!          is_initialized(ver), init(setup), ensure_branch(op/setup),
-//!          resolve(op+ver), tip_worktree(op+ver), allocate(op),
+//!          resolve(op+ver), allocate(op),
 //!          adopt(op), retain_commits(op), drop_retained(teardown),
 //!          stage_retained_commit(op), retain_has_commit(op),
 //!          preflight_push_retained(op), push_retained_to_upstream(op),
@@ -152,8 +152,8 @@ fn worker(worker_id: usize, seed: u64, iters: usize, shared: Arc<Shared>) {
     // the lifecycle and exercise the read/retain/push surface.
     // Indices: 0 alloc, 1 release, 2 reset_to, 3 reuse_at, 4 dirty/discard,
     //          5 commit+retain+push, 6 reads/misc, 7 clean, 8 reclaim,
-    //          9 tip_worktree, 10 ensure_branch.
-    const WEIGHTS: [u32; 11] = [10, 7, 6, 6, 5, 5, 8, 2, 2, 2, 3];
+    //          9 ensure_branch.
+    const WEIGHTS: [u32; 10] = [10, 7, 6, 6, 5, 5, 8, 2, 2, 3];
 
     for _ in 0..iters {
         let repo_idx = rng.below(REPO_NAMES.len());
@@ -408,15 +408,6 @@ fn worker(worker_id: usize, seed: u64, iters: usize, shared: Arc<Shared>) {
                 assert_eq!(n, 0, "no dead-PID orphans while this process is alive");
             }
             9 => {
-                // tip_worktree is documented lock-free / race-safe.
-                let wt = repo
-                    .tip_worktree("main")
-                    .unwrap_or_else(|e| panic!("tip_worktree failed: {}", classify(&e)));
-                assert!(wt.exists(), "tip worktree path exists");
-                let head = git(&wt, &["rev-parse", "HEAD"]);
-                assert_eq!(head, shared.anchor().as_str(), "tip worktree at main tip");
-            }
-            10 => {
                 // ensure_branch on an already-present branch: no fetch,
                 // returns the known tip.
                 let bi = rng.below(FEATURE_BRANCHES.len());
@@ -548,10 +539,6 @@ fn terminal_verification(harness: &Harness, shared: &Shared) {
             1,
             "{name} one round-trip -> 1 recycled slot"
         );
-
-        // tip_worktree reflects the upstream main tip (== anchor).
-        let wt = repo.tip_worktree("main").unwrap();
-        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), harness.anchor().as_str());
     }
 
     // Pool::clean_all wipes every repo's recycled slots.

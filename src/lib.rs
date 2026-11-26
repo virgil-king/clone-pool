@@ -114,61 +114,6 @@ fn source_repo(repo_dir: &Path) -> PathBuf {
     mirror_dir(repo_dir)
 }
 
-/// Read-only tip worktree for `branch`: `<repo_dir>/tip-<branch>/`, where
-/// `<branch>` is sanitized into a single filesystem-safe path component.
-/// The worktree is a linked worktree of the mirror, so it shares the
-/// mirror's object store and only its working tree costs disk.
-///
-/// A handle bound to `upstream` gets `<repo_dir>/bound-tip-<key>/`, keyed by
-/// source and branch together, so handles bound to different sources never
-/// share a worktree. The key is git's object hash of the pair: stable across
-/// processes and toolchains, and length-delimited so neither half can alias.
-fn tip_worktree_path(repo_dir: &Path, branch: &str, upstream: Option<&str>) -> io::Result<PathBuf> {
-    let Some(source) = upstream else {
-        return Ok(repo_dir.join(format!("tip-{}", sanitize_branch_component(branch))));
-    };
-    let key = format!("{}:{source}{branch}", source.len());
-    // Run in the mirror, so the key uses the mirror's hash however the
-    // calling process's working directory is set.
-    let mut child = Command::new("git")
-        .args(["hash-object", "--stdin"])
-        .current_dir(source_repo(repo_dir))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()?;
-    {
-        use std::io::Write;
-        let mut stdin = child.stdin.take().expect("stdin is piped");
-        stdin.write_all(key.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("git hash-object --stdin failed"));
-    }
-    Ok(repo_dir.join(format!(
-        "bound-tip-{}",
-        String::from_utf8_lossy(&out.stdout).trim()
-    )))
-}
-
-/// Turn a branch name into a single filesystem-safe path component.
-/// ASCII alphanumerics, `.`, `_`, and `-` pass through; every other
-/// character (including `/`, the branch-namespace separator) becomes
-/// `-`. Distinct branch names can collide after sanitization, which is
-/// acceptable for a read-only view materialized per branch on demand.
-fn sanitize_branch_component(branch: &str) -> String {
-    branch
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
-}
-
 /// Anchor commit file: `<repo_dir>/anchor`. Holds the commit every
 /// released clone must contain.
 fn anchor_path(repo_dir: &Path) -> PathBuf {
@@ -764,9 +709,8 @@ fn ensure_source_complete(source: &Path) -> io::Result<()> {
 ///   origin can be complete on one branch and shallow on another. The one
 ///   exception is the mirror's first fetch, into a directory no one can see
 ///   until it is published, which git checks for connectivity itself.
-/// - Nothing else writing into the store. Tip worktrees are worktrees of
-///   the mirror and share it; they are read-only, and a caller who fetched
-///   inside one would bypass the quarantine.
+/// - Nothing else writing into the store. The mirror has no working tree,
+///   and every clone has an object store of its own.
 fn import_sha(mirror: &Path, source: &Path, sha: &str) -> io::Result<()> {
     let source_str = source
         .to_str()
@@ -1605,7 +1549,7 @@ fn ensure_branch(repo_dir: &Path, branch: &str) -> Result<String, CloneError> {
 fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), CloneError> {
     git_init_bare(dest)?;
     // Disable auto-gc up front — before any object lands — so the mirror is
-    // never repacked out from under a borrowing slot or tip worktree.
+    // never repacked out from under a borrowing slot.
     run_git(dest, &["config", "gc.auto", "0"])?;
     // Nor any other automatic maintenance: it writes working files inside
     // the object store, which fresh clones copy with hardlinks while other
@@ -1640,8 +1584,8 @@ fn build_mirror(dest: &Path, source_url: &str, branch: &str) -> Result<(), Clone
 /// holding a `template/` checkout or a `retained.git/` retain repo. This
 /// version does not read that layout: building a mirror beside it would
 /// strand whatever its retain repo holds and leave its `tip-*` worktrees
-/// shadowing the mirror's own. Local and cheap, so `init` runs it before
-/// anything touches the network.
+/// behind. Local and cheap, so `init` runs it before anything touches the
+/// network.
 fn refuse_legacy_layout(repo_dir: &Path) -> Result<(), CloneError> {
     for legacy in ["template", "retained.git"] {
         let path = repo_dir.join(legacy);
@@ -1939,87 +1883,6 @@ fn allocate_from(
         "allocate: materialization complete"
     );
     Ok(())
-}
-
-/// Ensure a detached, read-only worktree of the pool source repo checked
-/// out at `branch`'s current tip exists at `<repo_dir>/tip-<branch>/`,
-/// and return its path.
-///
-/// Resolves `branch`'s tip against origin (the canonical bare the pool
-/// was seeded from), so the worktree reflects the real upstream tip. The
-/// first call adds the worktree with `git worktree add --detach`, sharing
-/// the mirror's object store. A later call hard-resets the existing
-/// worktree to the current tip, fast-forwarding it to the latest
-/// checked-out state. The worktree is a view only: it is never registered
-/// as an allocation, retained, or returned as a writable clone.
-///
-/// Resolves the branch tip against origin before taking the pool lock,
-/// since that resolution is origin network I/O. Only the local worktree
-/// checkout holds the pool lock: it registers a linked worktree in the
-/// mirror's git metadata and creates a directory under `repo_dir`, so that
-/// step is serialized against itself and against the other structural
-/// pool mutators.
-fn tip_worktree(
-    repo_dir: &Path,
-    branch: &str,
-    upstream: Option<&str>,
-) -> Result<PathBuf, CloneError> {
-    let template = source_repo(repo_dir);
-    let worktree = tip_worktree_path(repo_dir, branch, upstream)?;
-    info!(
-        target: "clone_pool::tip_worktree",
-        repo_dir = %repo_dir.display(),
-        branch = %branch,
-        worktree = %worktree.display(),
-        "tip_worktree: entry"
-    );
-
-    // Resolve the branch tip against origin, so the worktree reflects the
-    // real upstream tip rather than the template's branch label (which the
-    // pool keeps present-but-not-current — it lands objects but never
-    // advances `refs/heads/*`). `resolve_input_to_sha` ls-remotes origin
-    // for the authoritative sha, then a sha-direct fetch lands the objects
-    // without touching `refs/heads/*` or `FETCH_HEAD`, preserving the
-    // resolver's lock-free, race-safe property. This runs before the pool
-    // lock is taken: it is origin network I/O, and the pool lock otherwise
-    // serializes every allocation in the pool, so holding it across a
-    // network round-trip would stall all of them on this one resolution.
-    let tip = resolve_for_allocation(&template, branch, upstream)?;
-
-    let _lock = PoolLock::acquire(repo_dir)?;
-
-    if worktree.exists() {
-        // Refresh the existing worktree to the current tip. A hard reset
-        // is fine for a read-only view: there is nothing in it to
-        // preserve.
-        debug!(
-            target: "clone_pool::tip_worktree",
-            worktree = %worktree.display(),
-            tip = %tip,
-            "tip_worktree: refreshing existing worktree to tip"
-        );
-        reset_to(&worktree, &tip)?;
-    } else {
-        debug!(
-            target: "clone_pool::tip_worktree",
-            worktree = %worktree.display(),
-            tip = %tip,
-            "tip_worktree: adding worktree at tip"
-        );
-        let worktree_str = worktree.to_string_lossy();
-        run_git(
-            &template,
-            &["worktree", "add", "--detach", &worktree_str, &tip],
-        )?;
-    }
-
-    info!(
-        target: "clone_pool::tip_worktree",
-        worktree = %worktree.display(),
-        tip = %tip,
-        "tip_worktree: ready"
-    );
-    Ok(worktree)
 }
 
 /// Resolve `input` (refname or sha) to a definite sha against `origin`,
@@ -5090,28 +4953,6 @@ impl RepoPool {
         .map(Sha::new)
     }
 
-    /// Ensure a read-only worktree checked out at `branch`'s current tip
-    /// exists under this repo's pool directory, and return its path.
-    /// Idempotent: the first call creates the worktree; later calls
-    /// fast-forward it to the current tip of `branch`. The worktree
-    /// shares this repo's object store, so only its working tree costs
-    /// disk. Intended for read-only consumers; it is not allocated,
-    /// retained, or handed out as a writable clone.
-    ///
-    /// `branch`'s tip is resolved against origin, so the worktree reflects
-    /// the real current upstream tip — not the mirror's local branch
-    /// label, which the pool keeps present-but-not-current. Resolution
-    /// ls-remotes origin for the authoritative sha and lands its objects
-    /// with a sha-direct fetch, never advancing `refs/heads/*`, so it stays
-    /// lock-free and race-safe against concurrent allocations.
-    ///
-    /// A bound handle reads the tip from its upstream, and its worktree is
-    /// keyed by source and branch, so handles bound to different sources
-    /// never share one.
-    pub fn tip_worktree(&self, branch: &str) -> Result<PathBuf, CloneError> {
-        tip_worktree(&self.root, branch, self.upstream.as_deref())
-    }
-
     /// Record `sha` in the durable merged-sha ledger
     /// (`refs/retained/merged/<sha>`). The write-through record of a
     /// merge result: written on every successful merge, never
@@ -6908,139 +6749,6 @@ mod tests {
         assert_eq!(clone.head().unwrap(), new_head, "reuse_at must move HEAD");
         assert_eq!(clone.path(), dest, "reuse_at must not rename the clone");
         assert!(clone.is_clean().unwrap(), "reuse_at leaves a clean tree");
-    }
-
-    /// The template's current branch name, for tests that resolve a tip
-    /// worktree against whatever default branch the fixture produced.
-    fn template_branch(rd: &Path) -> String {
-        git_output(&source_repo(rd), &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap()
-    }
-
-    /// A fresh `tip_worktree` checks out the branch tip with real files on
-    /// disk, detached at the resolved SHA, sharing the template's objects.
-    #[test]
-    fn tip_worktree_checks_out_branch_tip() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let branch = template_branch(&rd);
-        let tip = head_commit(&source_repo(&rd));
-
-        let path = Pool::open(tmp.path())
-            .repo("repo")
-            .tip_worktree(&branch)
-            .unwrap();
-
-        assert!(path.exists(), "worktree directory must exist");
-        assert_eq!(
-            fs::read_to_string(path.join("README.md")).unwrap(),
-            "# Test\n",
-            "the branch-tip file must be checked out",
-        );
-        assert_eq!(
-            head_commit(&path),
-            tip,
-            "the worktree must be checked out at the branch tip",
-        );
-    }
-
-    /// A second `tip_worktree` call after origin advances refreshes the
-    /// same worktree to the new upstream tip — file content updates in
-    /// place.
-    #[test]
-    fn tip_worktree_refreshes_to_advanced_tip() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let branch = template_branch(&rd);
-        let repo = Pool::open(tmp.path()).repo("repo");
-
-        let first = repo.tip_worktree(&branch).unwrap();
-        assert!(
-            !first.join("advance.txt").exists(),
-            "precondition: file absent",
-        );
-
-        let new_tip = Sha::new(advance_source(tmp.path()));
-
-        let second = repo.tip_worktree(&branch).unwrap();
-        assert_eq!(second, first, "refresh reuses the same worktree path");
-        assert_eq!(
-            head_commit(&second),
-            new_tip,
-            "refresh must fast-forward the worktree to origin's new tip",
-        );
-        assert_eq!(
-            fs::read_to_string(second.join("advance.txt")).unwrap(),
-            "advance",
-            "refresh must materialize the new tip's files",
-        );
-    }
-
-    /// `tip_worktree` is idempotent on a stationary branch: repeated calls
-    /// return the same reusable path without error.
-    #[test]
-    fn tip_worktree_is_idempotent() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let branch = template_branch(&rd);
-        let repo = Pool::open(tmp.path()).repo("repo");
-
-        let first = repo.tip_worktree(&branch).unwrap();
-        let second = repo.tip_worktree(&branch).unwrap();
-
-        assert_eq!(first, second, "repeated calls return the same path");
-        assert!(second.exists());
-        assert_eq!(
-            fs::read_to_string(second.join("README.md")).unwrap(),
-            "# Test\n",
-        );
-    }
-
-    /// `tip_worktree` materializes the real upstream tip even when the
-    /// template's local branch label lags origin. The pool keeps objects
-    /// present without advancing `refs/heads/*`, so the template's label is
-    /// stale here; resolution against origin must still find the new tip.
-    #[test]
-    fn tip_worktree_resolves_advanced_origin_past_stale_template_label() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let source = create_source_repo(tmp.path());
-        let rd = setup_repo(tmp.path(), "repo", &source);
-        let branch = template_branch(&rd);
-
-        // The template's local label for `branch` at setup time.
-        let stale_label = head_commit(&source_repo(&rd));
-
-        // Advance origin by one commit, without any ref-updating fetch into
-        // the template — so the template's `refs/heads/<branch>` still
-        // points at `stale_label`, reproducing the present-not-current
-        // condition the pool maintains.
-        let new_tip = Sha::new(advance_source(tmp.path()));
-        assert_ne!(
-            stale_label, new_tip,
-            "precondition: origin must be ahead of the template label",
-        );
-        assert_eq!(
-            head_commit(&source_repo(&rd)),
-            stale_label,
-            "precondition: template label must still be stale (no fetch happened)",
-        );
-
-        let path = Pool::open(tmp.path())
-            .repo("repo")
-            .tip_worktree(&branch)
-            .unwrap();
-
-        assert_eq!(
-            head_commit(&path),
-            new_tip,
-            "tip_worktree must materialize origin's current tip, not the stale local label",
-        );
-        assert!(
-            path.join("advance.txt").exists(),
-            "the new tip's file must be checked out",
-        );
     }
 
     /// `reuse_at` moves a clone's HEAD to a WIP commit that lives in the
@@ -10184,6 +9892,68 @@ mod tests {
         assert!(source_repo(&rd).exists(), "mirror must survive clean");
     }
 
+    /// `allocate` by branch name must resolve the branch against origin
+    /// without the pool lock: that resolution is origin network I/O
+    /// (`resolve_input_to_sha`'s ls-remote and, on a miss, its sha-direct
+    /// fetch), and the pool lock serializes every allocation in the pool, so
+    /// holding it across that round-trip would stall them all on one.
+    ///
+    /// Advance origin past the mirror's tip so resolution has to fetch, arm a
+    /// [`PackGate`] on origin so that fetch parks, allocate in a worker thread,
+    /// and take the pool lock from the test thread while the fetch is parked.
+    /// If resolution held the lock, the test thread could never take it.
+    /// Nothing here depends on timing, so load cannot change the outcome.
+    #[test]
+    fn allocate_by_branch_resolves_without_the_pool_lock() {
+        run_isolated(
+            "tests::allocate_by_branch_resolves_without_the_pool_lock",
+            || {
+                use std::sync::Arc;
+                use std::thread;
+
+                let tmp = tempfile::TempDir::new().unwrap();
+                let source = create_source_repo(tmp.path());
+                let rd = Arc::new(init_mirror(tmp.path(), "repo", &source));
+                let branch = source_default_branch(&source);
+
+                // Advance origin by a commit so the mirror's tip is stale and
+                // resolution must fetch the new commit: the fetch the gate
+                // parks.
+                let work = tmp.path().join("source-work");
+                fs::write(work.join("advance.txt"), "advance").unwrap();
+                run_git(&work, &["add", "."]).unwrap();
+                run_git(&work, &["commit", "--no-verify", "-m", "advance"]).unwrap();
+                run_git(&work, &["push"]).unwrap();
+                let new_commit = head_commit(&work);
+
+                // `source` is bare, so it is its own git dir.
+                let gate = PackGate::arm(tmp.path(), &source);
+
+                let rd_worker = Arc::clone(&rd);
+                let dest = tmp.path().join("alloc");
+                let dest_worker = dest.clone();
+                let worker =
+                    thread::spawn(move || allocate(&rd_worker, &dest_worker, branch.as_str()));
+
+                let parked = gate.wait_parked(1, LOCK_SCOPE_PARK_LIMIT, || worker.is_finished());
+                assert_eq!(parked, 1, "allocate never reached its fetch from origin");
+                assert!(
+                    pool_lock_taken_within(&rd, LOCK_SCOPE_PROBE_LIMIT),
+                    "the pool lock stayed held while allocate's fetch from origin \
+                     was parked. Resolving the branch must run lock-free.",
+                );
+                gate.release();
+
+                worker.join().unwrap().unwrap();
+                assert_eq!(
+                    head_commit(&dest),
+                    new_commit,
+                    "allocate must check out the resolved origin tip",
+                );
+            },
+        );
+    }
+
     /// Regression: `allocate` must release the pool lock *before* its
     /// slow finishing phase (`prepare_clone`'s fetch / reset / clean on a
     /// recycled slot, or `clone_local` + reset on a fresh clone). Two
@@ -10568,75 +10338,6 @@ mod tests {
                 "reuse_at must not rename the clone directory",
             );
         });
-    }
-
-    /// `tip_worktree` must release the pool lock *before* resolving the
-    /// branch tip against origin: that resolution is what does origin
-    /// network I/O (`resolve_input_to_sha`'s ls-remote and, on a miss, its
-    /// sha-direct fetch), and the pool lock otherwise serializes every
-    /// allocation in the pool, so holding it across that round-trip would
-    /// stall all of them on one reader refreshing a tip worktree.
-    ///
-    /// Proven the same way as `reuse_at_drops_lock_before_fetch_phase`:
-    /// advance origin past the mirror's locally-known tip so resolution
-    /// has to fetch from origin, arm a [`PackGate`] on origin so that fetch
-    /// parks, run `tip_worktree` in a worker thread, and take the pool lock
-    /// from the test thread while the fetch is parked. If resolution held
-    /// the lock, the test thread could never take it. Nothing here depends
-    /// on timing, so load cannot change the outcome.
-    #[test]
-    fn tip_worktree_drops_lock_before_resolve_phase() {
-        run_isolated(
-            "tests::tip_worktree_drops_lock_before_resolve_phase",
-            || {
-                use std::sync::Arc;
-                use std::thread;
-
-                let tmp = tempfile::TempDir::new().unwrap();
-                let source = create_source_repo(tmp.path());
-                let rd = Arc::new(init_mirror(tmp.path(), "repo", &source));
-                let branch = source_default_branch(&source);
-
-                // Advance origin by a commit so the mirror's cached tip is stale
-                // and `tip_worktree`'s resolve step must fetch the new commit —
-                // the fetch the gate parks.
-                let work = tmp.path().join("source-work");
-                fs::write(work.join("advance.txt"), "advance").unwrap();
-                run_git(&work, &["add", "."]).unwrap();
-                run_git(&work, &["commit", "--no-verify", "-m", "advance"]).unwrap();
-                run_git(&work, &["push"]).unwrap();
-                let new_commit = Arc::new(head_commit(&work));
-
-                // `source` is bare, so it is its own git dir.
-                let gate = PackGate::arm(tmp.path(), &source);
-
-                let rd_worker = Arc::clone(&rd);
-                let branch_worker = branch.clone();
-                let worker = thread::spawn(move || tip_worktree(&rd_worker, &branch_worker, None));
-
-                let parked = gate.wait_parked(1, LOCK_SCOPE_PARK_LIMIT, || worker.is_finished());
-                assert_eq!(
-                    parked, 1,
-                    "tip_worktree never reached its fetch from origin",
-                );
-                assert!(
-                    pool_lock_taken_within(&rd, LOCK_SCOPE_PROBE_LIMIT),
-                    "the pool lock stayed held while tip_worktree's fetch from \
-                     origin was parked. Resolving the branch tip must run \
-                     lock-free.",
-                );
-                gate.release();
-
-                let worktree = worker.join().unwrap().unwrap();
-
-                // Sanity: tip_worktree actually landed at the new commit.
-                assert_eq!(
-                    head_commit(&worktree),
-                    *new_commit,
-                    "tip_worktree must check out the resolved origin tip",
-                );
-            },
-        );
     }
 
     /// A fault on the slot-restore path must annotate the finishing
