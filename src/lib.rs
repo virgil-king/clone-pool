@@ -1800,13 +1800,10 @@ fn allocate_from(
             write_pool_anchor(repo_dir, &head)?;
         }
         // Reserve the destination first so a crash during materialization
-        // leaves a record that `reclaim_orphans_in` can resolve. The record's
-        // dest_path is canonicalized at this point, but `dest` does not yet
-        // exist, so `slot_id_for` falls back to the raw path — that's fine
-        // as long as we use the same raw path on every subsequent lookup,
-        // which we do (callers pass `dest` to `release`, and the record is
-        // identified by hash of canonicalize(dest) || dest, deterministic
-        // for the same input path).
+        // leaves a record that `reclaim_orphans_in` can resolve. The record
+        // is keyed by `slot_id_for(dest)`, a hash of the lexically
+        // normalized path, so any spelling of `dest` finds it again;
+        // `RepoPool::allocate` passes `dest` absolute.
         write_allocation_record(repo_dir, dest, base_commit)?;
 
         let cd = clones_dir(repo_dir);
@@ -4078,9 +4075,9 @@ fn slot_id_for(dest: &Path) -> String {
 /// trailing slashes. No filesystem I/O — symlinks are *not* resolved.
 ///
 /// Used by [`slot_id_for`] so input variations map to a single slot
-/// id. Relative-path normalization depends on the calling process's
-/// cwd; callers that may operate from a different cwd between
-/// allocate and release should pass absolute paths.
+/// id. A relative path is resolved against the calling process's
+/// cwd, so a caller adopting from a different cwd than it allocated
+/// from should pass an absolute path.
 fn normalize_path(p: &Path) -> PathBuf {
     let mut out = if p.is_absolute() {
         PathBuf::new()
@@ -5142,9 +5139,9 @@ impl RepoPool {
                 io::ErrorKind::NotFound,
                 format!(
                     "adopt: no allocation record for {} in pool {} \
-                     (was it allocated from this pool? path identity \
-                     matters — relative vs absolute, symlink resolution, \
-                     and trailing slashes all produce distinct records)",
+                     (was it allocated from this pool? paths are matched \
+                     lexically, so a path reached through a different \
+                     symlink names a different record)",
                     path.display(),
                     self.root.display()
                 ),
@@ -5585,6 +5582,9 @@ impl RepoPool {
     /// **Concurrency.** Reads (does not structurally mutate) the
     /// mirror, so does not take the retain lock; the network push must
     /// never run under a held lock anyway.
+    ///
+    /// `remote_url` is a URL or a local repository path; a relative local
+    /// path is made absolute against the current directory.
     pub fn force_push_retained_branch_to_remote(
         &self,
         sha: &Sha,
@@ -6013,8 +6013,9 @@ impl AllocatedClone {
     /// `remote` is whatever the caller wants to hand to `git fetch` — a
     /// URL, a local path, or a named remote already configured in the
     /// clone. It is passed through as given, so git resolves a relative
-    /// local path from the clone: pass an absolute one. This method does not add, remove, or otherwise mutate the
-    /// clone's remote configuration; managing named remotes is the
+    /// local path from the clone: pass an absolute one. This method does
+    /// not add, remove, or otherwise mutate the clone's remote
+    /// configuration; managing named remotes is the
     /// caller's responsibility (e.g. via `git -C <clone.path()> remote
     /// add ...` before calling, or by passing a URL directly).
     ///
@@ -10589,11 +10590,8 @@ mod import_tests {
         git_output(dir, &["rev-parse", "HEAD"]).unwrap()
     }
 
-    /// `import_sha` refuses to hand the mirror a history it cannot walk,
-    /// independently of how the source came to be incomplete. The source
-    /// here is shallow and never deepened — the case `ensure_source_complete`
-    /// guards before import — so this proves the import's own check, which
-    /// also covers incompleteness no shallow probe can see.
+    /// A relative local path is made absolute; absolute paths and every
+    /// URL form git reads as remote are kept as given.
     #[test]
     fn absolute_source_makes_only_relative_local_paths_absolute() {
         let cwd = std::env::current_dir().unwrap();
@@ -10613,6 +10611,11 @@ mod import_tests {
         }
     }
 
+    /// `import_sha` refuses to hand the mirror a history it cannot walk,
+    /// independently of how the source came to be incomplete. The source
+    /// here is shallow and never deepened — the case `ensure_source_complete`
+    /// guards before import — so this proves the import's own check, which
+    /// also covers incompleteness no shallow probe can see.
     #[test]
     fn import_sha_refuses_a_history_the_mirror_cannot_walk() {
         let tmp = tempfile::TempDir::new().unwrap();

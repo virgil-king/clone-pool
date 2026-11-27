@@ -44,6 +44,12 @@ fn relative_to_cwd(to: &Path) -> PathBuf {
     out
 }
 
+/// `path` with `..` and symlinks resolved: a relative path made absolute
+/// lexically keeps its `..` components.
+fn same_place(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap()
+}
+
 fn relative_str(to: &Path) -> String {
     relative_to_cwd(to).to_str().unwrap().to_string()
 }
@@ -136,7 +142,7 @@ fn a_clone_allocated_at_a_relative_destination_retains_a_commit() {
         "the handle's path is absolute: {}",
         clone.path().display()
     );
-    assert_eq!(clone.path(), fx.dir.join("clone"));
+    assert_eq!(same_place(clone.path()), fx.dir.join("clone"));
 
     let sha = fx.commit_and_retain(&fx.pool, &clone);
     assert!(fx.mirror_has(&sha));
@@ -149,7 +155,8 @@ fn a_clone_adopted_through_a_relative_path_retains_a_commit() {
     let path = fx.dir.join("clone");
     let _original = fx.pool.allocate(&path, &fx.base).unwrap();
     let adopted = fx.pool.adopt(relative_to_cwd(&path)).unwrap();
-    assert_eq!(adopted.path(), path);
+    assert!(adopted.path().is_absolute());
+    assert_eq!(same_place(adopted.path()), path);
 
     let sha = fx.commit_and_retain(&fx.pool, &adopted);
     assert!(fx.mirror_has(&sha));
@@ -164,7 +171,8 @@ fn a_clone_read_back_with_a_relative_path_retains_a_commit() {
     let mut saved = serde_json::to_value(&clone).unwrap();
     saved["path"] = serde_json::to_value(relative_to_cwd(&path)).unwrap();
     let read_back: AllocatedClone = serde_json::from_value(saved).unwrap();
-    assert_eq!(read_back.path(), path);
+    assert!(read_back.path().is_absolute());
+    assert_eq!(same_place(read_back.path()), path);
 
     let sha = fx.commit_and_retain(&fx.pool, &read_back);
     assert!(fx.mirror_has(&sha));
