@@ -46,13 +46,19 @@ A pool directory holds one umbrella directory per repository:
 While the mirror is first being built it lives at `pool.git.tmp/`. Callers
 reach all of this through opaque handles (`Pool`, `RepoPool`,
 `AllocatedClone`); the paths a handle exposes (`RepoPool::root`,
-`RepoPool::source_path`) are for reading and diagnostics. A handle keeps
-its root as an absolute path, made from a relative one against the current
-directory when it is opened or read back from a serialized form, and the
-mirror's path is made absolute wherever it is handed to git, because
-clone-pool runs git in many directories and a relative root would name a
-different place from each. A pool directory that holds `template/` or
-`retained.git/` — clone-pool's legacy two-repo layout — is refused by
+`RepoPool::source_path`) are for reading and diagnostics. Every path
+clone-pool hands to git on its own account is absolute, because it runs git
+in many directories — a clone, a quarantine, the mirror — and a relative
+path would name a different place from each. A handle keeps its root, a
+clone handle its clone's path, and a bound handle a local upstream path as
+absolute paths, made from relative ones against the current directory when
+the handle is opened, allocated, adopted, bound or read back from a
+serialized form. A local source given to `RepoPool::init` and a local
+remote given to a push are made absolute the same way; a URL is kept as
+given. The mirror's path is made absolute wherever it is handed to git.
+`AllocatedClone::fetch` is a pass-through to `git fetch` in the clone and
+hands its remote over as given. A pool directory that holds `template/`
+or `retained.git/` — clone-pool's legacy two-repo layout — is refused by
 `RepoPool::init`, with an error telling the operator to delete it and
 initialize again.
 

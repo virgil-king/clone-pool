@@ -4532,13 +4532,46 @@ fn absolute_root(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Deserialize a pool root through [`absolute_root`].
+/// Deserialize a path through [`absolute_root`].
 fn deserialize_absolute_root<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let root = PathBuf::deserialize(deserializer)?;
     Ok(absolute_root(&root))
+}
+
+/// `source` — a git URL or a local repository path — with a relative local
+/// path made absolute by [`absolute_root`], for the same reason roots are:
+/// clone-pool hands it to git commands running in the mirror, where a
+/// relative path would name somewhere else. URLs and absolute paths are
+/// kept as given.
+///
+/// `source` is a local path by git's own rule: it has no `:`, or a `/`
+/// comes before its first `:`. Everything else — `scheme://…`,
+/// scp-like `host:path`, `transport::address` — is a URL.
+fn absolute_source(source: &str) -> String {
+    let local = match (source.find(':'), source.find('/')) {
+        (None, _) => true,
+        (Some(colon), Some(slash)) => slash < colon,
+        (Some(_), None) => false,
+    };
+    if !local || Path::new(source).is_absolute() {
+        return source.to_string();
+    }
+    absolute_root(Path::new(source))
+        .into_os_string()
+        .into_string()
+        .unwrap_or_else(|_| source.to_string())
+}
+
+/// Deserialize an optional upstream through [`absolute_source`].
+fn deserialize_absolute_upstream<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let upstream = Option::<String>::deserialize(deserializer)?;
+    Ok(upstream.as_deref().map(absolute_source))
 }
 
 impl Pool {
@@ -4629,7 +4662,7 @@ impl From<RepoPoolWire> for RepoPool {
             },
             RepoPoolWire::Bound { root, upstream } => Self {
                 root: absolute_root(&root),
-                upstream,
+                upstream: upstream.as_deref().map(absolute_source),
             },
         }
     }
@@ -4831,8 +4864,9 @@ impl RepoPool {
     /// `origin`. Everything stored stays shared by pool root: the mirror's
     /// objects, retained refs, locks, recycled slots and allocation records.
     /// Clones the handle allocates or adopts, and the handle itself when
-    /// serialized, keep the binding. The string is kept as given, so use an
-    /// absolute path for a handle that crosses process boundaries.
+    /// serialized, keep the binding. A relative local path is made absolute
+    /// against the current directory, when bound and when read back from a
+    /// serialized handle; a URL is kept as given.
     ///
     /// A bound handle resolves branch and tag names, `HEAD`, and full or
     /// abbreviated commit ids. Names are asked of `upstream` on every call;
@@ -4843,7 +4877,7 @@ impl RepoPool {
     /// (initialization, [`Self::push_retained_branch_to_remote`]) are
     /// unaffected.
     pub fn with_upstream(mut self, upstream: impl Into<String>) -> Self {
-        self.upstream = Some(upstream.into());
+        self.upstream = Some(absolute_source(&upstream.into()));
         self
     }
 
@@ -4894,9 +4928,12 @@ impl RepoPool {
     /// retry can clear it.
     ///
     /// For a source that is a non-bare checkout, its "default branch" is
-    /// whichever branch is checked out there when `init` runs.
+    /// whichever branch is checked out there when `init` runs. A source
+    /// given as a relative local path is made absolute against the current
+    /// directory, and the mirror's `origin` records that absolute path.
     pub fn init(&self, source_url: &str, branch: Option<&str>) -> Result<Sha, CloneError> {
         refuse_legacy_layout(&self.root)?;
+        let source_url = &absolute_source(source_url);
         // Resolved before `ensure_pool_mirror` takes any lock: asking the
         // source for its default branch is a network round-trip.
         let default;
@@ -5019,7 +5056,9 @@ impl RepoPool {
     }
 
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
-    /// recycled slots, then a fresh clone of the mirror.
+    /// recycled slots, then a fresh clone of the mirror. A relative `dest`
+    /// is made absolute against the current directory, and the handle and
+    /// allocation record hold the absolute path.
     ///
     /// A `base_commit` shaped like an *abbreviated* sha is checked against
     /// origin first, since a branch origin advertises under that name takes
@@ -5035,14 +5074,15 @@ impl RepoPool {
         dest: &Path,
         base_commit: impl AsRef<str>,
     ) -> Result<AllocatedClone, CloneError> {
+        let dest = absolute_root(dest);
         allocate_from(
             &self.root,
-            dest,
+            &dest,
             base_commit.as_ref(),
             self.upstream.as_deref(),
         )?;
         Ok(AllocatedClone {
-            path: dest.to_path_buf(),
+            path: dest,
             repo_root: self.root.clone(),
             upstream: self.upstream.clone(),
         })
@@ -5065,13 +5105,15 @@ impl RepoPool {
     /// (`discard_changes`, `reset_to`) would otherwise blast an
     /// unrelated directory.
     ///
+    /// A relative `clone_dir` is made absolute against the current
+    /// directory, as [`Self::allocate`] makes `dest`.
     /// Paths are lexically normalized before hashing the record key,
     /// so relative vs absolute, dot-prefix, trailing slash, and `..`
     /// variants all map to the same slot id (see [`normalize_path`]).
     /// Symlinks are *not* resolved — distinct paths that point through
     /// symlinks to the same directory still mismatch.
     pub fn adopt(&self, clone_dir: impl AsRef<Path>) -> Result<AllocatedClone, CloneError> {
-        let path = clone_dir.as_ref().to_path_buf();
+        let path = absolute_root(clone_dir.as_ref());
         if !path.exists() {
             return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -5490,6 +5532,9 @@ impl RepoPool {
     /// **Concurrency.** Reads (does not structurally mutate) the
     /// mirror, so does not take the retain lock; the network push must
     /// never run under a held lock anyway.
+    ///
+    /// `remote_url` is a URL or a local repository path; a relative local
+    /// path is made absolute against the current directory.
     pub fn push_retained_branch_to_remote(
         &self,
         sha: &Sha,
@@ -5570,6 +5615,7 @@ impl RepoPool {
         target_branch: &str,
         force: bool,
     ) -> Result<RemotePushOutcome, CloneError> {
+        let remote_url = &absolute_source(remote_url);
         let retain_repo = source_repo(&self.root);
         if !retain_repo.exists() || !has_commit(&retain_repo, sha.as_str())? {
             return Err(CloneError::Other(io::Error::new(
@@ -5839,16 +5885,26 @@ impl RepoPool {
 /// handle keeps its pool and its source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocatedClone {
+    /// Absolute: made so by [`RepoPool::allocate`] and [`RepoPool::adopt`],
+    /// and when read back.
+    #[serde(deserialize_with = "deserialize_absolute_root")]
     path: PathBuf,
     /// Made absolute when read back, as [`RepoPool::open`] makes a root.
     #[serde(deserialize_with = "deserialize_absolute_root")]
     repo_root: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read back as [`RepoPool::with_upstream`] binds it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_absolute_upstream"
+    )]
     upstream: Option<String>,
 }
 
 impl AllocatedClone {
-    /// Path to the materialized clone on disk.
+    /// Path to the materialized clone on disk: the path it was allocated,
+    /// adopted or read back at, made absolute against the current directory
+    /// when relative.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -5956,7 +6012,8 @@ impl AllocatedClone {
     ///
     /// `remote` is whatever the caller wants to hand to `git fetch` — a
     /// URL, a local path, or a named remote already configured in the
-    /// clone. This method does not add, remove, or otherwise mutate the
+    /// clone. It is passed through as given, so git resolves a relative
+    /// local path from the clone: pass an absolute one. This method does not add, remove, or otherwise mutate the
     /// clone's remote configuration; managing named remotes is the
     /// caller's responsibility (e.g. via `git -C <clone.path()> remote
     /// add ...` before calling, or by passing a URL directly).
@@ -10537,6 +10594,25 @@ mod import_tests {
     /// here is shallow and never deepened — the case `ensure_source_complete`
     /// guards before import — so this proves the import's own check, which
     /// also covers incompleteness no shallow probe can see.
+    #[test]
+    fn absolute_source_makes_only_relative_local_paths_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        let abs = |p: &str| cwd.join(p).into_os_string().into_string().unwrap();
+        for path in ["up.git", "../up.git", "dir/up.git", "dir/with:colon"] {
+            assert_eq!(absolute_source(path), abs(path), "{path} is a path");
+        }
+        for kept in [
+            "/srv/up.git",
+            "https://example.com/up.git",
+            "file:///srv/up.git",
+            "git@example.com:up.git",
+            "example.com:dir/up.git",
+            "ext::ssh example.com up.git",
+        ] {
+            assert_eq!(absolute_source(kept), kept, "{kept} is kept");
+        }
+    }
+
     #[test]
     fn import_sha_refuses_a_history_the_mirror_cannot_walk() {
         let tmp = tempfile::TempDir::new().unwrap();
