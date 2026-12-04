@@ -18,8 +18,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use clone_pool::{CloneError, RepoPool};
-use common::{git, Harness, REPO_NAMES};
+use clone_pool::{CloneError, RepoPool, Sha};
+use common::{add_and_commit, git, Harness, REPO_NAMES};
 
 /// Set in a child run: which operation to perform.
 const CHILD_OP: &str = "CP_KILL_CHILD_OP";
@@ -229,22 +229,26 @@ fn kill_during_recycled_allocation_is_never_adopted() {
     kill_at_every_step_of_allocate(true);
 }
 
-/// Kill a `reuse_at` after each of its git commands in turn. A clone it
-/// left is adoptable only while it is still at the commit it was at;
-/// once `HEAD` may have moved, `adopt` refuses it. Removing the clone and
-/// allocating the path again gives a clone at the commit asked for.
-#[test]
-fn kill_during_reuse_at_is_never_adopted() {
-    let harness = Harness::setup(1);
-    let repo: RepoPool = harness.pool().repo(REPO_NAMES[0]);
+/// Kill a `reuse_at` from `start` to `wanted` after each of its git commands
+/// in turn. A clone it left is adoptable only while it is still at the
+/// commit it was at; once `HEAD` may have moved, `adopt` refuses it.
+/// Removing the clone and allocating the path again gives a clone at the
+/// commit asked for. `wanted` gives the target for each run, called after
+/// the clone is allocated; `fetches` says the clone lacks it.
+fn kill_at_every_step_of_reuse_at(
+    harness: &Harness,
+    repo: &RepoPool,
+    start: &Sha,
+    mut wanted: impl FnMut() -> Sha,
+    fetches: bool,
+) {
     let killer = KillingGit::new();
-    let start = harness.shas[1].clone();
-    let wanted = harness.shas[2].clone();
-
     let mut refused_from = None;
     for kill_at in 1..=MAX_GIT_COMMANDS {
-        let dest = harness.work_dir.join(format!("reuse-{kill_at}"));
-        repo.allocate(&dest, &start).unwrap();
+        let dest = harness.work_dir.join(format!("reuse-{fetches}-{kill_at}"));
+        let clone = repo.allocate(&dest, start).unwrap();
+        let wanted = &wanted();
+        assert_eq!(clone.has_commit(wanted.as_str()).unwrap(), !fetches);
 
         if !killer.run(
             "reuse_at",
@@ -254,14 +258,14 @@ fn kill_during_reuse_at_is_never_adopted() {
             kill_at,
         ) {
             let clone = repo.adopt(&dest).expect("a finished reuse_at is adoptable");
-            assert_eq!(clone.head().unwrap(), wanted);
+            assert_eq!(clone.head().unwrap(), *wanted);
             let refused_from = refused_from.expect("no kill left an unfinished clone");
             assert!(
                 refused_from > 1,
                 "reuse_at moved nothing before its first git command"
             );
             eprintln!(
-                "reuse_at: {} kill points, refused from {refused_from}",
+                "reuse_at (fetches={fetches}): {} kill points, refused from {refused_from}",
                 kill_at - 1
             );
             return;
@@ -277,7 +281,7 @@ fn kill_during_reuse_at_is_never_adopted() {
                 );
                 assert_eq!(
                     clone.head().unwrap(),
-                    start,
+                    *start,
                     "kill after git command {kill_at}: adopted a clone that moved"
                 );
                 clone.release().unwrap();
@@ -288,8 +292,8 @@ fn kill_during_reuse_at_is_never_adopted() {
                 // What a caller does with a refused clone: remove it and
                 // allocate the path afresh, which replaces the record.
                 std::fs::remove_dir_all(&dest).unwrap();
-                let again = repo.allocate(&dest, &wanted).unwrap();
-                assert_eq!(again.head().unwrap(), wanted);
+                let again = repo.allocate(&dest, wanted).unwrap();
+                assert_eq!(again.head().unwrap(), *wanted);
                 let adopted = repo.adopt(&dest).expect("the new allocation is adoptable");
                 assert_eq!(git(adopted.path(), &["rev-parse", "HEAD"]), wanted.as_str());
                 adopted.release().unwrap();
@@ -298,4 +302,34 @@ fn kill_during_reuse_at_is_never_adopted() {
         }
     }
     panic!("reuse_at ran more than {MAX_GIT_COMMANDS} git commands");
+}
+
+#[test]
+fn kill_during_reuse_at_is_never_adopted() {
+    let harness = Harness::setup(1);
+    let repo = harness.pool().repo(REPO_NAMES[0]);
+    let wanted = harness.shas[2].clone();
+    kill_at_every_step_of_reuse_at(&harness, &repo, &harness.shas[1], || wanted.clone(), false);
+}
+
+/// The same, to a commit retained in the mirror after the clone was made,
+/// so `reuse_at` runs its fetches first. (A clone made earlier shares the
+/// mirror's whole object store, so the commit must be newer than it.)
+#[test]
+fn kill_during_reuse_at_that_fetches_is_never_adopted() {
+    let harness = Harness::setup(1);
+    let repo = harness.pool().repo(REPO_NAMES[0]);
+    let start = harness.shas[1].clone();
+    let work = harness.work_dir.join("make-retained");
+    let maker = repo.allocate(&work, &start).unwrap();
+    let mut n = 0;
+    let retain_a_new_commit = || {
+        n += 1;
+        std::fs::write(work.join("retained-only"), format!("{n}\n")).unwrap();
+        let sha = Sha::new(add_and_commit(&work, &format!("retained only {n}")));
+        repo.retain_commits(&maker, "kill-test", std::slice::from_ref(&sha))
+            .unwrap();
+        sha
+    };
+    kill_at_every_step_of_reuse_at(&harness, &repo, &start, retain_a_new_commit, true);
 }

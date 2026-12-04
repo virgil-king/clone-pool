@@ -190,8 +190,8 @@ always asks upstream, fetches the tip by sha if the mirror lacks it, and
 creates the label only if absent, with compare-and-swap. A branch deleted
 upstream is an error, not its last recorded tip.
 
-A refspec that resolves nowhere is `CloneError::UnresolvableRef`, the one
-error clone-pool reports as terminal. When upstream could not be asked,
+A refspec that resolves nowhere is `CloneError::UnresolvableRef`, which
+clone-pool reports as terminal. When upstream could not be asked,
 the failure is retryable instead, since nothing established that the
 commit is absent.
 
@@ -508,10 +508,13 @@ rise right after one, while clones still link the old packs.
 
 ## Errors
 
-Every fallible public call returns `CloneError`, which has two variants:
+Every fallible public call returns `CloneError`, which has three variants:
 
 - `UnresolvableRef` — a commit-ish that cannot resolve, locally or from
   upstream. Terminal: the same input will never succeed.
+- `UnfinishedAllocation` — `adopt` found a clone whose allocation or
+  `reuse_at` did not finish (see
+  [Records](#records-adoption-and-crash-recovery)). Terminal.
 - `Other` — everything else. Not known to be terminal;
   `CloneError::is_retryable` reports `true`, which means a retry is not
   ruled out, not that it will succeed.

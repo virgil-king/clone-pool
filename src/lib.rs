@@ -1725,15 +1725,11 @@ enum AllocationClaim {
 /// # Crash safety
 ///
 /// The allocation record is written *before* materialization, naming
-/// `dest` as the destination this process owns. If the process dies
-/// anywhere during materialization, a later [`reclaim_orphans_in`] pass
-/// finds the record and:
-///
-/// - If `dest` doesn't exist (record written but clone never started), it
-///   drops the record.
-/// - If `dest` exists but is half-formed (clone started but not finished),
-///   it force-removes the directory and drops the record.
-/// - If `dest` is a valid clone, it sanitizes and recycles it as a slot.
+/// `dest` as the destination this process owns and marked unfinished; it
+/// is marked finished only after materialization succeeds. If the process
+/// dies anywhere in between, [`RepoPool::adopt`] refuses `dest`, and a
+/// later [`reclaim_orphans_in`] pass finds the record, force-removes
+/// `dest` if it exists, and drops the record.
 ///
 /// On a fatal materialization error returned from this call, the partial
 /// `dest` is cleaned up and the record is removed before returning. That
@@ -3663,10 +3659,13 @@ fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<(
     // The fetches above move no ref. From here until the record is marked
     // finished again, a process killed part way leaves a clone `adopt`
     // refuses.
-    unfinish_allocation_record(repo_dir, clone_dir, new_commit)?;
+    let recorded = unfinish_allocation_record(repo_dir, clone_dir, new_commit)?;
     reset_to(clone_dir, new_commit)?;
     strip_retained_refs(clone_dir)?;
-    finish_allocation_record(repo_dir, clone_dir)
+    if recorded {
+        finish_allocation_record(repo_dir, clone_dir)?;
+    }
+    Ok(())
 }
 
 /// Remove all recycled slots for a named repo in the pool.
@@ -4068,10 +4067,12 @@ struct AllocationRecord {
     /// The commit-ish the clone was last asked for: by the allocation, or
     /// by the latest [`reuse_at`].
     base_commit: String,
-    /// Whether the clone is at `base_commit`. The record is written with
-    /// `false` before an allocation or [`reuse_at`] touches the clone, and
-    /// set to `true` only once it has finished, so a process killed in
-    /// between leaves a record that says so. [`RepoPool::adopt`] refuses
+    /// Whether the allocation, or the latest [`reuse_at`], finished
+    /// putting the clone at `base_commit` (the clone's user may have moved
+    /// it since). The record is written with `false` before an allocation
+    /// or [`reuse_at`] touches the clone, and set to `true` only once it
+    /// has finished, so a process killed in between leaves a record that
+    /// says so. [`RepoPool::adopt`] refuses
     /// an unfinished clone and [`reclaim_orphans_in`] removes one.
     ///
     /// A record without the field was written before it existed and is
@@ -4175,10 +4176,10 @@ fn write_allocation_record(repo_dir: &Path, dest: &Path, base_commit: &str) -> i
 }
 
 /// Mark the record for `dest` unfinished and naming `base_commit`, before
-/// [`reuse_at`] moves the clone. No record means no handle can be adopted
-/// for `dest`, so there is nothing to mark. Holds the pool lock, as
-/// [`finish_allocation_record`] does.
-fn unfinish_allocation_record(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<()> {
+/// [`reuse_at`] moves the clone. Returns whether there was a record: with
+/// none, no handle can be adopted for `dest`, so there is nothing to mark.
+/// Holds the pool lock, as [`finish_allocation_record`] does.
+fn unfinish_allocation_record(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<bool> {
     let _lock = PoolLock::acquire(repo_dir)?;
     update_allocation_record(repo_dir, dest, |record| {
         record.finished = false;
@@ -4189,24 +4190,40 @@ fn unfinish_allocation_record(repo_dir: &Path, dest: &Path, base_commit: &str) -
 /// Mark the record for `dest` finished, once an allocation or
 /// [`reuse_at`] has left the clone at the commit it records. Holds the pool
 /// lock so the write cannot race a release or reclaim removing the record.
+///
+/// The record must still exist: one that went while the clone was being
+/// made was removed by a release or reclaim acting on this clone, and the
+/// caller must not report success.
 fn finish_allocation_record(repo_dir: &Path, dest: &Path) -> io::Result<()> {
     let _lock = PoolLock::acquire(repo_dir)?;
-    update_allocation_record(repo_dir, dest, |record| record.finished = true)
+    if update_allocation_record(repo_dir, dest, |record| record.finished = true)? {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "the allocation record for {} was removed while the clone was being \
+             made (released or reclaimed meanwhile?)",
+            dest.display()
+        ),
+    ))
 }
 
-/// Rewrite the record for `dest` through `change`, if there is one.
+/// Rewrite the record for `dest` through `change`. Returns whether there
+/// was one to rewrite.
 fn update_allocation_record(
     repo_dir: &Path,
     dest: &Path,
     change: impl FnOnce(&mut AllocationRecord),
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut record = match read_allocation_record(&allocation_record_path(repo_dir, dest)) {
         Ok(record) => record,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
     change(&mut record);
-    write_allocation_record_file(repo_dir, &record)
+    write_allocation_record_file(repo_dir, &record)?;
+    Ok(true)
 }
 
 /// Atomically write `record`, keyed by its `dest_path`. Creates the
@@ -4446,10 +4463,11 @@ fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> Result<usize, CloneError
 /// Error returned by fallible clone-pool operations.
 ///
 /// The distinction callers act on is whether a failure is *terminal* —
-/// guaranteed not to succeed if retried with the same inputs. The only
-/// condition clone-pool states with certainty is
-/// [`CloneError::UnresolvableRef`]: a commit-ish that does not resolve
-/// will never resolve until the refspec itself is corrected. Every
+/// guaranteed not to succeed if retried with the same inputs. The
+/// conditions clone-pool states with certainty are
+/// [`CloneError::UnresolvableRef`] — a commit-ish that does not resolve
+/// will never resolve until the refspec itself is corrected — and
+/// [`CloneError::UnfinishedAllocation`], from [`RepoPool::adopt`]. Every
 /// other failure is reported as [`CloneError::Other`], for which a
 /// retry *may* help (a transient fetch failure) or may not (a pool
 /// never initialized) — clone-pool does not claim to tell those apart. Use
