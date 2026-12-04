@@ -1859,11 +1859,8 @@ fn allocate_from(
         target: "clone_pool::allocate",
         "allocate: entering lock-free finishing phase"
     );
-    // The record is marked finished last, so a process killed at any
-    // earlier point leaves a clone that `adopt` refuses.
     let materialize_result =
-        materialize_allocation(&template, repo_dir, dest, base_commit, &claim, upstream)
-            .and_then(|()| finish_allocation_record(repo_dir, dest).map_err(CloneError::from));
+        materialize_allocation(&template, repo_dir, dest, base_commit, &claim, upstream);
     if let Err(e) = materialize_result {
         warn!(
             target: "clone_pool::allocate",
@@ -1874,6 +1871,12 @@ fn allocate_from(
         remove_allocation_record(repo_dir, dest);
         return Err(e);
     }
+    // The record is marked finished last, so a process killed at any
+    // earlier point leaves a clone that `adopt` refuses. A failure here
+    // cleans nothing up: the record may be gone because a release or
+    // reclaim took `dest`, which may by now hold another allocation, and
+    // a clone left with its record unfinished is never adopted anyway.
+    finish_allocation_record(repo_dir, dest)?;
     info!(
         target: "clone_pool::allocate",
         "allocate: materialization complete"
@@ -7131,6 +7134,29 @@ mod tests {
         std::fs::remove_dir_all(&dest).unwrap();
         pool.allocate(&dest, &base).unwrap();
         pool.adopt(&dest).expect("the new allocation is adoptable");
+    }
+
+    /// Finishing an allocation whose record was removed meanwhile (a
+    /// release or reclaim took the destination) is an error, and leaves the
+    /// destination alone: it may hold another allocation by then.
+    #[test]
+    fn finishing_a_removed_record_fails_and_touches_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&source_repo(&rd));
+        let dest = tmp.path().join("alloc");
+        let pool = Pool::open(tmp.path()).repo("repo");
+        pool.allocate(&dest, &base).unwrap();
+        remove_allocation_record(&rd, &dest);
+
+        let err = finish_allocation_record(&rd, &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(dest.join(".git").exists(), "the destination is left alone");
+        assert!(
+            !allocation_record_path(&rd, &dest).exists(),
+            "no record is recreated"
+        );
     }
 
     /// `reuse_at` to a commit neither the clone nor the mirror holds fails
