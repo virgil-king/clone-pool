@@ -240,7 +240,8 @@ phases:
    upstream and fetch into the mirror, as in
    [Names and commits](#names-and-commits)), bring it from the mirror
    into the clone, and check it out — or make a fresh clone of the mirror
-   at it.
+   at it. Last, under the lock again for a moment, mark the record
+   finished (see [Records](#records-adoption-and-crash-recovery)).
 
 Concurrent allocations serialize only on the claim; their resolution,
 fetches and checkouts run in parallel. Once a slot is renamed into `dest`,
@@ -258,7 +259,8 @@ place, for callers that want to reuse a handle without a release and
 allocate. On an unbound clone it fetches the commit from the mirror into
 the clone, and fails for one the mirror lacks; a bound clone resolves
 against its source. Given a name, it uses the clone's own ref first, which
-can be a previous user's branch.
+can be a previous user's branch. It marks the allocation record unfinished
+before it moves `HEAD` and finished after, as an allocation does.
 
 ### Each clone has its own object store
 
@@ -313,20 +315,33 @@ allocation that writes the anchor. The lock is held for as long as
 ### Records, adoption and crash recovery
 
 The allocation record is written before a clone is materialized, naming
-its destination and the owning process. It makes three things possible:
+its destination, the owning process and the commit asked for. It also
+says whether the clone is **finished**: it is written unfinished, and
+marked finished only after the clone is at its commit, as the last step
+of an allocation. `reuse_at` marks it unfinished again before it moves
+`HEAD`, and finished after. A process killed at any point in between
+leaves a record that says so, which matters because such a clone can
+hold the commit it was asked for while `HEAD` is elsewhere: a fresh
+clone killed right after `git clone`, for one, sits at the mirror's
+`HEAD`. A record written before the flag existed reads as finished.
+
+The record makes three things possible:
 
 - **`RepoPool::adopt(path)`** rebuilds a handle for a clone allocated
   earlier, for callers that persisted only the path. It refuses a path
   with no matching record, since the handle's destructive methods would
-  otherwise act on an unrelated directory. Paths are normalized
-  lexically, so relative and absolute spellings match; symlinks are not
-  resolved.
+  otherwise act on an unrelated directory, and refuses an unfinished
+  clone with `CloneError::UnfinishedAllocation`. A caller that gets that
+  error removes the directory and allocates the path again, which
+  replaces the record. Paths are normalized lexically, so relative and
+  absolute spellings match; symlinks are not resolved.
 - **`RepoPool::reclaim_orphans_in(scope)`** recovers clones whose owning
-  process is dead and whose destination lies under `scope`: a valid clone
-  is cleaned and recycled, a half-formed one is removed, and a record
-  whose clone is gone is dropped. There is deliberately no unscoped
-  variant: a workflow can outlive the process that started it, so process
-  liveness is only a safe signal for a subtree the caller knows is dead.
+  process is dead and whose destination lies under `scope`: a finished,
+  valid clone is cleaned and recycled; an unfinished or half-formed one
+  is removed; and a record whose clone is gone is dropped. There is
+  deliberately no unscoped variant: a workflow can outlive the process
+  that started it, so process liveness is only a safe signal for a
+  subtree the caller knows is dead.
 - **A failed allocation** puts a recycled slot back into `clones/`, or
   removes a fresh clone's partial destination, and drops its record.
 

@@ -185,7 +185,9 @@ Other surface highlights:
   existing-default-branch merge workflow.
 - `RepoPool::adopt(path)` reconstructs an `AllocatedClone` handle from
   a path — useful when the original handle was lost across a process
-  boundary (e.g. you persisted the path to a database).
+  boundary (e.g. you persisted the path to a database). It refuses a
+  clone whose allocation or `reuse_at` did not finish (see
+  [crash recovery](docs/design.md#records-adoption-and-crash-recovery)).
 - `AllocatedClone` methods: `path`, `head`, `resolve`, `is_clean`,
   `has_uncommitted_changes`, `has_commit`, `reset_to`,
   `reuse_at(commit)`, `discard_changes`, `stage_retained_commit`,
