@@ -185,16 +185,22 @@ fn kill_at_every_step_of_allocate(recycled: bool) {
             return;
         }
 
-        let adopted = repo.adopt(&dest);
-        if let Ok(clone) = &adopted {
-            panic!(
+        // Whatever a kill leaves at the destination, `adopt` reports it as
+        // unfinished, so a caller knows to discard it and allocate again.
+        match repo.adopt(&dest) {
+            Ok(clone) => panic!(
                 "kill after git command {kill_at}: adopted a clone at {} \
                  (wanted {wanted})",
                 clone.head().map(|h| h.to_string()).unwrap_or_default()
-            );
-        }
-        if is_unfinished(&adopted) {
-            unfinished += 1;
+            ),
+            Err(CloneError::UnfinishedAllocation { .. }) => unfinished += 1,
+            // Killed before the destination was made: there is nothing to adopt.
+            Err(_) if !dest.exists() => {}
+            Err(e) => panic!(
+                "kill after git command {kill_at}: left {} that adopt does not \
+                 report as unfinished: {e}",
+                dest.display()
+            ),
         }
 
         // The child is dead, so reclaim scraps whatever it left.
@@ -233,7 +239,9 @@ fn kill_during_recycled_allocation_is_never_adopted() {
 /// in turn. A clone it left is adoptable only while it is still at the
 /// commit it was at; once `HEAD` may have moved, `adopt` refuses it.
 /// Removing the clone and allocating the path again gives a clone at the
-/// commit asked for. `wanted` gives the target for each run, called after
+/// commit asked for. A child makes each clone, so, as for a process that
+/// allocated a clone and was killed in its `reuse_at`, the record's owner
+/// is dead: a live owner's record would still reserve the path. `wanted` gives the target for each run, called after
 /// the clone is allocated; `fetches` says the clone lacks it.
 fn kill_at_every_step_of_reuse_at(
     harness: &Harness,
@@ -246,7 +254,8 @@ fn kill_at_every_step_of_reuse_at(
     let mut refused_from = None;
     for kill_at in 1..=MAX_GIT_COMMANDS {
         let dest = harness.work_dir.join(format!("reuse-{fetches}-{kill_at}"));
-        let clone = repo.allocate(&dest, start).unwrap();
+        assert!(!killer.run("allocate", &harness.pool_dir, &dest, start.as_str(), 0));
+        let clone = repo.adopt(&dest).unwrap();
         let wanted = &wanted();
         assert_eq!(clone.has_commit(wanted.as_str()).unwrap(), !fetches);
 

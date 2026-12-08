@@ -1708,8 +1708,9 @@ enum AllocationClaim {
 ///   visible to any other allocator's [`take_free_slot`] scan, so the
 ///   finishing pass on `dest` cannot race a concurrent claim.
 /// - For the fresh-clone fallback, `dest` is a caller-supplied path
-///   outside the pool's slot namespace and is reserved by the
-///   allocation record; no other process touches it.
+///   outside the pool's slot namespace, which [`reserve_destination`]
+///   created empty under the lock and the allocation record reserves; no
+///   other allocator touches it.
 /// - Retained refs in the mirror are written under the *separate* retain
 ///   lock ([`retain_commits`]), not the pool lock, so reading them with or
 ///   without the pool lock has the same semantics. The read here
@@ -1732,11 +1733,12 @@ enum AllocationClaim {
 /// `dest` if it exists, and drops the record.
 ///
 /// On a fatal materialization error returned from this call, the partial
-/// `dest` is cleaned up and the record is removed before returning. That
-/// cleanup runs without the pool lock, which is fine: `dest` is solely
-/// owned by this process (via the record reservation) and the record
-/// file is keyed by `slot_id_for(dest)`, so its removal cannot affect
-/// any concurrent allocator's record.
+/// `dest` is cleaned up and the record is removed before returning (or a
+/// recycled slot put back into `clones/`). That cleanup retakes the pool
+/// lock and acts only while the record still carries this allocation's
+/// token: `dest` is this call's own from [`reserve_destination`] on, unless
+/// someone gave the path up with [`RepoPool::discard`] meanwhile and another
+/// allocation took it, in which case both are left to that allocation.
 ///
 /// `upstream` is the handle's binding ([`RepoPool::with_upstream`]): a bound
 /// allocation resolves `base_commit` against that source; `None` resolves
@@ -1780,73 +1782,130 @@ fn allocate_from(
     // before any slow git work runs.
     // ----------------------------------------------------------------
     debug!(target: "clone_pool::allocate", "allocate: acquiring pool lock");
+    let token = allocation_token();
     let claim_result: Result<AllocationClaim, CloneError> = (|| {
         let _lock = PoolLock::acquire(repo_dir)?;
         debug!(
             target: "clone_pool::allocate",
             "allocate: pool lock held; entering claim phase"
         );
-        // A mirror built without the push refusal gets it before the clone
-        // this call hands out can push.
-        refuse_pushes(&template)?;
-        if read_pool_anchor(repo_dir)?.is_none() {
-            // Local-only: the mirror's own HEAD, read under the pool lock,
-            // which must never wait on origin.
-            let head = canonicalize_commit(&template, "HEAD")?;
-            write_pool_anchor(repo_dir, &head)?;
-        }
-        // Reserve the destination first so a crash during materialization
-        // leaves a record that `reclaim_orphans_in` can resolve. The record
-        // is keyed by `slot_id_for(dest)`, a hash of the lexically
-        // normalized path, so any spelling of `dest` finds it again;
-        // `RepoPool::allocate` passes `dest` absolute.
-        write_allocation_record(repo_dir, dest, base_commit)?;
-
-        let cd = clones_dir(repo_dir);
-        match take_free_slot(&cd, base_commit)? {
-            Some(slot_path) => {
-                // Atomic claim: after rename, the slot is no longer
-                // visible to a concurrent `take_free_slot` scan. We can
-                // safely drop the lock and finish prepping `dest`
-                // out-of-band.
-                debug!(
-                    target: "clone_pool::allocate",
-                    slot_path = %slot_path.display(),
-                    recycled = true,
-                    "allocate: claim resolved (recycled slot)"
-                );
-                std::fs::rename(&slot_path, dest)?;
-                Ok(AllocationClaim::RecycledSlot)
-            }
-            None => {
-                debug!(
-                    target: "clone_pool::allocate",
-                    recycled = false,
-                    "allocate: claim resolved (fresh clone)"
-                );
-                Ok(AllocationClaim::FreshClone)
-            }
-        }
-    })();
-    let claim = match claim_result {
-        Ok(c) => c,
-        Err(e) => {
-            // Failure during the claim phase (anchor / record /
-            // rename). The record may or may not have been written;
-            // drop it best-effort, and remove `dest` in case a partial
-            // rename somehow left a directory (which shouldn't happen
-            // but the call is cheap).
+        // Whether this call created `dest`; until it has, a failure must
+        // leave `dest` and any record for it alone, as they belong to
+        // someone else.
+        let mut reserved = false;
+        let claimed = claim_destination(
+            &template,
+            repo_dir,
+            dest,
+            base_commit,
+            &token,
+            &mut reserved,
+        );
+        if let Err(e) = &claimed {
+            // Failure during the claim phase (anchor / reservation /
+            // record / rename). Once `dest` was reserved, it and its
+            // record are this call's own: drop the record best-effort and
+            // remove `dest`, which is still the empty directory the
+            // reservation made unless the rename landed. Before that,
+            // touch nothing: a refused `dest`, or its record, belongs to
+            // someone else. Still under the lock, so no other allocator
+            // can have reserved `dest` in between.
             warn!(
                 target: "clone_pool::allocate",
                 error = ?e,
+                reserved,
                 "allocate: failed in claim phase"
             );
-            let _ = std::fs::remove_dir_all(dest);
-            remove_allocation_record(repo_dir, dest);
-            return Err(e);
+            if reserved {
+                let _ = std::fs::remove_dir_all(dest);
+                remove_allocation_record(repo_dir, dest);
+            }
         }
-    };
+        claimed
+    })();
+    let claim = claim_result?;
+    finish_allocate(
+        &template,
+        repo_dir,
+        dest,
+        base_commit,
+        &token,
+        &claim,
+        upstream,
+    )
+}
 
+/// The claim phase of [`allocate_from`], run under the pool lock: set up the
+/// mirror and anchor, reserve `dest` (setting `reserved` once it has), write
+/// its record, and claim a recycled slot or settle on a fresh clone.
+fn claim_destination(
+    template: &Path,
+    repo_dir: &Path,
+    dest: &Path,
+    base_commit: &str,
+    token: &str,
+    reserved: &mut bool,
+) -> Result<AllocationClaim, CloneError> {
+    // A mirror built without the push refusal gets it before the clone
+    // this call hands out can push.
+    refuse_pushes(template)?;
+    if read_pool_anchor(repo_dir)?.is_none() {
+        // Local-only: the mirror's own HEAD, read under the pool lock,
+        // which must never wait on origin.
+        let head = canonicalize_commit(template, "HEAD")?;
+        write_pool_anchor(repo_dir, &head)?;
+    }
+    // Reserve the destination first so a crash during materialization
+    // leaves a record that `reclaim_orphans_in` can resolve. The record
+    // is keyed by `slot_id_for(dest)`, a hash of the lexically
+    // normalized path, so any spelling of `dest` finds it again;
+    // `RepoPool::allocate` passes `dest` absolute. Reserving refuses a
+    // path that a live record holds or where anything exists, and
+    // creates `dest` empty: from here on, `dest` and its record are this
+    // call's own, and the claim-failure cleanup in `allocate_from` removes
+    // only those.
+    reserve_destination(repo_dir, dest, base_commit, token)?;
+    *reserved = true;
+
+    let cd = clones_dir(repo_dir);
+    match take_free_slot(&cd, base_commit)? {
+        Some(slot_path) => {
+            // Atomic claim: after rename, the slot is no longer
+            // visible to a concurrent `take_free_slot` scan. We can
+            // safely drop the lock and finish prepping `dest`
+            // out-of-band.
+            debug!(
+                target: "clone_pool::allocate",
+                slot_path = %slot_path.display(),
+                recycled = true,
+                "allocate: claim resolved (recycled slot)"
+            );
+            // Replaces the empty directory `reserve_destination` made.
+            std::fs::rename(&slot_path, dest)?;
+            Ok(AllocationClaim::RecycledSlot)
+        }
+        None => {
+            debug!(
+                target: "clone_pool::allocate",
+                recycled = false,
+                "allocate: claim resolved (fresh clone)"
+            );
+            Ok(AllocationClaim::FreshClone)
+        }
+    }
+}
+
+/// The materialize phase of [`allocate_from`], run with no lock held, and
+/// the final mark that the allocation finished.
+fn finish_allocate(
+    template: &Path,
+    repo_dir: &Path,
+    dest: &Path,
+    base_commit: &str,
+    token: &str,
+    claim: &AllocationClaim,
+    upstream: Option<&str>,
+) -> Result<(), CloneError> {
     // ----------------------------------------------------------------
     // Phase 2: lock-free finishing.
     //
@@ -1859,16 +1918,22 @@ fn allocate_from(
         target: "clone_pool::allocate",
         "allocate: entering lock-free finishing phase"
     );
-    let materialize_result =
-        materialize_allocation(&template, repo_dir, dest, base_commit, &claim, upstream);
+    let materialize_result = materialize_allocation(
+        template,
+        repo_dir,
+        dest,
+        base_commit,
+        token,
+        claim,
+        upstream,
+    );
     if let Err(e) = materialize_result {
         warn!(
             target: "clone_pool::allocate",
             error = ?e,
             "allocate: failed in materialization phase"
         );
-        let _ = std::fs::remove_dir_all(dest);
-        remove_allocation_record(repo_dir, dest);
+        remove_failed_allocation(repo_dir, dest, token);
         return Err(e);
     }
     // The record is marked finished last, so a process killed at any
@@ -1876,7 +1941,7 @@ fn allocate_from(
     // cleans nothing up: the record may be gone because a release or
     // reclaim took `dest`, which may by now hold another allocation, and
     // a clone left with its record unfinished is never adopted anyway.
-    finish_allocation_record(repo_dir, dest)?;
+    finish_allocation_record(repo_dir, dest, Some(token))?;
     info!(
         target: "clone_pool::allocate",
         "allocate: materialization complete"
@@ -2932,6 +2997,7 @@ fn materialize_allocation(
     repo_dir: &Path,
     dest: &Path,
     base_commit: &str,
+    token: &str,
     claim: &AllocationClaim,
     upstream: Option<&str>,
 ) -> Result<(), CloneError> {
@@ -3076,6 +3142,23 @@ fn materialize_allocation(
                     let _lock = PoolLock::acquire(repo_dir).map_err(|lock_err| {
                         format!("; additionally failed to re-acquire the pool lock: {lock_err}")
                     })?;
+                    // A path discarded and allocated again meanwhile holds
+                    // another allocation's clone, which stays where it is.
+                    match owns_allocation_record(repo_dir, dest, token) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(format!(
+                                "; the slot was not restored: {} was discarded \
+                                 meanwhile, and may hold another allocation",
+                                dest.display()
+                            ));
+                        }
+                        Err(read_err) => {
+                            return Err(format!(
+                                "; additionally failed to read the allocation record: {read_err}"
+                            ));
+                        }
+                    }
                     let cd = clones_dir(repo_dir);
                     std::fs::create_dir_all(&cd).map_err(|mkdir_err| {
                         format!(
@@ -3665,8 +3748,8 @@ fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<(
     let recorded = unfinish_allocation_record(repo_dir, clone_dir, new_commit)?;
     reset_to(clone_dir, new_commit)?;
     strip_retained_refs(clone_dir)?;
-    if recorded {
-        finish_allocation_record(repo_dir, clone_dir)?;
+    if let Some(token) = recorded {
+        finish_allocation_record(repo_dir, clone_dir, token.as_deref())?;
     }
     Ok(())
 }
@@ -4083,6 +4166,13 @@ struct AllocationRecord {
     /// across an upgrade. An older binary ignores the field.
     #[serde(default = "record_without_finished_flag")]
     finished: bool,
+    /// Names the allocation that wrote the record ([`allocation_token`]),
+    /// so that its failure cleanup, slot restore and final mark act only
+    /// while the record, and so `dest`, are still its own: a path given up
+    /// with [`RepoPool::discard`] and allocated again meanwhile carries
+    /// another token. A record without one was written by an older binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
 }
 
 fn record_without_finished_flag() -> bool {
@@ -4163,9 +4253,135 @@ fn allocation_record_path(repo_dir: &Path, dest: &Path) -> PathBuf {
     allocated_dir(repo_dir).join(format!("{}.json", slot_id_for(dest)))
 }
 
-/// Write the record that reserves `dest` for a new allocation, marked
-/// unfinished; [`finish_allocation_record`] marks it finished.
-fn write_allocation_record(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<()> {
+/// [`RepoPool::discard`]: under the pool lock, remove whatever is at
+/// `clone_dir`, then its allocation record. The record goes last, so a
+/// process killed part way leaves at worst a record whose clone is gone,
+/// which allocation replaces once its owner is dead.
+fn discard(repo_dir: &Path, clone_dir: &Path) -> io::Result<()> {
+    let _lock = PoolLock::acquire(repo_dir)?;
+    let record_path = allocation_record_path(repo_dir, clone_dir);
+    let record = match read_allocation_record(&record_path) {
+        Ok(record) => record,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "discard: no allocation record for {} in pool {}; it is not a \
+                     clone of this pool, so it is left alone",
+                    clone_dir.display(),
+                    repo_dir.display()
+                ),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    // The path the pool made, as reclaim removes it: `clone_dir` found the
+    // record by its lexical spelling, which a `..` through a symlink can
+    // make name another directory.
+    // A record from a binary that stored a relative path names nothing
+    // reliable; fall back to the caller's.
+    let path = if record.dest_path.is_absolute() {
+        &record.dest_path
+    } else {
+        clone_dir
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path)?,
+        Ok(_) => std::fs::remove_file(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::remove_file(&record_path)
+}
+
+/// Claim `dest` for the allocation `token` names, under the pool lock:
+/// refuse it if a live process's allocation record reserves it
+/// ([`CloneError::DestinationAllocated`]) or if anything exists there
+/// ([`CloneError::DestinationExists`]), and otherwise write its unfinished
+/// record and create it as an empty directory, making its missing parents
+/// first. On success both are this allocation's own; on failure nothing is
+/// left.
+///
+/// `create_dir` is the final existence check, so the answer cannot go
+/// stale between checking and creating.
+///
+/// A live owner's record reserves the path even when its clone is gone: an
+/// allocation or [`reuse_at`] may still be running there, or the owner may
+/// still hold a handle whose methods would run git in the new clone — or,
+/// while it is still the empty directory made here, in whatever repository
+/// encloses it. [`RepoPool::discard`] gives such a path up. A dead owner's
+/// record for a path where nothing exists is replaced:
+/// [`reclaim_orphans_in`] would only have dropped it.
+fn reserve_destination(
+    repo_dir: &Path,
+    dest: &Path,
+    base_commit: &str,
+    token: &str,
+) -> Result<(), CloneError> {
+    match read_allocation_record(&allocation_record_path(repo_dir, dest)) {
+        Ok(record) if is_process_alive(record.pid) && !dest_exists(dest)? => {
+            return Err(CloneError::DestinationAllocated {
+                path: dest.to_path_buf(),
+                pid: record.pid,
+            });
+        }
+        // A record whose clone is still there is refused below, as an
+        // existing destination; a dead owner's record is replaced.
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // A record that cannot be read may belong to a live allocation.
+        Err(e) => return Err(e.into()),
+    }
+    let exists = || CloneError::DestinationExists {
+        path: dest.to_path_buf(),
+    };
+    // Checked before the record is written, so a refusal leaves any record
+    // there (a live clone's) as it was.
+    if dest_exists(dest)? {
+        return Err(exists());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // The record goes first, so a process killed before or after `dest`
+    // is made leaves an unfinished record for reclaim to resolve, never a
+    // directory nothing accounts for. It replaces at most a dead owner's
+    // record, which reclaim would only have dropped.
+    write_allocation_record(repo_dir, dest, base_commit, token)?;
+    match std::fs::create_dir(dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Something outside the pool made `dest` since the check, or
+            // it cannot be made: the record just written is the only
+            // thing this call made.
+            remove_allocation_record(repo_dir, dest);
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                Err(exists())
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
+/// Whether anything — a directory, a file, a symlink even if dangling — is
+/// at `path`.
+fn dest_exists(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write the record that reserves `dest` for the allocation `token` names,
+/// marked unfinished; [`finish_allocation_record`] marks it finished.
+fn write_allocation_record(
+    repo_dir: &Path,
+    dest: &Path,
+    base_commit: &str,
+    token: &str,
+) -> io::Result<()> {
     write_allocation_record_file(
         repo_dir,
         &AllocationRecord {
@@ -4174,20 +4390,68 @@ fn write_allocation_record(repo_dir: &Path, dest: &Path, base_commit: &str) -> i
             allocated_at: now_unix_secs(),
             base_commit: base_commit.to_string(),
             finished: false,
+            token: Some(token.to_string()),
         },
     )
 }
 
+/// A token naming one allocation, unique across the processes sharing a
+/// pool: the pid, the time and a per-process counter.
+fn allocation_token() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{nanos}-{n}", std::process::id())
+}
+
+/// Whether the record for `dest` is the one the allocation `token` names
+/// wrote. Call with the pool lock held, so the answer stays true while the
+/// caller acts on it.
+fn owns_allocation_record(repo_dir: &Path, dest: &Path, token: &str) -> io::Result<bool> {
+    match read_allocation_record(&allocation_record_path(repo_dir, dest)) {
+        Ok(record) => Ok(record.token.as_deref() == Some(token)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// After a failed materialization, remove `dest` and its record under the
+/// pool lock, if the record is still the one the allocation `token` names
+/// wrote. If it is not, the path was discarded and allocated again
+/// meanwhile, and both belong to someone else. Best-effort: anything left
+/// carries an unfinished record, which `adopt` refuses and reclaim removes.
+fn remove_failed_allocation(repo_dir: &Path, dest: &Path, token: &str) {
+    let Ok(_lock) = PoolLock::acquire(repo_dir) else {
+        return;
+    };
+    if owns_allocation_record(repo_dir, dest, token).unwrap_or(false) {
+        let _ = std::fs::remove_dir_all(dest);
+        remove_allocation_record(repo_dir, dest);
+    }
+}
+
 /// Mark the record for `dest` unfinished and naming `base_commit`, before
-/// [`reuse_at`] moves the clone. Returns whether there was a record: with
-/// none, no handle can be adopted for `dest`, so there is nothing to mark.
-/// Holds the pool lock, as [`finish_allocation_record`] does.
-fn unfinish_allocation_record(repo_dir: &Path, dest: &Path, base_commit: &str) -> io::Result<bool> {
+/// [`reuse_at`] moves the clone. Returns the record's token, for
+/// [`finish_allocation_record`] to check that the record is still the same
+/// one, or `None` if there was no record: with none, no handle can be
+/// adopted for `dest`, so there is nothing to mark. Holds the pool lock, as
+/// [`finish_allocation_record`] does.
+fn unfinish_allocation_record(
+    repo_dir: &Path,
+    dest: &Path,
+    base_commit: &str,
+) -> io::Result<Option<Option<String>>> {
     let _lock = PoolLock::acquire(repo_dir)?;
-    update_allocation_record(repo_dir, dest, |record| {
+    let mut token = None;
+    let found = update_allocation_record(repo_dir, dest, |record| {
         record.finished = false;
         record.base_commit = base_commit.to_string();
-    })
+        token = record.token.clone();
+    })?;
+    Ok(found.then_some(token))
 }
 
 /// Mark the record for `dest` finished, once an allocation or
@@ -4196,20 +4460,34 @@ fn unfinish_allocation_record(repo_dir: &Path, dest: &Path, base_commit: &str) -
 ///
 /// The record must still exist: one that went while the clone was being
 /// made was removed by a release or reclaim acting on this clone, and the
-/// caller must not report success.
-fn finish_allocation_record(repo_dir: &Path, dest: &Path) -> io::Result<()> {
+/// caller must not report success. The caller passes the record's `token`
+/// (an allocation its own, [`reuse_at`] the one it saw when it marked the
+/// record unfinished), and the record must still carry it: another means
+/// the path was discarded and allocated again meanwhile, and that
+/// allocation's record is left alone. `None`, for a record an older binary
+/// wrote, checks nothing.
+fn finish_allocation_record(repo_dir: &Path, dest: &Path, token: Option<&str>) -> io::Result<()> {
     let _lock = PoolLock::acquire(repo_dir)?;
-    if update_allocation_record(repo_dir, dest, |record| record.finished = true)? {
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!(
-            "the allocation record for {} was removed while the clone was being \
-             made (released or reclaimed meanwhile?)",
+    match read_allocation_record(&allocation_record_path(repo_dir, dest)) {
+        Ok(mut record) if token.is_none() || record.token.as_deref() == token => {
+            record.finished = true;
+            write_allocation_record_file(repo_dir, &record)
+        }
+        Ok(_) => Err(io::Error::other(format!(
+            "the allocation record for {} now belongs to another allocation \
+             (discarded and allocated again while the clone was being made?)",
             dest.display()
-        ),
-    ))
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "the allocation record for {} was removed while the clone was being \
+                 made (released or reclaimed meanwhile?)",
+                dest.display()
+            ),
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 /// Rewrite the record for `dest` through `change`. Returns whether there
@@ -4469,11 +4747,13 @@ fn reclaim_orphans_in(repo_dir: &Path, scope: &Path) -> Result<usize, CloneError
 /// guaranteed not to succeed if retried with the same inputs. The
 /// conditions clone-pool states with certainty are
 /// [`CloneError::UnresolvableRef`] — a commit-ish that does not resolve
-/// will never resolve until the refspec itself is corrected — and
-/// [`CloneError::UnfinishedAllocation`], from [`RepoPool::adopt`]. Every
-/// other failure is reported as [`CloneError::Other`], for which a
-/// retry *may* help (a transient fetch failure) or may not (a pool
-/// never initialized) — clone-pool does not claim to tell those apart. Use
+/// will never resolve until the refspec itself is corrected —
+/// [`CloneError::UnfinishedAllocation`], from [`RepoPool::adopt`], and
+/// [`CloneError::DestinationExists`], from [`RepoPool::allocate`].
+/// [`CloneError::DestinationAllocated`] names a retryable refusal of its
+/// own. Every other failure is reported as [`CloneError::Other`], for which
+/// a retry *may* help (a transient fetch failure) or may not (a pool never
+/// initialized) — clone-pool does not claim to tell those apart. Use
 /// [`CloneError::is_retryable`] to branch on this.
 ///
 /// Marked `#[non_exhaustive]`: future versions may distinguish more
@@ -4495,12 +4775,39 @@ pub enum CloneError {
     /// [`AllocatedClone::reuse_at`], never finished: the process doing it
     /// stopped part way. Such a clone can hold the wanted commit while
     /// `HEAD` is elsewhere, so no handle is made for it. Terminal: adopting
-    /// it again gives the same answer. Remove the directory and allocate
-    /// the path afresh, which replaces the record; or let
-    /// [`RepoPool::reclaim_orphans_in`] remove it once its owner is dead.
+    /// it again gives the same answer. Give the path up with
+    /// [`RepoPool::discard`] and allocate it afresh, or, once its owner is
+    /// dead, let [`RepoPool::reclaim_orphans_in`] remove it. Removing only
+    /// the directory leaves the record, which reserves the path while its
+    /// owner lives ([`CloneError::DestinationAllocated`]).
     UnfinishedAllocation {
         /// The clone that was not adopted.
         path: PathBuf,
+    },
+    /// [`RepoPool::allocate`] was given a destination where something
+    /// already exists: a directory (empty or not, including a live clone),
+    /// a file or a symlink. Allocation never writes into, or removes,
+    /// anything it did not create, so it leaves the path alone. Terminal:
+    /// allocating there again gives the same answer until the path is
+    /// removed.
+    DestinationExists {
+        /// The destination that was refused.
+        path: PathBuf,
+    },
+    /// [`RepoPool::allocate`] was given a destination where nothing exists
+    /// but which a live process's allocation record still reserves: its
+    /// clone was removed without being released or discarded, perhaps while
+    /// an allocation or [`AllocatedClone::reuse_at`] was still running
+    /// there. The record is left as it is. Retryable: the path frees up when
+    /// a running allocation there fails, when it is given up with
+    /// [`RepoPool::discard`] (by its owner, or by any caller that knows
+    /// nothing is using it), or once the process the record names is gone,
+    /// after which allocating there replaces the record.
+    DestinationAllocated {
+        /// The destination that was refused.
+        path: PathBuf,
+        /// The process that owns the allocation record.
+        pid: u32,
     },
     /// Any other failure (filesystem, git transport, lock, parse, ...),
     /// wrapping the underlying error. Not known to be terminal; see
@@ -4512,8 +4819,9 @@ impl CloneError {
     /// Whether retrying the operation is *not ruled out*.
     ///
     /// Returns `false` only for definitively terminal failures
-    /// ([`CloneError::UnresolvableRef`] and
-    /// [`CloneError::UnfinishedAllocation`]). A `true` result
+    /// ([`CloneError::UnresolvableRef`],
+    /// [`CloneError::UnfinishedAllocation`] and
+    /// [`CloneError::DestinationExists`]). A `true` result
     /// means the failure is not one clone-pool can prove is permanent —
     /// it does **not** guarantee a retry will succeed (the underlying
     /// cause may still be permanent, e.g. a pool never initialized).
@@ -4525,7 +4833,9 @@ impl CloneError {
     pub fn is_retryable(&self) -> bool {
         !matches!(
             self,
-            CloneError::UnresolvableRef { .. } | CloneError::UnfinishedAllocation { .. }
+            CloneError::UnresolvableRef { .. }
+                | CloneError::UnfinishedAllocation { .. }
+                | CloneError::DestinationExists { .. }
         )
     }
 }
@@ -4537,8 +4847,22 @@ impl std::fmt::Display for CloneError {
             CloneError::UnfinishedAllocation { path } => write!(
                 f,
                 "adopt: the allocation of {} did not finish, so its HEAD may \
-                 not be the commit it was allocated at; remove the directory \
-                 and allocate it again",
+                 not be the commit it was allocated at; discard it \
+                 (RepoPool::discard) and allocate it again",
+                path.display()
+            ),
+            CloneError::DestinationExists { path } => write!(
+                f,
+                "allocate: {} already exists; allocation needs a path where \
+                 nothing exists, and leaves an existing one alone",
+                path.display()
+            ),
+            CloneError::DestinationAllocated { path, pid } => write!(
+                f,
+                "allocate: {} is reserved by an allocation record of live \
+                 process {pid}, although its clone is gone; give it up with \
+                 RepoPool::discard once nothing uses it, or wait for that \
+                 process to exit",
                 path.display()
             ),
             CloneError::Other(e) => write!(f, "{e}"),
@@ -4550,7 +4874,10 @@ impl std::error::Error for CloneError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             CloneError::Other(e) => Some(e),
-            CloneError::UnresolvableRef { .. } | CloneError::UnfinishedAllocation { .. } => None,
+            CloneError::UnresolvableRef { .. }
+            | CloneError::UnfinishedAllocation { .. }
+            | CloneError::DestinationExists { .. }
+            | CloneError::DestinationAllocated { .. } => None,
         }
     }
 }
@@ -4565,6 +4892,9 @@ impl From<CloneError> for io::Error {
     fn from(e: CloneError) -> Self {
         match e {
             CloneError::Other(io) => io,
+            CloneError::DestinationExists { .. } => {
+                io::Error::new(io::ErrorKind::AlreadyExists, e.to_string())
+            }
             other => io::Error::other(other.to_string()),
         }
     }
@@ -5197,6 +5527,16 @@ impl RepoPool {
     /// is made absolute against the current directory, and the handle and
     /// allocation record hold the absolute path.
     ///
+    /// Nothing may exist at `dest`: a directory (empty or not, including a
+    /// live clone), a file or a symlink there is refused with
+    /// [`CloneError::DestinationExists`] and left alone. A path a live
+    /// process's allocation record still reserves, its clone removed without
+    /// a release, is refused with [`CloneError::DestinationAllocated`]; give
+    /// such a path up with [`Self::discard`]. A dead owner's record for a
+    /// path where nothing exists is replaced. Missing parent directories are
+    /// created. A failed allocation removes only the directory and record it
+    /// made.
+    ///
     /// A `base_commit` shaped like an *abbreviated* sha is checked against
     /// origin first, since a branch origin advertises under that name takes
     /// precedence over the prefix: allocating an abbreviated sha therefore
@@ -5245,7 +5585,9 @@ impl RepoPool {
     /// Returns [`CloneError::UnfinishedAllocation`] when the record says
     /// the allocation, or a later [`AllocatedClone::reuse_at`], did not
     /// finish: a process killed part way can leave a clone that holds the
-    /// commit it was asked for while `HEAD` is somewhere else.
+    /// commit it was asked for while `HEAD` is somewhere else, or an empty
+    /// directory not yet cloned into. It does so before checking what is on
+    /// disk, so whatever such a process left is reported as unfinished.
     ///
     /// A relative `clone_dir` is made absolute against the current
     /// directory, as [`Self::allocate`] makes `dest`.
@@ -5262,21 +5604,10 @@ impl RepoPool {
                 format!("adopt: path {} does not exist", path.display()),
             )));
         }
-        if !path.is_dir() {
-            return Err(CloneError::Other(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("adopt: path {} is not a directory", path.display()),
-            )));
-        }
-        if !path.join(".git").exists() {
-            return Err(CloneError::Other(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "adopt: {} does not contain a .git entry (not a git repo)",
-                    path.display()
-                ),
-            )));
-        }
+        // The record before the checks of what is on disk: an allocation
+        // killed before its clone was made leaves an empty directory, which
+        // is unfinished rather than "not a git repo", so the caller discards
+        // it and allocates again.
         let record = match read_allocation_record(&allocation_record_path(&self.root, &path)) {
             Ok(record) => record,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -5297,11 +5628,47 @@ impl RepoPool {
         if !record.finished {
             return Err(CloneError::UnfinishedAllocation { path });
         }
+        if !path.is_dir() {
+            return Err(CloneError::Other(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("adopt: path {} is not a directory", path.display()),
+            )));
+        }
+        if !path.join(".git").exists() {
+            return Err(CloneError::Other(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "adopt: {} does not contain a .git entry (not a git repo)",
+                    path.display()
+                ),
+            )));
+        }
         Ok(AllocatedClone {
             path,
             repo_root: self.root.clone(),
             upstream: self.upstream.clone(),
         })
+    }
+
+    /// Throw away the clone at `clone_dir` and its allocation record, for a
+    /// clone that cannot be released: one [`Self::adopt`] refuses as
+    /// unfinished, one too broken for git to release, or a path whose
+    /// clone was already removed. Whatever is at the path is removed, then
+    /// the record, both under the pool lock, so the path can be allocated
+    /// again at once: removing only the directory would leave a record that
+    /// reserves the path while its owner lives
+    /// ([`CloneError::DestinationAllocated`]).
+    ///
+    /// Refuses, touching nothing, a path this pool holds no allocation
+    /// record for: it is not a clone of this pool. Unlike `release`, it
+    /// keeps nothing and checks for no uncommitted work. Call it only for a
+    /// clone nothing is using: an allocation or `reuse_at` still running on
+    /// the path would go on working on whatever is allocated there next.
+    /// A relative `clone_dir` is made absolute against the current
+    /// directory, as [`Self::adopt`] makes it.
+    pub fn discard(&self, clone_dir: impl AsRef<Path>) -> Result<(), CloneError> {
+        let path = absolute_root(clone_dir.as_ref());
+        discard(&self.root, &path).map_err(CloneError::from)
     }
 
     /// Retain `commits` in the pool's mirror under `namespace`, so they
@@ -7107,8 +7474,9 @@ mod tests {
     }
 
     /// `adopt` refuses a clone whose record says it is unfinished, with a
-    /// terminal error naming it; removing it and allocating the path again
-    /// replaces the record.
+    /// terminal error naming it. Removing only the directory leaves the live
+    /// owner's record reserving the path; discarding it frees the path, and
+    /// allocating it again replaces the record.
     #[test]
     fn adopt_refuses_an_unfinished_allocation() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -7132,6 +7500,13 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dest).unwrap();
+        let err = pool.allocate(&dest, &base).unwrap_err();
+        assert!(
+            matches!(err, CloneError::DestinationAllocated { .. }),
+            "the live owner's record still reserves the path: {err:?}"
+        );
+
+        pool.discard(&dest).unwrap();
         pool.allocate(&dest, &base).unwrap();
         pool.adopt(&dest).expect("the new allocation is adoptable");
     }
@@ -7150,7 +7525,7 @@ mod tests {
         pool.allocate(&dest, &base).unwrap();
         remove_allocation_record(&rd, &dest);
 
-        let err = finish_allocation_record(&rd, &dest).unwrap_err();
+        let err = finish_allocation_record(&rd, &dest, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(dest.join(".git").exists(), "the destination is left alone");
         assert!(
@@ -8387,10 +8762,12 @@ mod tests {
     fn adopt_rejects_non_git_directory() {
         let tmp = tempfile::TempDir::new().unwrap();
         let source = create_source_repo(tmp.path());
-        let _rd = setup_repo(tmp.path(), "repo", &source);
+        let rd = setup_repo(tmp.path(), "repo", &source);
 
+        // Recorded as a finished clone, so only its contents are wrong.
         let bare_dir = tmp.path().join("not-a-repo");
         std::fs::create_dir(&bare_dir).unwrap();
+        write_record_with_pid(&rd, &bare_dir, "abc123", std::process::id());
 
         let err = Pool::open(tmp.path())
             .repo("repo")
@@ -9889,6 +10266,7 @@ mod tests {
                 allocated_at: now_unix_secs(),
                 base_commit: commit.to_string(),
                 finished: true,
+                token: None,
             },
         };
         std::fs::write(&target, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
@@ -9907,6 +10285,400 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         pid
+    }
+
+    /// The raw bytes of the allocation record for `dest`, to show a refused
+    /// allocation left another allocation's record exactly as it was.
+    fn record_bytes(rd: &Path, dest: &Path) -> Vec<u8> {
+        std::fs::read(allocation_record_path(rd, dest)).unwrap()
+    }
+
+    /// Release a clone of the mirror so the pool holds one recycled slot.
+    fn seed_recycled_slot(tmp: &Path, rd: &Path) {
+        let first = tmp.join("seed");
+        clone_local(&source_repo(rd), &first).unwrap();
+        release(&first, rd).unwrap();
+        assert_eq!(count_slots(rd), 1);
+    }
+
+    /// An existing directory at `dest` is refused, on both the recycled-slot
+    /// and the fresh-clone path: nothing in it is touched, no record is
+    /// written, and a recycled slot stays in the pool.
+    #[test]
+    fn allocate_refuses_an_existing_directory() {
+        for recycled in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let source = create_source_repo(tmp.path());
+            let rd = setup_repo(tmp.path(), "repo", &source);
+            let commit = head_commit(&source_repo(&rd));
+            if recycled {
+                seed_recycled_slot(tmp.path(), &rd);
+            }
+
+            let dest = tmp.path().join("mine");
+            std::fs::create_dir(&dest).unwrap();
+            std::fs::write(dest.join("keep.txt"), "precious").unwrap();
+
+            let err = allocate(&rd, &dest, &commit).expect_err("allocate must refuse");
+            assert!(
+                matches!(&err, CloneError::DestinationExists { path } if path == &dest),
+                "recycled={recycled}: expected DestinationExists, got {err:?}"
+            );
+            assert!(!err.is_retryable(), "an existing destination is terminal");
+            assert_eq!(
+                std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
+                "precious",
+                "recycled={recycled}: the caller's file must survive"
+            );
+            assert!(
+                !allocation_record_path(&rd, &dest).exists(),
+                "recycled={recycled}: a refused allocation writes no record"
+            );
+            assert_eq!(
+                count_slots(&rd),
+                usize::from(recycled),
+                "recycled={recycled}: a refused allocation claims no slot"
+            );
+        }
+    }
+
+    /// An empty directory, a plain file and a dangling symlink at `dest` are
+    /// refused too, and left in place.
+    #[test]
+    fn allocate_refuses_an_empty_directory_a_file_or_a_symlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&source_repo(&rd));
+
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "data").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &link).unwrap();
+
+        for dest in [&empty, &file, &link] {
+            let err = allocate(&rd, dest, &commit).expect_err("allocate must refuse");
+            assert!(
+                matches!(err, CloneError::DestinationExists { .. }),
+                "{}: expected DestinationExists, got {err:?}",
+                dest.display()
+            );
+            assert!(!allocation_record_path(&rd, dest).exists());
+        }
+        assert!(empty.is_dir());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "data");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    /// A second allocation onto a live clone's path fails, and the live clone
+    /// and its record are untouched: it can still be adopted.
+    #[test]
+    fn allocate_refuses_a_live_clones_path() {
+        for recycled in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let source = create_source_repo(tmp.path());
+            let rd = setup_repo(tmp.path(), "repo", &source);
+            let commit = head_commit(&source_repo(&rd));
+
+            let dest = tmp.path().join("live");
+            allocate(&rd, &dest, &commit).unwrap();
+            std::fs::write(dest.join("work.txt"), "in progress").unwrap();
+            let record = record_bytes(&rd, &dest);
+            if recycled {
+                seed_recycled_slot(tmp.path(), &rd);
+            }
+
+            let err = allocate(&rd, &dest, &commit).expect_err("allocate must refuse");
+            assert!(
+                matches!(err, CloneError::DestinationExists { .. }),
+                "recycled={recycled}: expected DestinationExists, got {err:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dest.join("work.txt")).unwrap(),
+                "in progress"
+            );
+            assert_eq!(head_commit(&dest), commit);
+            assert_eq!(
+                record_bytes(&rd, &dest),
+                record,
+                "the live record is untouched"
+            );
+            assert_eq!(count_slots(&rd), usize::from(recycled));
+            RepoPool::open(&rd).adopt(&dest).unwrap();
+        }
+    }
+
+    /// A live process's record, finished or not, still reserves its path
+    /// after the clone directory has gone without a release: allocating there
+    /// is refused, retryably, and the record is left as it was rather than
+    /// overwritten or removed. `discard` gives the path up, and it can then
+    /// be allocated again.
+    #[test]
+    fn allocate_refuses_a_path_with_a_live_record_until_it_is_discarded() {
+        for finished in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let source = create_source_repo(tmp.path());
+            let rd = setup_repo(tmp.path(), "repo", &source);
+            let commit = head_commit(&source_repo(&rd));
+
+            let dest = tmp.path().join("live");
+            allocate(&rd, &dest, &commit).unwrap();
+            if !finished {
+                unfinish_allocation_record(&rd, &dest, commit.as_str()).unwrap();
+            }
+            std::fs::remove_dir_all(&dest).unwrap();
+            let record = record_bytes(&rd, &dest);
+
+            let err = allocate(&rd, &dest, &commit).expect_err("allocate must refuse");
+            match &err {
+                CloneError::DestinationAllocated { path, pid } => {
+                    assert_eq!(path, &dest);
+                    assert_eq!(*pid, std::process::id());
+                }
+                other => {
+                    panic!("finished={finished}: expected DestinationAllocated, got {other:?}")
+                }
+            }
+            assert!(err.is_retryable(), "the owner may give the path up");
+            assert!(!dest.exists(), "a refused allocation creates nothing");
+            assert_eq!(
+                record_bytes(&rd, &dest),
+                record,
+                "the live record is untouched"
+            );
+
+            RepoPool::open(&rd).discard(&dest).unwrap();
+            assert!(!allocation_record_path(&rd, &dest).exists());
+            allocate(&rd, &dest, &commit).unwrap();
+            assert_eq!(head_commit(&dest), commit, "finished={finished}");
+        }
+    }
+
+    /// `discard` removes a clone and its record, so the path can be
+    /// allocated again at once, though the clone's owner is still alive.
+    #[test]
+    fn discard_removes_a_clone_and_its_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&source_repo(&rd));
+        let pool = RepoPool::open(&rd);
+
+        let dest = tmp.path().join("broken");
+        allocate(&rd, &dest, &commit).unwrap();
+        std::fs::write(dest.join("README.md"), "uncommitted").unwrap();
+        std::fs::remove_file(dest.join(".git/HEAD")).unwrap();
+
+        pool.discard(&dest).unwrap();
+        assert!(!dest.exists());
+        assert!(!allocation_record_path(&rd, &dest).exists());
+        assert_eq!(count_slots(&rd), 0, "a discarded clone is not recycled");
+
+        allocate(&rd, &dest, &commit).unwrap();
+        pool.adopt(&dest).unwrap();
+    }
+
+    /// An allocation whose path was discarded and allocated again while it
+    /// was materializing leaves the new allocation alone when it fails or
+    /// finishes: its cleanup, its slot restore and its final mark all find a
+    /// record that is not its own.
+    #[test]
+    fn a_superseded_allocation_leaves_the_new_one_alone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let template = source_repo(&rd);
+        let commit = head_commit(&template);
+
+        // The new allocation, at the path the superseded one held.
+        let dest = tmp.path().join("contested");
+        allocate(&rd, &dest, &commit).unwrap();
+        std::fs::write(dest.join("work.txt"), "new owner's").unwrap();
+        let record = record_bytes(&rd, &dest);
+        let stale = "superseded-token";
+
+        remove_failed_allocation(&rd, &dest, stale);
+        let err = finish_allocation_record(&rd, &dest, Some(stale)).unwrap_err();
+        assert!(err.to_string().contains("another allocation"), "{err}");
+        // A recycled-slot materialization that fails, then tries to put
+        // `dest` back into `clones/`.
+        materialize_allocation(
+            &template,
+            &rd,
+            &dest,
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            stale,
+            &AllocationClaim::RecycledSlot,
+            None,
+        )
+        .expect_err("a bogus sha does not materialize");
+
+        assert_eq!(
+            std::fs::read_to_string(dest.join("work.txt")).unwrap(),
+            "new owner's"
+        );
+        assert_eq!(count_slots(&rd), 0, "the new clone was not recycled");
+        assert_eq!(
+            record_bytes(&rd, &dest),
+            record,
+            "the new record is untouched"
+        );
+        RepoPool::open(&rd).adopt(&dest).unwrap();
+    }
+
+    /// `discard` removes the directory the pool made, which the record
+    /// names, not whatever the caller's spelling of the path reaches: a
+    /// `..` after a symlink names different directories lexically and on
+    /// disk.
+    #[test]
+    fn discard_removes_the_path_the_record_names() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&source_repo(&rd));
+
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::os::unix::fs::symlink(real.join("sub"), tmp.path().join("link")).unwrap();
+        // On disk `link/../x` is `real/x`; lexically it is `x`.
+        let spelled = tmp.path().join("link").join("..").join("x");
+        allocate(&rd, &spelled, &commit).unwrap();
+        assert!(real.join("x").join(".git").exists());
+
+        let lexical = tmp.path().join("x");
+        std::fs::create_dir(&lexical).unwrap();
+        std::fs::write(lexical.join("keep.txt"), "not the pool's").unwrap();
+
+        RepoPool::open(&rd).discard(&lexical).unwrap();
+        assert!(!real.join("x").exists(), "the clone is gone");
+        assert_eq!(
+            std::fs::read_to_string(lexical.join("keep.txt")).unwrap(),
+            "not the pool's"
+        );
+    }
+
+    /// An allocation killed after reserving its destination but before
+    /// cloning into it leaves an empty directory under an unfinished record.
+    /// `adopt` reports that as unfinished, not as "not a git repo", so the
+    /// caller discards it and allocates again.
+    #[test]
+    fn adopt_reports_an_empty_reserved_destination_as_unfinished() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&source_repo(&rd));
+        let pool = RepoPool::open(&rd);
+
+        let dest = tmp.path().join("reserved");
+        write_allocation_record(&rd, &dest, commit.as_str(), "killed").unwrap();
+        std::fs::create_dir(&dest).unwrap();
+
+        let err = pool.adopt(&dest).unwrap_err();
+        assert!(
+            matches!(&err, CloneError::UnfinishedAllocation { path } if *path == dest),
+            "{err:?}"
+        );
+        pool.discard(&dest).unwrap();
+        allocate(&rd, &dest, &commit).unwrap();
+        pool.adopt(&dest).unwrap();
+    }
+
+    /// `discard` refuses a path the pool holds no record for, and leaves it
+    /// alone.
+    #[test]
+    fn discard_refuses_a_path_with_no_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+
+        let dest = tmp.path().join("mine");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), "precious").unwrap();
+
+        let err = RepoPool::open(&rd).discard(&dest).unwrap_err();
+        match err {
+            CloneError::Other(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
+            "precious"
+        );
+    }
+
+    /// A record whose owner is dead does not reserve a path that is gone:
+    /// allocating there replaces it.
+    #[test]
+    fn allocate_replaces_a_dead_owners_record_when_the_path_is_gone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let commit = head_commit(&source_repo(&rd));
+
+        let dest = tmp.path().join("orphaned");
+        write_record_with_pid(&rd, &dest, "stale", dead_pid());
+
+        allocate(&rd, &dest, &commit).unwrap();
+        assert_eq!(head_commit(&dest), commit);
+        let record = read_allocation_record(&allocation_record_path(&rd, &dest)).unwrap();
+        assert_eq!(record.pid, std::process::id());
+        assert_eq!(record.base_commit, commit.as_str());
+        assert!(record.finished);
+    }
+
+    /// Allocation makes the destination's missing parent directories, on the
+    /// recycled-slot path as `git clone` does on the fresh-clone path.
+    #[test]
+    fn allocate_creates_missing_parent_directories() {
+        for recycled in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let source = create_source_repo(tmp.path());
+            let rd = setup_repo(tmp.path(), "repo", &source);
+            let commit = head_commit(&source_repo(&rd));
+            if recycled {
+                seed_recycled_slot(tmp.path(), &rd);
+            }
+
+            let dest = tmp.path().join("a").join("b").join("clone");
+            allocate(&rd, &dest, &commit).unwrap();
+            assert_eq!(head_commit(&dest), commit, "recycled={recycled}");
+            assert_eq!(count_slots(&rd), 0, "recycled={recycled}");
+        }
+    }
+
+    /// A failed allocation removes the directory it made and its record, on
+    /// both paths, so the path can be allocated again.
+    #[test]
+    fn a_failed_allocation_removes_only_what_it_made() {
+        for recycled in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let source = create_source_repo(tmp.path());
+            let rd = setup_repo(tmp.path(), "repo", &source);
+            let commit = head_commit(&source_repo(&rd));
+            if recycled {
+                seed_recycled_slot(tmp.path(), &rd);
+            }
+
+            let dest = tmp.path().join("doomed");
+            let bogus = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+            allocate(&rd, &dest, bogus).expect_err("allocate should fail on a bogus sha");
+            assert!(!dest.exists(), "recycled={recycled}");
+            assert!(
+                !allocation_record_path(&rd, &dest).exists(),
+                "recycled={recycled}"
+            );
+
+            assert_eq!(
+                count_slots(&rd),
+                usize::from(recycled),
+                "recycled={recycled}: the claimed slot goes back to the pool"
+            );
+
+            allocate(&rd, &dest, &commit).unwrap();
+            assert_eq!(head_commit(&dest), commit, "recycled={recycled}");
+        }
     }
 
     /// Count numbered slot subdirectories under `<repo_dir>/clones`.
@@ -10700,12 +11472,15 @@ mod tests {
         // back; a regular file there fails the restore's
         // `create_dir_all`.
         std::fs::write(clones_dir(&repo_dir), b"not a directory").unwrap();
+        // The allocation's own record, so the restore gets as far as `clones/`.
+        write_allocation_record(&repo_dir, &dest, "8f2e0f2", "test-token").unwrap();
 
         let err = materialize_allocation(
             &source_repo(&repo_dir),
             &repo_dir,
             &dest,
             "8f2e0f2",
+            "test-token",
             &AllocationClaim::RecycledSlot,
             None,
         )

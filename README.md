@@ -188,6 +188,9 @@ Other surface highlights:
   boundary (e.g. you persisted the path to a database). It refuses a
   clone whose allocation or `reuse_at` did not finish (see
   [crash recovery](docs/design.md#records-adoption-and-crash-recovery)).
+- `RepoPool::discard(path)` throws away a clone that cannot be released
+  (unfinished, broken, or already removed) together with its allocation
+  record, so the path can be allocated again.
 - `AllocatedClone` methods: `path`, `head`, `resolve`, `is_clean`,
   `has_uncommitted_changes`, `has_commit`, `reset_to`,
   `reuse_at(commit)`, `discard_changes`, `stage_retained_commit`,
@@ -240,9 +243,6 @@ finishing while it still owns an unreleased clone. See
 it.
 
 ## Caveats
-
-**Allocate only into a path that does not exist.** Nothing checks, and a
-failed allocation removes whatever is at the destination.
 
 **A clone cannot push to `origin`.** A clone's `origin` is the pool's
 mirror, which refuses pushes so that nothing enters it outside clone-pool's

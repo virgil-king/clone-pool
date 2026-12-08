@@ -45,7 +45,7 @@ enum Command {
     Acquire {
         pool_dir: PathBuf,
         name: String,
-        /// Destination path for the clone. Must not already exist; parent must exist.
+        /// Destination path for the clone. Must not already exist; missing parents are created.
         dest: PathBuf,
         /// Commit SHA the clone should be checked out to.
         #[arg(long)]

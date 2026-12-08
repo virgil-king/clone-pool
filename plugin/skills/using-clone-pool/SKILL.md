@@ -47,7 +47,7 @@ clone-pool ensure <pool-dir> <name> --branch <branch>
 clone-pool acquire <pool-dir> <name> <dest> --commit <sha> --session '<owner-id>'
 ```
 
-`<dest>` must not already exist; its parent directory must. Work inside `<dest>` exactly as in a normal checkout.
+`<dest>` must not already exist (acquire refuses it and leaves it alone); missing parent directories are created. Work inside `<dest>` exactly as in a normal checkout.
 
 ## Commit before releasing
 
