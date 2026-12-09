@@ -73,6 +73,15 @@ enum Command {
         name: String,
     },
 
+    /// Remove a clone and its allocation record, keeping nothing, so its path can be acquired
+    /// again. For a clone that cannot be released: unfinished, broken, or already deleted.
+    Abandon {
+        /// Path to the clone to abandon. It may already be gone.
+        clone_dir: PathBuf,
+        pool_dir: PathBuf,
+        name: String,
+    },
+
     /// Check that a clone is clean and contains --commit. Exits 1 if problems found.
     Validate {
         clone_dir: PathBuf,
@@ -157,6 +166,11 @@ fn run(cmd: Command) -> Result<(), CliError> {
             pool_dir,
             name,
         } => cmd_discard(&clone_dir, &pool_dir, &name),
+        Command::Abandon {
+            clone_dir,
+            pool_dir,
+            name,
+        } => cmd_abandon(&clone_dir, &pool_dir, &name),
         Command::Validate {
             clone_dir,
             pool_dir,
@@ -264,6 +278,13 @@ fn cmd_release(
             .adopt(clone_dir)?
             .release()?;
     }
+    Ok(())
+}
+
+/// No `--session`: a session's ownership record for the clone is pruned
+/// once its directory is gone, which `discard` sees to.
+fn cmd_abandon(clone_dir: &Path, pool_dir: &Path, name: &str) -> Result<(), CliError> {
+    Pool::open(pool_dir).repo(name).discard(clone_dir)?;
     Ok(())
 }
 

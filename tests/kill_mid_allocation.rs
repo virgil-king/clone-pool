@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clone_pool::{CloneError, RepoPool, Sha};
-use common::{add_and_commit, git, Harness, REPO_NAMES};
+use common::{add_and_commit, git, without_auto_maintenance, Harness, REPO_NAMES};
 
 /// Set in a child run: which operation to perform.
 const CHILD_OP: &str = "CP_KILL_CHILD_OP";
@@ -106,7 +106,9 @@ exec "{real}" "$@"
             self.dir.path().display(),
             std::env::var("PATH").unwrap()
         );
-        let out = Command::new(&exe)
+        // The parent removes clones the child made, which background
+        // maintenance it started could still be writing to.
+        let out = without_auto_maintenance(&mut Command::new(&exe))
             .args(["child_entry", "--exact", "--nocapture", "--test-threads=1"])
             .env("PATH", path)
             .env("CP_KILL_EXE", &exe)
@@ -141,7 +143,7 @@ fn is_unfinished(result: &Result<clone_pool::AllocatedClone, CloneError>) -> boo
 }
 
 /// Kill an allocation after each of its git commands in turn. Every kill
-/// leaves a clone that `adopt` refuses, and `reclaim_orphans_in` removes it.
+/// leaves a clone that `adopt` refuses, and `reclaim_in` removes it.
 fn kill_at_every_step_of_allocate(recycled: bool) {
     let harness = Harness::setup(1);
     let repo: RepoPool = harness.pool().repo(REPO_NAMES[0]);
@@ -203,8 +205,9 @@ fn kill_at_every_step_of_allocate(recycled: bool) {
             ),
         }
 
-        // The child is dead, so reclaim scraps whatever it left.
-        repo.reclaim_orphans_in(&dest).unwrap();
+        // Nothing uses the path now the child is dead, so reclaim scraps
+        // whatever it left.
+        repo.reclaim_in(&dest).unwrap();
         assert!(
             !dest.exists(),
             "kill after git command {kill_at}: reclaim left {}",
@@ -238,10 +241,8 @@ fn kill_during_recycled_allocation_is_never_adopted() {
 /// Kill a `reuse_at` from `start` to `wanted` after each of its git commands
 /// in turn. A clone it left is adoptable only while it is still at the
 /// commit it was at; once `HEAD` may have moved, `adopt` refuses it.
-/// Removing the clone and allocating the path again gives a clone at the
-/// commit asked for. A child makes each clone, so, as for a process that
-/// allocated a clone and was killed in its `reuse_at`, the record's owner
-/// is dead: a live owner's record would still reserve the path. `wanted` gives the target for each run, called after
+/// Discarding the clone and allocating the path again gives a clone at the
+/// commit asked for. `wanted` gives the target for each run, called after
 /// the clone is allocated; `fetches` says the clone lacks it.
 fn kill_at_every_step_of_reuse_at(
     harness: &Harness,
@@ -298,9 +299,9 @@ fn kill_at_every_step_of_reuse_at(
             Err(CloneError::UnfinishedAllocation { path }) => {
                 assert_eq!(path, dest);
                 refused_from.get_or_insert(kill_at);
-                // What a caller does with a refused clone: remove it and
-                // allocate the path afresh, which replaces the record.
-                std::fs::remove_dir_all(&dest).unwrap();
+                // What a caller does with a refused clone: discard it and
+                // allocate the path afresh.
+                repo.discard(&dest).unwrap();
                 let again = repo.allocate(&dest, wanted).unwrap();
                 assert_eq!(again.head().unwrap(), *wanted);
                 let adopted = repo.adopt(&dest).expect("the new allocation is adoptable");

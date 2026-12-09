@@ -90,8 +90,9 @@ clone-pool status /tmp/mypool
 | `add <pool-dir> <name> <url> [--branch <b>]` | Create the mirror for a new repo in the pool, for `<b>` or the source's default branch. |
 | `ensure <pool-dir> <name> --branch <b>` | Resolve branch `<b>` to upstream's current tip and land it in the mirror. Prints the SHA. |
 | `acquire <pool-dir> <name> <dest> --commit <sha> [--session <id>]` | Allocate a clone at `<dest>`, checked out to `<sha>`. With `--session`, records durable ownership (canonicalized to an absolute path) so `sessions`/a `Stop` hook can find it later. |
-| `release <clone-dir> <pool-dir> <name> [--session <id>]` | Return a clone to the pool's recycled slots. Fails on dirty tracked files, and on a clone whose `acquire` was killed before it finished: delete that directory instead. With `--session`, clears the ownership record from `acquire --session` (must match). |
+| `release <clone-dir> <pool-dir> <name> [--session <id>]` | Return a clone to the pool's recycled slots. Fails on dirty tracked files, and on a clone whose `acquire` was killed before it finished: `abandon` that one instead. With `--session`, clears the ownership record from `acquire --session` (must match). |
 | `discard <clone-dir> <pool-dir> <name>` | Hard-reset and clean to throw away in-progress work. |
+| `abandon <clone-dir> <pool-dir> <name>` | Remove a clone and its allocation record, keeping nothing, so the path can be acquired again: for a clone that cannot be released (unfinished, broken, or its directory already deleted, which leaves the path reserved). A session's ownership record for it is pruned with the directory. |
 | `validate <clone-dir> <pool-dir> <name> --commit <sha>` | Check the clone is clean and contains `<sha>`. Exits 1 on problems. |
 | `status <pool-dir>` | Show each mirror's HEAD and recycled slot count. |
 | `clean <pool-dir> [<name>]` | Remove recycled slots for one repo or all repos. Mirrors are kept. |
@@ -151,10 +152,10 @@ Other surface highlights:
   commit (`Held`) or not (`NotHeld`), and returns an error when it cannot
   tell.
 - `RepoPool::resolve(refspec)`, `RepoPool::ensure_branch(branch)`,
-  `RepoPool::reclaim_orphans_in(scope)`, `RepoPool::clean()`.
-- `RepoPool::reclaim_orphans_in(scope)` recycles clones whose owning
-  process is dead **and** whose destination is under `scope`, matched
-  lexically; there is no unscoped variant (see
+  `RepoPool::reclaim_in(scope)`, `RepoPool::clean()`.
+- `RepoPool::reclaim_in(scope)` recycles every clone whose destination
+  is under `scope`, matched lexically, on the caller's word that nothing
+  there is in use; there is no unscoped variant (see
   [crash recovery](docs/design.md#records-adoption-and-crash-recovery)).
 - `RepoPool::retain_commits(clone, namespace, &shas)` /
   `RepoPool::drop_retained(namespace)` — preserve in-progress commits
@@ -217,8 +218,9 @@ Other surface highlights:
   `staged` and `modified`).
 
 Dropping an `AllocatedClone` without calling `release` leaves the
-allocation record on disk; a later `RepoPool::reclaim_orphans_in(scope)`
-covering its destination will sanitize the clone and recycle it.
+allocation record on disk, reserving the path; a later
+`RepoPool::reclaim_in(scope)` covering its destination will sanitize the
+clone and recycle it.
 Auto-release on Drop is intentionally not used because release can fail
 (anchor mismatch, dirty tracked files) and callers should not ignore
 those errors.
@@ -229,11 +231,13 @@ those errors.
 durable ownership entry (one JSON file per owner id under
 `$CLONE_POOL_STATE_DIR`, default `~/.clone-pool/sessions`), so a later
 process can ask `clone-pool sessions <id>` what that owner still holds.
-This is unrelated to `RepoPool::reclaim_orphans_in`'s process-PID-based
-crash recovery — an owner id doesn't correspond to one OS process. A
-record outlives an agent that is killed before releasing; list it with
-`clone-pool sessions <id>`, then `release` the clone, or delete its
-directory and the record is pruned on the next read.
+It is separate from the pool's allocation records: an owner id doesn't
+correspond to one OS process. A record outlives an agent that is killed
+before releasing; list it with `clone-pool sessions <id>`, then `release`
+the clone, or `abandon` it if it cannot be released. Deleting the
+directory instead prunes the session record on the next read, but leaves
+the allocation record, which keeps the path reserved until it is
+abandoned.
 
 `plugin/` bundles this into an agent plugin for Claude Code and Codex: a
 skill teaching the acquire/commit/release workflow, plus hooks that give

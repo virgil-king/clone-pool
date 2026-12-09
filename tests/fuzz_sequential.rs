@@ -17,6 +17,7 @@
 //! allocate with no free slot           -> recycled unchanged
 //!   (fresh / retain-repo materialization)
 //! release                              -> recycled += 1
+//! reclaim_in of a given-up clone       -> recycled += 1
 //! clean / clean_all                    -> recycled  = 0
 //! everything else                      -> recycled unchanged
 //! ```
@@ -79,7 +80,7 @@ fn model_loop(harness: &Harness, pool: &Pool, seed: u64, iters: usize) {
         if live.len() >= MAX_LIVE && op == 0 {
             op = 1;
         }
-        if live.is_empty() && matches!(op, 1..=5) {
+        if live.is_empty() && matches!(op, 1..=5 | 8) {
             op = 0;
         }
 
@@ -172,12 +173,28 @@ fn model_loop(harness: &Harness, pool: &Pool, seed: u64, iters: usize) {
                 free[repo_idx] = 0;
             }
             7 => {
-                let repo_idx = rng.below(REPO_NAMES.len());
-                let n = pool
-                    .repo(REPO_NAMES[repo_idx])
-                    .reclaim_orphans_in(&harness.work_dir)
-                    .expect("reclaim_orphans_in");
-                assert_eq!(n, 0, "no dead-PID orphans (single live process)");
+                // reclaim_in: give up one live clone (drop its handle, so
+                // nothing uses it) and reclaim its own path as the scope;
+                // with none live, the work dir holds no record at all.
+                if live.is_empty() {
+                    let repo_idx = rng.below(REPO_NAMES.len());
+                    let n = pool
+                        .repo(REPO_NAMES[repo_idx])
+                        .reclaim_in(&harness.work_dir)
+                        .expect("reclaim_in");
+                    assert_eq!(n, 0, "nothing allocated, nothing reclaimed");
+                } else {
+                    let l = live.swap_remove(rng.below(live.len()));
+                    let path = l.clone.path().to_path_buf();
+                    drop(l.clone);
+                    let n = pool
+                        .repo(REPO_NAMES[l.repo_idx])
+                        .reclaim_in(&path)
+                        .expect("reclaim_in");
+                    assert_eq!(n, 1, "exactly the given-up clone is reclaimed");
+                    assert!(!path.exists(), "reclaimed dest removed");
+                    free[l.repo_idx] += 1;
+                }
             }
             8 => {
                 // Read surface + Sha round-trips against a live clone.

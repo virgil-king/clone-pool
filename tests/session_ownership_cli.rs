@@ -1,6 +1,8 @@
 //! End-to-end CLI coverage for `acquire --session` / `release --session` /
 //! `sessions`, run against the built `clone-pool` binary.
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -193,4 +195,86 @@ fn relative_dest_is_recorded_as_absolute_and_survives_read_from_different_cwd() 
         Path::new(stored_dest).is_absolute(),
         "stored dest must be absolute despite a relative CLI argument, got: {stored_dest}"
     );
+}
+
+/// A clone whose directory is deleted without a release leaves its
+/// allocation record, which reserves the path: acquiring there again is
+/// refused until `abandon` gives it up. The session's ownership record went
+/// with the directory.
+#[test]
+fn abandon_frees_the_path_of_a_deleted_clone() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    let sha = init_source_repo(&src);
+    let pool = tmp.path().join("pool");
+    let state = tmp.path().join("state");
+    let dest = tmp.path().join("dest");
+    let ok = |out: std::process::Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    // The test deletes the clone `acquire` made, which background
+    // maintenance it started could still be writing to.
+    let acquire = |session: &str| {
+        common::without_auto_maintenance(&mut Command::new(env!("CARGO_BIN_EXE_clone-pool")))
+            .args([
+                "acquire",
+                pool.to_str().unwrap(),
+                "myrepo",
+                dest.to_str().unwrap(),
+                "--commit",
+                &sha,
+                "--session",
+                session,
+            ])
+            .current_dir(tmp.path())
+            .env("CLONE_POOL_STATE_DIR", &state)
+            .output()
+            .unwrap()
+    };
+
+    ok(cli(
+        &state,
+        tmp.path(),
+        &[
+            "add",
+            pool.to_str().unwrap(),
+            "myrepo",
+            src.to_str().unwrap(),
+        ],
+    ));
+    ok(acquire("sess3"));
+    std::fs::remove_dir_all(&dest).unwrap();
+
+    let out = acquire("sess3");
+    assert!(
+        !out.status.success(),
+        "the deleted clone's path stays reserved"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("clone-pool abandon"),
+        "points at a way out: {stderr}"
+    );
+
+    ok(cli(
+        &state,
+        tmp.path(),
+        &[
+            "abandon",
+            dest.to_str().unwrap(),
+            pool.to_str().unwrap(),
+            "myrepo",
+        ],
+    ));
+    let out = ok(cli(&state, tmp.path(), &["sessions", "sess3", "--json"]));
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "[]");
+
+    ok(acquire("sess3"));
+    assert!(dest.join(".git").exists());
 }

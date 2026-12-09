@@ -1,17 +1,7 @@
-//! Deterministic coverage for `RepoPool::reclaim_orphans_in` — the one
-//! public API the in-process fuzz tests can only call as a no-op, because
-//! every clone they allocate is owned by a *live* PID (the test process).
-//!
-//! To exercise the reclaim *effect* we need a genuinely dead owner. We
-//! drive the `clone-pool` CLI binary to `acquire` a clone and exit: the
-//! allocation record it leaves behind names the now-dead child PID, which
-//! is exactly the orphan `reclaim_orphans_in` is designed to recover. This
+//! Deterministic coverage for `RepoPool::reclaim_in` on clones a process
+//! abandoned: the `clone-pool` CLI binary `acquire`s a clone and exits, as
+//! a crashed or finished caller leaves one, and the sweep recovers it. This
 //! also exercises the `acquire` CLI path end to end.
-//!
-//! (Tiny inherent caveat: the OS could in principle recycle the child's
-//! PID onto a live process before we sweep, which would make the orphan
-//! look alive. We sweep immediately after the child exits, so the window
-//! is negligible.)
 
 mod common;
 
@@ -20,7 +10,7 @@ use std::process::Command;
 use common::{git, Harness, REPO_NAMES};
 
 #[test]
-fn reclaim_orphans_recovers_dead_pid_clone_and_respects_scope() {
+fn reclaim_recovers_an_abandoned_clone_and_respects_scope() {
     let harness = Harness::setup(1);
     let pool = harness.pool();
     let repo_name = REPO_NAMES[0];
@@ -56,17 +46,17 @@ fn reclaim_orphans_recovers_dead_pid_clone_and_respects_scope() {
     let out_of_scope = harness.work_dir.join("unrelated-subtree");
     std::fs::create_dir_all(&out_of_scope).unwrap();
     assert_eq!(
-        repo.reclaim_orphans_in(&out_of_scope).unwrap(),
+        repo.reclaim_in(&out_of_scope).unwrap(),
         0,
-        "out-of-scope orphan must not be reclaimed"
+        "an out-of-scope clone must not be reclaimed"
     );
     assert!(dest.exists(), "out-of-scope sweep left the clone in place");
 
-    // In scope: the dead-PID orphan is reclaimed into a recycled slot.
+    // In scope: the abandoned clone is reclaimed into a recycled slot.
     assert_eq!(
-        repo.reclaim_orphans_in(&harness.work_dir).unwrap(),
+        repo.reclaim_in(&harness.work_dir).unwrap(),
         1,
-        "dead-PID orphan under scope is reclaimed"
+        "the clone under scope is reclaimed"
     );
     assert!(!dest.exists(), "reclaimed clone moved out of its dest");
     assert_eq!(
@@ -76,13 +66,13 @@ fn reclaim_orphans_recovers_dead_pid_clone_and_respects_scope() {
     );
 
     // Idempotent: nothing left to reclaim.
-    assert_eq!(repo.reclaim_orphans_in(&harness.work_dir).unwrap(), 0);
+    assert_eq!(repo.reclaim_in(&harness.work_dir).unwrap(), 0);
 }
 
-/// `reclaim_orphans_in` must *sanitize* a clone before recycling it — the
-/// orphaned process may have died mid-edit, leaving a dirty worktree. The
-/// recycled slot must come back clean (reset + `clean -fdx`) so the next
-/// `allocate` gets a pristine clone.
+/// `reclaim_in` must *sanitize* a clone before recycling it — the
+/// process that abandoned it may have died mid-edit, leaving a dirty
+/// worktree. The recycled slot must come back clean (reset + `clean -fd`,
+/// which keeps ignored files) so the next `allocate` gets a pristine clone.
 #[test]
 fn reclaim_sanitizes_a_dirty_orphan() {
     let harness = Harness::setup(2);
@@ -113,8 +103,8 @@ fn reclaim_sanitizes_a_dirty_orphan() {
         "orphan worktree is dirty before reclaim"
     );
 
-    // Reclaim the dead-PID, dirty orphan.
-    assert_eq!(repo.reclaim_orphans_in(&harness.work_dir).unwrap(), 1);
+    // Reclaim the dirty, abandoned clone.
+    assert_eq!(repo.reclaim_in(&harness.work_dir).unwrap(), 1);
     assert!(!dest.exists());
     assert_eq!(repo.recycled_slot_count().unwrap(), 1);
 

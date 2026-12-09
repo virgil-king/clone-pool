@@ -238,14 +238,16 @@ checked out at `commit`. Allocation has two phases:
    Reserving `dest` refuses it, touching nothing, if anything exists
    there — a directory, empty or not and including a live clone, a file or
    a symlink — with `CloneError::DestinationExists`, or, where nothing is
-   there, if a live process's allocation record names it, with
+   there, if an allocation record names it, with
    `CloneError::DestinationAllocated`. That record's clone was removed
    without a release: an allocation or `reuse_at` may still be running on
-   the path, or the owner may still hold a handle, and either would run
-   git in a new clone there (or, while it is still the empty reserved
-   directory, in whatever repository encloses it). `RepoPool::discard`
-   gives such a path up. A dead owner's record for a path where nothing
-   exists is replaced. Otherwise reserving creates `dest` as an
+   the path, or a process that allocated or adopted the clone may still
+   hold a handle, and either would run git in a new clone there (or, while
+   it is still the empty reserved directory, in whatever repository
+   encloses it). The pool cannot tell which (see
+   [Records](#records-adoption-and-crash-recovery)), so allocation never
+   replaces a record; `RepoPool::discard` gives such a path up. Otherwise
+   reserving creates `dest` as an
    empty directory, and its missing parents. Creating it is the existence
    check, so no other process can slip something in between. From then on
    `dest` and its record belong to this allocation, and its failure
@@ -330,8 +332,8 @@ allocation that writes the anchor. The lock is held for as long as
 ### Records, adoption and crash recovery
 
 The allocation record is written before a clone is materialized, naming
-its destination, the owning process and the commit asked for. It also
-says whether the clone is **finished**: it is written unfinished, and
+its destination, the process that allocated it and the commit asked for.
+It also says whether the clone is **finished**: it is written unfinished, and
 marked finished only after the clone is at its commit, as the last step
 of an allocation. `reuse_at` marks it unfinished again before it moves
 `HEAD`, and finished after. A process killed at any point in between
@@ -340,7 +342,19 @@ hold the commit it was asked for while `HEAD` is elsewhere: a fresh
 clone killed right after `git clone`, for one, sits at the mirror's
 `HEAD`. A record written before the flag existed reads as finished.
 
-The record makes three things possible:
+The record says that a path is the pool's clone, not who is using it.
+The process it names is there for diagnostics; nothing asks whether it is
+alive. A clone routinely outlives that process: `adopt` exists to carry a
+clone from one process to another, a caller may drop its handle and adopt
+the path again after a restart, and `clone-pool acquire` exits as soon as
+the clone is made. Only the caller knows whether a clone is still in use,
+so the pool frees a path only when a caller says so: by releasing or
+discarding the clone, or by reclaiming a subtree it vouches for. Nor does
+the record give one holder exclusive use: two handles to one clone, in one
+process or two, can both run git in it, and keeping them apart is the
+caller's job.
+
+The record makes these things possible:
 
 - **`RepoPool::adopt(path)`** rebuilds a handle for a clone allocated
   earlier, for callers that persisted only the path. It refuses a path
@@ -349,20 +363,28 @@ The record makes three things possible:
   clone with `CloneError::UnfinishedAllocation`. A caller that gets that
   error discards the clone and allocates the path again. Paths are normalized lexically, so relative and
   absolute spellings match; symlinks are not resolved.
-- **`RepoPool::reclaim_orphans_in(scope)`** recovers clones whose owning
-  process is dead and whose destination lies under `scope`: a finished,
-  valid clone is cleaned and recycled; an unfinished or half-formed one
-  is removed; and a record whose clone is gone is dropped. There is
-  deliberately no unscoped variant: a workflow can outlive the process
-  that started it, so process liveness is only a safe signal for a
-  subtree the caller knows is dead.
+- **`RepoPool::reclaim_in(scope)`** recovers every clone whose
+  destination lies under `scope`, on the caller's word that nothing there
+  is in use: a finished, valid clone is cleaned and recycled; an
+  unfinished or half-formed one is removed; and a record whose clone is
+  gone is dropped. A caller gives each workflow or session its own
+  directory and reclaims it once that workflow is done, or after a crash
+  it knows ended it. There is deliberately no unscoped variant, so every
+  caller names the subtree it vouches for. Reclaiming a scope where an
+  allocation or `reuse_at` is still running breaks that promise, and
+  nothing is guaranteed: the operation may fail, may leave a clone with
+  no record (which only removing the directory frees), or, once the path
+  is allocated again, may run git in the new clone or in the repository
+  enclosing its still-empty directory. A finished record whose directory
+  has no `.git` of its own is removed, not cleaned, so git never runs in
+  an enclosing repository.
 - **`RepoPool::discard(path)`** throws away a clone that cannot be
   released (unfinished, too broken for git, or already removed): under
   the pool lock it removes whatever is at the path, then the record, so
   the path can be allocated again at once. Removing only the directory
-  would leave a record that reserves the path while its owner lives. It
-  refuses a path the pool holds no record for, and keeps nothing: no
-  slot, no check for uncommitted work.
+  would leave a record that still reserves the path. It refuses a path
+  the pool holds no record for, and keeps nothing: no slot, no check for
+  uncommitted work. The CLI's `abandon` runs it.
 - **A failed allocation** puts a recycled slot back into `clones/`, or
   removes a fresh clone's partial destination, and drops its record. The
   record carries a token naming the allocation that wrote it, and that
@@ -495,7 +517,7 @@ with two file locks where it must.
   commands.
 - **The pool lock** (`lock`) serializes moving clone directories in and
   out of `clones/`, which no git transaction can express: allocation's
-  claim, release, `clean`, orphan reclamation, putting a slot back after
+  claim, release, `clean`, reclamation, putting a slot back after
   a failed allocation, `reuse_at`'s anchor check, and the first build of
   the mirror.
 - **The retain lock** (`retained.lock`) serializes the ref writes of
@@ -544,9 +566,8 @@ Every fallible public call returns `CloneError`, which has these variants:
 - `DestinationExists` — `allocate` was given a path where something
   already exists (see [Allocating](#allocating)). Terminal.
 - `DestinationAllocated` — `allocate` was given a path where nothing
-  exists but which a live process's allocation record reserves.
-  Retryable: the path frees up when a running allocation there fails,
-  when the owner discards it, or when the owner exits.
+  exists but which an allocation record still reserves. Terminal until a
+  caller that knows nothing uses the path discards or reclaims it.
 - `Other` — everything else. Not known to be terminal;
   `CloneError::is_retryable` reports `true`, which means a retry is not
   ruled out, not that it will succeed.

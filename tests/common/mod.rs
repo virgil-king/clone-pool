@@ -1,5 +1,5 @@
 //! Shared fixtures and utilities for the randomized fuzz/stress tests
-//! (`fuzz_concurrent`, `fuzz_sequential`, `fuzz_reclaim_orphans`).
+//! (`fuzz_concurrent`, `fuzz_sequential`, `fuzz_reclaim`).
 //!
 //! Everything here is deterministic given a seed: the PRNG is a pure
 //! function of its seed, and the fixture is built with fixed content.
@@ -286,4 +286,19 @@ impl Harness {
     pub fn fork_str(&self) -> &str {
         self.fork.to_str().unwrap()
     }
+}
+
+/// Run `cmd`'s git commands with `maintenance.auto=false`, appended to any
+/// config the environment already passes this way (`.cargo/config.toml`
+/// does). Git's automatic maintenance detaches and keeps writing inside a
+/// clone after the command that started it exits, so a test that removes a
+/// clone a child process just made could race it.
+pub fn without_auto_maintenance(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    let n: usize = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    cmd.env("GIT_CONFIG_COUNT", (n + 1).to_string())
+        .env(format!("GIT_CONFIG_KEY_{n}"), "maintenance.auto")
+        .env(format!("GIT_CONFIG_VALUE_{n}"), "false")
 }

@@ -35,7 +35,7 @@
 //!          adopt(op), retain_commits(op), drop_retained(teardown),
 //!          stage_retained_commit(op), retain_has_commit(op),
 //!          preflight_push_retained(op), push_retained_to_upstream(op),
-//!          push_retained_branch_to_remote(op), reclaim_orphans_in(op),
+//!          push_retained_branch_to_remote(op), reclaim_in(op),
 //!          clean(op), recycled_slot_count(op+ver)}
 //!   AllocatedClone::{path(op), has_uncommitted_changes(op), is_clean(op),
 //!          discard_changes(op), has_commit(op+ver), reset_to(op),
@@ -400,12 +400,27 @@ fn worker(worker_id: usize, seed: u64, iters: usize, shared: Arc<Shared>) {
                 let _ = repo.recycled_slot_count().unwrap();
             }
             8 => {
-                // reclaim_orphans_in: every allocation in this process is
-                // owned by a live PID, so nothing is reclaimable.
-                let n = repo
-                    .reclaim_orphans_in(&shared.work_dir)
-                    .unwrap_or_else(|e| panic!("reclaim_orphans_in failed: {}", classify(&e)));
-                assert_eq!(n, 0, "no dead-PID orphans while this process is alive");
+                // reclaim_in: give up one held clone (drop its handle, so
+                // nothing uses it) and reclaim its own path as the scope,
+                // while other workers allocate and release around it. With
+                // none held, a scope no worker allocates in holds nothing.
+                if let Some(i) = (!held.is_empty()).then(|| rng.below(held.len())) {
+                    let h = held.swap_remove(i);
+                    let path = h.clone.path().to_path_buf();
+                    drop(h.clone);
+                    let n = pool
+                        .repo(REPO_NAMES[h.repo_idx])
+                        .reclaim_in(&path)
+                        .unwrap_or_else(|e| panic!("reclaim_in failed: {}", classify(&e)));
+                    assert_eq!(n, 1, "exactly the given-up clone is reclaimed");
+                    assert!(!path.exists(), "reclaimed dest path is gone");
+                } else {
+                    let unused = shared.work_dir.join(format!("unused-{worker_id}"));
+                    let n = repo
+                        .reclaim_in(&unused)
+                        .unwrap_or_else(|e| panic!("reclaim_in failed: {}", classify(&e)));
+                    assert_eq!(n, 0, "no clone allocated under an unused scope");
+                }
             }
             9 => {
                 // ensure_branch on an already-present branch: no fetch,

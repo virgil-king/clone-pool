@@ -78,13 +78,21 @@ clone-pool release <dest> <pool-dir> <name> --session '<owner-id>'
 
 `discard` hard-resets and cleans `<dest>` so `release` will then succeed.
 
+If `release` still fails — the clone's `acquire` never finished, it is broken, or its directory was deleted — give it up entirely instead:
+
+```bash
+clone-pool abandon <dest> <pool-dir> <name>
+```
+
+`abandon` removes whatever is at `<dest>`, keeping nothing, and frees the path so it can be acquired again; your ownership record for it goes with the directory. Deleting the directory yourself also drops the ownership record, but leaves the path reserved until you `abandon` it.
+
 ## Multiple clones
 
 One agent may acquire from several pools/repos — each call with the same `--session '<owner-id>'` is tracked independently, and all of them must be released before you can finish.
 
 ## If a hook blocks you from finishing
 
-The plugin's `Stop` hook fires whenever a main agent is about to yield control back to the user (the end of every turn, not only when the whole session ends); its `SubagentStop` hook fires whenever a subagent is about to return its result. Either lists every clone *you* still own, identified by `<dest>` (and its `<pool-dir>`/`<name>`), along with the exact release command for your owner id. For each one listed: commit or discard as above, then release it. This is enforcement, not a suggestion — you cannot finish with an outstanding clone, and a blocked finish repeats the same message until every listed clone is released. If a listed `<dest>` was deleted by other means, run `clone-pool sessions '<owner-id>'` — outstanding records pointing at a missing absolute `<dest>` are pruned automatically the next time they're read.
+The plugin's `Stop` hook fires whenever a main agent is about to yield control back to the user (the end of every turn, not only when the whole session ends); its `SubagentStop` hook fires whenever a subagent is about to return its result. Either lists every clone *you* still own, identified by `<dest>` (and its `<pool-dir>`/`<name>`), along with the exact release command for your owner id. For each one listed: commit or discard as above, then release it. This is enforcement, not a suggestion — you cannot finish with an outstanding clone, and a blocked finish repeats the same message until every listed clone is released. If a listed clone cannot be released, `abandon` it as above. If a listed `<dest>` was deleted by other means, run `clone-pool abandon <dest> <pool-dir> <name>` to free the path; outstanding records pointing at a missing absolute `<dest>` are pruned automatically the next time they're read.
 
 ## Checking what you own
 
