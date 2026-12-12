@@ -266,7 +266,7 @@ commit the pool fetched by sha that no ref reaches. See
 [Retention](docs/design.md#retention) and
 [Garbage collection](docs/design.md#garbage-collection).
 
-See `src/lib.rs` for the full API and tests.
+See [src/README.md](src/README.md) for the API, internal modules and tests.
 
 ## License
 

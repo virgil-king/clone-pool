@@ -1,0 +1,13 @@
+# Library and CLI
+
+[lib.rs](lib.rs) owns the public handles, their wire formats, errors and
+session API. Its unit tests exercise the private helpers together.
+[main.rs](main.rs) implements the CLI. The [integration tests](../tests)
+exercise external callers, concurrent operations and process interruption.
+
+## Internal boundaries
+
+- [git.rs](git.rs) runs and observes Git commands and parses probes.
+  [git_env.rs](git_env.rs) isolates them from inherited repository settings.
+- [lock.rs](lock.rs) owns file locks. Callers choose guard lifetimes and
+  follow the [lock order](../docs/design.md#concurrency).
