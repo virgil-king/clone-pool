@@ -20,3 +20,6 @@ exercise external callers, concurrent operations and process interruption.
   applies ref transactions.
 - [ownership.rs](ownership.rs) verifies records and directory identity for
   [adoption and recovery](../docs/design.md#records-adoption-and-crash-recovery).
+- [allocation.rs](allocation.rs) claims destinations and materializes the
+  [pinned commit](../docs/design.md#allocating). [recycling.rs](recycling.rs)
+  handles slot selection, cleanup, release and in-place reuse.
