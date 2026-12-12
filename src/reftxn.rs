@@ -115,11 +115,10 @@ pub(crate) fn delete_refs(dir: &Path, refnames: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     fn bare(dir: &std::path::Path) -> std::path::PathBuf {
         let repo = dir.join("r.git");
-        Command::new("git")
+        git_command()
             .args(["init", "-q", "--bare"])
             .arg(&repo)
             .output()
@@ -128,7 +127,7 @@ mod tests {
     }
 
     fn blob(repo: &std::path::Path, content: &str) -> String {
-        let out = Command::new("git")
+        let out = git_command()
             .args(["hash-object", "-w", "--stdin"])
             .current_dir(repo)
             .stdin(std::process::Stdio::piped())
@@ -179,7 +178,7 @@ mod tests {
         );
 
         std::fs::remove_file(repo.join("refs/t/y.lock")).unwrap();
-        let out = Command::new("git")
+        let out = git_command()
             .args(["rev-parse", "--verify", "--quiet", "refs/t/y"])
             .current_dir(&repo)
             .output()
@@ -208,7 +207,7 @@ mod tests {
 
         std::fs::remove_file(repo.join("refs/t/two.lock")).unwrap();
         for r in ["refs/t/one", "refs/t/two"] {
-            let out = Command::new("git")
+            let out = git_command()
                 .args(["rev-parse", "--verify", "--quiet", r])
                 .current_dir(&repo)
                 .output()
@@ -225,7 +224,7 @@ mod tests {
         set_ref(&repo, "refs/t/one", &a).unwrap();
         set_ref(&repo, "refs/t/two", &a).unwrap();
         delete_refs(&repo, &["refs/t/one".to_string(), "refs/t/two".to_string()]).unwrap();
-        let out = Command::new("git")
+        let out = git_command()
             .args(["for-each-ref", "--format=%(refname)", "refs/t/"])
             .current_dir(&repo)
             .output()

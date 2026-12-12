@@ -11,10 +11,13 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use clone_pool::{Pool, Sha};
 use tempfile::TempDir;
+
+// Share the pool's repository isolation without exposing a public test API.
+#[path = "../../src/git_env.rs"]
+mod git_env;
 
 /// Deterministic, seedable PRNG (SplitMix64).
 ///
@@ -104,7 +107,7 @@ pub fn env_seed(default: u64) -> u64 {
 
 /// Run a git command in `dir`, asserting success, returning trimmed stdout.
 pub fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = git_env::git_command()
         .args(args)
         .current_dir(dir)
         .output()

@@ -62,6 +62,8 @@ or `retained.git/` — clone-pool's legacy two-repo layout — is refused by
 `RepoPool::init`, with an error telling the operator to delete it and
 initialize again.
 
+### Git environment
+
 Git gives environment variables such as `GIT_DIR` and `GIT_WORK_TREE`
 precedence over the working directory. A hook can export both, so even a
 reset run inside an allocated clone could target the hook's checkout.

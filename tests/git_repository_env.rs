@@ -74,6 +74,7 @@ fn check_discard(set_env: impl FnOnce(&mut Command, &Path)) {
     assert_eq!(fs::read_to_string(other.join("untracked")).unwrap(), "keep");
     assert_eq!(fs::read(other.join(".git/index")).unwrap(), index);
     assert_eq!(git(&other, &["show-ref", "--head"]), refs);
+    git(&dest, &["diff", "--cached", "--quiet"]);
     assert!(clone.is_clean().unwrap());
     assert_eq!(fs::read_to_string(dest.join("tracked")).unwrap(), "base");
 }
@@ -111,4 +112,63 @@ fn ensure_fetches_and_records_the_branch_in_the_mirror() {
     );
     fs::rename(&source, tmp.path().join("offline")).unwrap();
     assert_eq!(repo.resolve("topic").unwrap().as_str(), tip);
+}
+
+#[test]
+fn fixture_setup_ignores_hook_repository() {
+    let tmp = tempdir().unwrap();
+    let caller = tmp.path().join("caller");
+    init(&caller);
+    let index = fs::read(caller.join(".git/index")).unwrap();
+    let refs = git(&caller, &["show-ref", "--head"]);
+
+    // Run the whole fixture under a hook environment without changing
+    // process-wide variables while other tests are running.
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "discard_only_cleans_the_allocation"])
+        .env("GIT_DIR", caller.join(".git"))
+        .env("GIT_WORK_TREE", &caller)
+        .env("GIT_INDEX_FILE", caller.join(".git/index"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(caller.join(".git/index")).unwrap(), index);
+    assert_eq!(git(&caller, &["show-ref", "--head"]), refs);
+}
+
+#[test]
+fn cli_preserves_command_config_for_url_rewrites() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let sha = init(&source);
+    // Append to the existing slots so Cargo's hooksPath stays in force.
+    let n: usize = std::env::var("GIT_CONFIG_COUNT").map_or(0, |count| count.parse().unwrap());
+    for scheme in ["via-count", "via-params"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_clone-pool"))
+            .arg("add")
+            .arg(tmp.path().join("pool"))
+            .arg(scheme)
+            .arg(format!("{scheme}://{}", source.display()))
+            .args(["--branch", "main"])
+            .env("GIT_CONFIG_COUNT", (n + 1).to_string())
+            .env(format!("GIT_CONFIG_KEY_{n}"), "url.file://.insteadOf")
+            .env(format!("GIT_CONFIG_VALUE_{n}"), "via-count://")
+            .env(
+                "GIT_CONFIG_PARAMETERS",
+                "'url.file://.insteadOf=via-params://'",
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{scheme}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), sha);
+    }
 }

@@ -81,6 +81,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+mod git_env;
+use git_env::git_command;
+
 // Ref-path construction for retention namespaces (`refs/retained/...`).
 mod refname;
 
@@ -291,36 +294,6 @@ impl Drop for PoolLock {
         // SAFETY: `self.file` owns the fd for the call's duration.
         unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
-}
-
-/// Start every Git command here, before applying operation-specific
-/// settings such as the object directories for a quarantined fetch.
-fn git_command() -> Command {
-    let mut cmd = Command::new("git");
-    // Follow `git rev-parse --local-env-vars`, keeping GIT_CONFIG_COUNT
-    // and GIT_CONFIG_PARAMETERS for intentional command-line config
-    // (including Cargo's hook isolation). Also drop namespace and
-    // receive-pack quarantine state, which can affect ref transactions.
-    for key in [
-        "GIT_DIR",
-        "GIT_COMMON_DIR",
-        "GIT_WORK_TREE",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_PREFIX",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_SHALLOW_FILE",
-        "GIT_GRAFT_FILE",
-        "GIT_NO_REPLACE_OBJECTS",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_CONFIG",
-        "GIT_NAMESPACE",
-        "GIT_QUARANTINE_PATH",
-    ] {
-        cmd.env_remove(key);
-    }
-    cmd
 }
 
 /// True iff a git working tree has zero modifications (tracked or untracked).
@@ -7048,39 +7021,39 @@ mod tests {
         let source = dir.join("source.git");
         let work = dir.join("source-work");
 
-        Command::new("git")
+        git_command()
             .args(["init", "--bare"])
             .arg(&source)
             .output()
             .unwrap();
-        Command::new("git")
+        git_command()
             .args(["clone"])
             .arg(&source)
             .arg(&work)
             .output()
             .unwrap();
-        Command::new("git")
+        git_command()
             .args(["config", "user.email", "test@test.com"])
             .current_dir(&work)
             .output()
             .unwrap();
-        Command::new("git")
+        git_command()
             .args(["config", "user.name", "Test"])
             .current_dir(&work)
             .output()
             .unwrap();
         fs::write(work.join("README.md"), "# Test\n").unwrap();
-        Command::new("git")
+        git_command()
             .args(["add", "."])
             .current_dir(&work)
             .output()
             .unwrap();
-        Command::new("git")
+        git_command()
             .args(["commit", "-m", "initial"])
             .current_dir(&work)
             .output()
             .unwrap();
-        Command::new("git")
+        git_command()
             .args(["push"])
             .current_dir(&work)
             .output()
@@ -7376,7 +7349,7 @@ mod tests {
         // against.
         let mirror = source_repo(&rd);
         let dest = tmp.path().join("reuse");
-        let clone_out = Command::new("git")
+        let clone_out = git_command()
             .args(["clone", &format!("file://{}", mirror.display())])
             .arg(&dest)
             .output()
@@ -7583,7 +7556,7 @@ mod tests {
         // Build an external repo that diverges from the template, then
         // fetch its branch into the clone via the clone-pool API.
         let external = tmp.path().join("external");
-        Command::new("git")
+        git_command()
             .args(["clone"])
             .arg(&source)
             .arg(&external)
@@ -8151,7 +8124,7 @@ mod tests {
     /// `path` (no initial commit, no refs) and return the URL string
     /// suitable to hand to git as a remote.
     fn make_empty_bare(path: &Path) -> String {
-        Command::new("git")
+        git_command()
             .args(["init", "--bare"])
             .arg(path)
             .output()
@@ -8162,7 +8135,7 @@ mod tests {
     /// Helper: `git show-ref <ref>` on a bare repo, returns the SHA or
     /// `None` if the ref doesn't exist.
     fn show_ref(bare: &Path, refname: &str) -> Option<String> {
-        let out = Command::new("git")
+        let out = git_command()
             .args(["show-ref", "--verify", refname])
             .current_dir(bare)
             .output()
@@ -9033,7 +9006,7 @@ mod tests {
             retain_repo.exists(),
             "retain repo must be created exactly once"
         );
-        let fsck = Command::new("git")
+        let fsck = git_command()
             .args(["fsck", "--full"])
             .current_dir(&retain_repo)
             .output()
@@ -9214,12 +9187,12 @@ mod tests {
         let wip_clone = tmp.path().join("wip-clone");
         clone_local(&template, &wip_clone).unwrap();
         // Configure git user for the commit
-        Command::new("git")
+        git_command()
             .args(["config", "user.email", "test@test.com"])
             .current_dir(&wip_clone)
             .output()
             .unwrap();
-        Command::new("git")
+        git_command()
             .args(["config", "user.name", "Test"])
             .current_dir(&wip_clone)
             .output()
@@ -9283,12 +9256,12 @@ mod tests {
         // appear in the destination clone.
         let wip_clone = tmp.path().join("wip-clone");
         clone_local(&template, &wip_clone).unwrap();
-        Command::new("git")
+        git_command()
             .args(["config", "user.email", "test@test.com"])
             .current_dir(&wip_clone)
             .output()
             .unwrap();
-        Command::new("git")
+        git_command()
             .args(["config", "user.name", "Test"])
             .current_dir(&wip_clone)
             .output()
@@ -9338,7 +9311,7 @@ mod tests {
         // Specifically: the other namespace's ref must not have leaked
         // in even though both refs live in the retain repo.
         let other_ref = refname::wip_ref("pr-b", wip_b.as_str()).unwrap();
-        let check = Command::new("git")
+        let check = git_command()
             .args(["rev-parse", "--verify", &other_ref])
             .current_dir(&dest)
             .output()
@@ -9433,7 +9406,7 @@ mod tests {
 
         // pr-1's ref is gone.
         let ref_name = refname::wip_ref("pr-1", sha.as_str()).unwrap();
-        let check = Command::new("git")
+        let check = git_command()
             .args(["rev-parse", "--verify", &ref_name])
             .current_dir(&retain_repo)
             .output()
@@ -9449,7 +9422,7 @@ mod tests {
         // SHA is no longer anchored; the retain repo may still have objects
         // but the ref is gone.
         let ref_name2 = refname::wip_ref("pr-2", sha.as_str()).unwrap();
-        let check2 = Command::new("git")
+        let check2 = git_command()
             .args(["rev-parse", "--verify", &ref_name2])
             .current_dir(&retain_repo)
             .output()
@@ -9527,7 +9500,7 @@ mod tests {
         clone_local(&source, &clone).unwrap();
 
         fs::write(clone.join("dirty.txt"), "dirty").unwrap();
-        Command::new("git")
+        git_command()
             .args(["add", "dirty.txt"])
             .current_dir(&clone)
             .output()
@@ -10744,7 +10717,7 @@ mod tests {
         // point of this test is that `reclaim_in` does.
         std::fs::write(dest.join("README.md"), "modified").unwrap();
         std::fs::write(dest.join("scratch.bin"), "junk").unwrap();
-        Command::new("git")
+        git_command()
             .args(["add", "README.md"])
             .current_dir(&dest)
             .output()
@@ -11859,7 +11832,7 @@ mod import_tests {
         let empty = tmp.path().join("empty-objects");
         std::fs::create_dir_all(&empty).unwrap();
 
-        let seen = Command::new("git")
+        let seen = git_command()
             .args(["cat-file", "-e", &sha])
             .current_dir(&repo)
             .env("GIT_OBJECT_DIRECTORY", &empty)
