@@ -274,11 +274,11 @@ Concurrent allocations serialize only on the claim; their resolution,
 fetches and checkouts run in parallel. Once a slot is renamed into `dest`,
 no other allocator can see it.
 
-Release removes untracked files but keeps ignored ones, so a recycled
+Recycling removes untracked files but keeps ignored ones, so a recycled
 clone keeps its ignored build output, and with it the build cache, from
-one allocation to the next. It also keeps whatever else lives in the
-clone's own repository: local branches, unretained commits, stashes and
-config from the previous user. `AllocatedClone::resolve` checks the
+one allocation to the next. It also keeps local branches,
+unretained commits, stashes and config from the previous user.
+`AllocatedClone::resolve` checks the
 clone's own refs first, so it can find a previous user's branch.
 
 `AllocatedClone::reuse_at(commit)` moves a live clone to another commit in
@@ -334,6 +334,9 @@ one pool-lock hold, it:
    retained refs never reach the next;
 5. renames the clone into the next free slot;
 6. removes the allocation record.
+
+If reset, clean or ref removal fails, release returns an error and leaves
+the allocation at its destination. Some cleanup may already have run.
 
 The anchor check is under the lock so it cannot race the first
 allocation that writes the anchor. The lock is held for as long as
@@ -409,9 +412,12 @@ The record makes these things possible:
   the scope explicitly selects its target. A missing scope can still match
   vanished clones. The caller must ensure the entire selected subtree is
   idle, including allocations and `reuse_at` operations.
-  Reclaim cleans and recycles finished clones, removes verified unfinished
-  directories and those missing `.git`, and drops records for missing
-  clones. A redirected Git worktree or ambiguous identity stops the pass
+  Reclaim discards tracked edits and applies the same reset, clean and
+  clone-local ref removal as [release](#releasing). If any step fails,
+  reclaim removes the clone without creating a slot. The mirror's retained
+  refs and merge ledger are unchanged. Reclaim also removes verified
+  unfinished directories and those missing `.git`, and drops records for
+  missing clones. A redirected Git worktree or ambiguous identity stops the pass
   with the affected record intact. Earlier records may have been processed.
 - **`RepoPool::discard(path)`** throws away a clone that cannot be
   released (unfinished, too broken for git, or already removed): under
@@ -461,7 +467,8 @@ sha later.
   commit retained under a namespace, nested namespaces included, into a live
   clone with its retained ref, so whoever works there can read any of them
   by sha. Calling it again follows the namespace: new commits arrive and
-  dropped refs go. Release and `reuse_at` strip these refs with the others.
+  dropped refs go. Release, scoped reclaim and `reuse_at` strip these
+  refs with the others.
 - **`RepoPool::retain_has_commit`** and
   **`RepoPool::retain_reachable_in_namespace`** are read-only checks:
   whether the mirror holds an object, and whether a given namespace
@@ -547,8 +554,8 @@ with two file locks where it must.
   are written unconditionally, which is safe because each is named by the
   sha it points at, so every writer writes the same value. A namespace's
   refs are deleted in one all-or-nothing transaction. These go through
-  `git update-ref --stdin` (`reftxn`). The mirror's first build, a
-  release's strip of a clone's retained refs, and checkouts use plain git
+  `git update-ref --stdin` (`reftxn`). The mirror's first build, removal
+  of clone-local retained refs, and checkouts use plain git
   commands.
 - **The pool lock** (`lock`) serializes moving clone directories in and
   out of `clones/`, which no git transaction can express: allocation's

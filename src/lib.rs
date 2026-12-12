@@ -2819,7 +2819,7 @@ fn parse_ls_remote_line(line: &str) -> Option<(String, String)> {
 /// namespace that only shares a name prefix (`proj2` beside `proj`) is never
 /// matched. The fetch writes no `FETCH_HEAD`, does not recurse into
 /// submodules, and lands objects in the clone only — the mirror is read,
-/// never written. The refs live under `refs/retained/**`, which [`release_locked`]
+/// never written. The refs live under `refs/retained/**`, which [`sanitize_clone`]
 /// and [`reuse_at`] strip, so they never reach the clone's next user or
 /// outlive the commit it is moved off. It takes no lock: a retain or drop
 /// running at the same moment may be only partly visible, and the next call
@@ -3553,7 +3553,7 @@ fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
 
 /// Delete every `refs/retained/**` ref from a clone's local refs.
 ///
-/// Called from [`release_locked`] before a clone is renamed into a recycled slot,
+/// Called before recycling a clone or reusing it in place,
 /// so retained refs from one job never leak into the next allocator that
 /// claims the slot. The mirror is the authoritative store for retained
 /// commits — clones should never carry `refs/retained/**` of their own
@@ -3562,8 +3562,7 @@ fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
 /// Listing uses `for-each-ref --format=%(refname) refs/retained` and each
 /// match is deleted with `update-ref -d`. A clone with no such refs is a
 /// no-op (the for-each-ref output is empty). Caller must hold the pool
-/// lock; deletions are best-effort scoped to refs under `refs/retained/`,
-/// nothing else is touched.
+/// lock. A listing or deletion error stops cleanup.
 fn strip_retained_refs(clone_dir: &Path) -> io::Result<()> {
     for refname in list_refs(clone_dir, "%(refname)", "refs/retained")? {
         run_git(clone_dir, &["update-ref", "-d", &refname])?;
@@ -3585,7 +3584,7 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
 /// Ordering contract (all under one pool-lock acquisition):
 /// 1. anchor check — reject misrouted clones before touching them
 /// 2. reject tracked changes unless the caller requested their removal
-/// 3. sanitize — `git reset --hard HEAD` + `git clean -fd`
+/// 3. sanitize — reset, clean and strip clone-local retained refs
 /// 4. rename into the next free slot
 /// 5. drop the allocation record
 ///
@@ -3624,26 +3623,30 @@ fn release_locked(
             ),
         ));
     }
-    run_git(clone_dir, &["reset", "--hard", "HEAD"])?;
-    run_git(clone_dir, &["clean", "-fd"])?;
-    // Strip any `refs/retained/**` refs the clone accumulated (from any
-    // code that writes such refs into a clone). Without this, a recycled slot
-    // would carry one job's retained refs into the next allocator that
-    // picks it up. Done under the pool lock, after the dirty/anchor
-    // checks pass and before the slot rename, so concurrent allocators
-    // never observe a partially-stripped slot.
-    strip_retained_refs(clone_dir)?;
-
-    let cd = clones_dir(repo_dir);
-    std::fs::create_dir_all(&cd)?;
-    let slot = next_slot_index(&cd)?;
-    let dest = cd.join(slot.to_string());
-    std::fs::rename(clone_dir, &dest)?;
+    sanitize_clone(clone_dir)?;
+    move_to_slot(clone_dir, repo_dir)?;
     // Best-effort: drop the allocation record now that the clone is
     // back in the recycled pool. We do this while still holding the
     // lock so `reclaim_in` never sees a phantom entry.
     remove_allocation_record(repo_dir, clone_dir);
     Ok(())
+}
+
+/// Under the pool lock, remove job state while keeping ignored build caches.
+/// Only a fully sanitized clone may be moved into a recycled slot.
+fn sanitize_clone(clone_dir: &Path) -> io::Result<()> {
+    run_git(clone_dir, &["reset", "--hard", "HEAD"])?;
+    run_git(clone_dir, &["clean", "-fd"])?;
+    strip_retained_refs(clone_dir)
+}
+
+/// Move a sanitized clone under the pool lock. A move failure leaves the
+/// allocation in place for retry, even during reclaim.
+fn move_to_slot(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
+    let cd = clones_dir(repo_dir);
+    std::fs::create_dir_all(&cd)?;
+    let slot = next_slot_index(&cd)?;
+    std::fs::rename(clone_dir, cd.join(slot.to_string()))
 }
 
 /// Re-base a live clone onto `new_commit` in place, without releasing
@@ -6467,7 +6470,8 @@ impl RepoPool {
 
     /// Reclaim every clone this pool allocated whose destination lies
     /// within `scope`: recycle each one that is a finished, valid clone,
-    /// remove verified unfinished directories and those missing `.git`,
+    /// remove verified unfinished directories, those missing `.git` and
+    /// clones whose reset, clean or retained-ref removal fails,
     /// and drop each processed record, including one whose
     /// clone is already gone. Returns the number of in-scope records
     /// processed.
@@ -6767,8 +6771,8 @@ impl AllocatedClone {
     /// Calling it again brings the clone in line with the namespace as it is
     /// then: commits retained since arrive, and refs dropped since go.
     /// Another namespace is never included, even one whose name starts the
-    /// same way. The refs are stripped when the clone is released or moved
-    /// with [`Self::reuse_at`]. The mirror is only read, and no lock is
+    /// same way. The refs are stripped on release, scoped reclaim or
+    /// [`Self::reuse_at`]. The mirror is only read, and no lock is
     /// taken: a retain or drop running at the same moment may be only partly
     /// visible, and the next call catches up.
     ///
@@ -6804,7 +6808,8 @@ impl AllocatedClone {
     /// anchor check rejects it (misrouted clone).
     ///
     /// Holds the pool lock for the entire body — anchor check, dirty
-    /// check, `git clean -fd`, and the slot rename. The `clean -fd`
+    /// check, reset, `git clean -fd`, retained-ref removal and slot rename.
+    /// A cleanup error leaves the allocation in place. The `clean -fd`
     /// cost scales with the *untracked* footprint of the clone (build
     /// artifacts, generated files), not tracked changes; for pools
     /// backed by repos with large build trees this can be seconds.
@@ -6876,11 +6881,9 @@ impl AllocatedClone {
 ///   after a clean rename). Nothing to do.
 /// - **Unfinished.** The record says the allocation or a `reuse_at`
 ///   did not finish. The directory is removed.
-/// - **Not a valid git tree**, though the record says finished. The
-///   sanitization commands fail; we wipe the directory and drop the
-///   record so the path is reusable.
-/// - **Valid clone.** Sanitize (`reset --hard HEAD` + `clean -fd`)
-///   and rename into the next free slot.
+/// - **Finished without `.git`.** Remove the verified directory.
+/// - **Finished with `.git`.** Verify the worktree, then recycle it
+///   if cleanup succeeds or remove it if cleanup fails.
 fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneError> {
     let dest = &record.dest_path;
     if !record.validate(dest)? {
@@ -6900,23 +6903,13 @@ fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneEr
         return Ok(());
     }
     check_worktree(dest)?;
-    // Match `release`'s sanitization. We bypass the
-    // `has_uncommitted_changes` check because the clone might be
-    // dirty — that's the whole point of reclaim. If either step fails,
-    // the dest isn't a valid git tree (probably a crash during
-    // `clone_local`); force-remove it and treat the record as purged.
-    if run_git(dest, &["reset", "--hard", "HEAD"]).is_err()
-        || run_git(dest, &["clean", "-fd"]).is_err()
-    {
+    // The caller vouched for an idle scope, so discard tracked edits
+    // and dispose of the clone if any cleanup step fails.
+    if sanitize_clone(dest).is_err() {
         std::fs::remove_dir_all(dest)?;
         return Ok(());
     }
-
-    let cd = clones_dir(repo_dir);
-    std::fs::create_dir_all(&cd)?;
-    let slot = next_slot_index(&cd)?;
-    let slot_path = cd.join(slot.to_string());
-    std::fs::rename(dest, &slot_path)?;
+    move_to_slot(dest, repo_dir)?;
     Ok(())
 }
 
@@ -11055,6 +11048,72 @@ mod tests {
         assert_eq!(count_records(&allocated_dir(&rd)), 0);
         // Exactly one slot showed up in `<repo_dir>/clones/`.
         assert_eq!(count_slots(&rd), 1);
+    }
+
+    #[test]
+    fn reclaim_in_strips_local_retained_refs_before_reallocation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let repo = RepoPool::open(&rd);
+        let mirror = source_repo(&rd);
+        let base = head_commit(&mirror);
+        let scope = tmp.path().join("job");
+        let dest = scope.join("clone");
+        let clone = repo.allocate(&dest, &base).unwrap();
+        assert!(repo.retain_borrowed("job", &base).unwrap());
+        repo.record_merged(&base).unwrap();
+        let retained =
+            |dir: &Path| list_refs(dir, "%(refname) %(objectname)", "refs/retained").unwrap();
+        let before = retained(&mirror);
+        assert_eq!(before.len(), 2);
+
+        run_git(
+            clone.path(),
+            &["update-ref", "refs/retained/job/old", "HEAD"],
+        )
+        .unwrap();
+        fs::write(dest.join(".git/info/exclude"), "/cache\n").unwrap();
+        fs::write(dest.join("cache"), "warm").unwrap();
+        fs::write(dest.join("README.md"), "dirty").unwrap();
+        drop(clone);
+
+        assert_eq!(repo.reclaim_in(&scope).unwrap(), 1);
+        assert_eq!(repo.recycled_slot_count().unwrap(), 1);
+        let next = repo.allocate(&tmp.path().join("next"), &base).unwrap();
+        assert_eq!(
+            fs::read_to_string(next.path().join("cache")).unwrap(),
+            "warm"
+        );
+        assert!(next.is_clean().unwrap());
+        assert_eq!(retained(&mirror), before);
+        assert!(retained(next.path()).is_empty());
+        next.release().unwrap();
+    }
+
+    #[test]
+    fn retained_ref_cleanup_failure_never_publishes_a_slot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let repo = RepoPool::open(&rd);
+        let base = head_commit(&source_repo(&rd));
+        let dest = tmp.path().join("clone");
+        let clone = repo.allocate(&dest, &base).unwrap();
+        run_git(&dest, &["update-ref", "refs/retained/job/old", "HEAD"]).unwrap();
+        // Block deletion after reset and clean have already changed the clone.
+        fs::write(dest.join("scratch"), "temporary").unwrap();
+        fs::write(dest.join(".git/refs/retained/job/old.lock"), "").unwrap();
+
+        assert!(clone.release().is_err());
+        assert!(!dest.join("scratch").exists());
+        assert_eq!(repo.recycled_slot_count().unwrap(), 0);
+        drop(repo.adopt(&dest).unwrap());
+
+        assert_eq!(repo.reclaim_in(&dest).unwrap(), 1);
+        assert!(!dest.exists());
+        assert_eq!(repo.recycled_slot_count().unwrap(), 0);
+        repo.allocate(&dest, &base).unwrap().release().unwrap();
     }
 
     #[test]
