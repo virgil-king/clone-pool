@@ -13,3 +13,5 @@ exercise external callers, concurrent operations and process interruption.
   follow the [lock order](../docs/design.md#concurrency).
 - [mirror.rs](mirror.rs) owns mirror publication and
   [object completeness](../docs/design.md#present-means-complete).
+- [resolution.rs](resolution.rs) applies the
+  [lookup policies](../docs/design.md#names-and-commits) for each caller.
