@@ -3573,18 +3573,18 @@ fn strip_retained_refs(clone_dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
-    release_locked(clone_dir, repo_dir, &PoolLock::acquire(repo_dir)?)
+    release_locked(clone_dir, repo_dir, &PoolLock::acquire(repo_dir)?, false)
 }
 
 /// Release a repo clone back to the pool for reuse.
 ///
-/// Fails if the clone has uncommitted changes to tracked files. Untracked
+/// Unless explicitly discarded, tracked changes block release. Untracked
 /// files are cleaned up automatically. On success, resets and moves to a
 /// free slot inside `<repo_dir>/clones/`.
 ///
 /// Ordering contract (all under one pool-lock acquisition):
 /// 1. anchor check — reject misrouted clones before touching them
-/// 2. dirty-tree check — reject if tracked-file changes exist
+/// 2. reject tracked changes unless the caller requested their removal
 /// 3. sanitize — `git reset --hard HEAD` + `git clean -fd`
 /// 4. rename into the next free slot
 /// 5. drop the allocation record
@@ -3595,7 +3595,12 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
 /// scales with the *untracked* footprint of the clone (build artifacts,
 /// generated files) — not by tracked-file changes. For pools backed by
 /// repos with large build trees this can be seconds, not milliseconds.
-fn release_locked(clone_dir: &Path, repo_dir: &Path, _lock: &PoolLock) -> io::Result<()> {
+fn release_locked(
+    clone_dir: &Path,
+    repo_dir: &Path,
+    _lock: &PoolLock,
+    discard_edits: bool,
+) -> io::Result<()> {
     if let Some(anchor) = read_pool_anchor(repo_dir)? {
         if !has_commit(clone_dir, &anchor)? {
             return Err(io::Error::new(
@@ -3610,7 +3615,7 @@ fn release_locked(clone_dir: &Path, repo_dir: &Path, _lock: &PoolLock) -> io::Re
             ));
         }
     }
-    if has_uncommitted_changes(clone_dir)? {
+    if !discard_edits && has_uncommitted_changes(clone_dir)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -4325,16 +4330,26 @@ fn allocation_record_path(repo_dir: &Path, dest: &Path) -> PathBuf {
     allocated_dir(repo_dir).join(format!("{}.json", slot_id_for(dest)))
 }
 
+enum DiscardGuard<'a> {
+    Any,
+    Anonymous,
+    Allocation(&'a str),
+    Missing,
+}
+
 /// [`RepoPool::discard`]: under the pool lock, remove the verified clone at
 /// `clone_dir`, then its allocation record. The record goes last, so a
 /// process killed part way leaves at worst a record whose clone is gone,
 /// which a second `discard` removes.
-fn discard(repo_dir: &Path, clone_dir: &Path) -> io::Result<()> {
+fn discard(repo_dir: &Path, clone_dir: &Path, guard: DiscardGuard<'_>) -> io::Result<()> {
     let _lock = PoolLock::acquire(repo_dir)?;
     let record_path = allocation_record_path(repo_dir, clone_dir);
     let record = match read_allocation_record(&record_path) {
         Ok(record) => record,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !matches!(guard, DiscardGuard::Any) && !dest_exists(clone_dir)? {
+                return Ok(());
+            }
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -4347,7 +4362,20 @@ fn discard(repo_dir: &Path, clone_dir: &Path) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     };
+    match guard {
+        DiscardGuard::Any => (),
+        DiscardGuard::Allocation(token) if record.token.as_deref() != Some(token) => {
+            return Err(io::Error::other("stale allocation"))
+        }
+        _ if record.owner != Owner::Anonymous => {
+            return Err(io::Error::other("expected an anonymous allocation"))
+        }
+        _ => (),
+    }
     if record.validate(clone_dir)? {
+        if matches!(guard, DiscardGuard::Missing) {
+            return Err(io::Error::other("allocation directory is present"));
+        }
         std::fs::remove_dir_all(clone_dir)?;
     }
     std::fs::remove_file(&record_path)
@@ -5673,7 +5701,21 @@ impl RepoPool {
     /// commit it was asked for while `HEAD` is somewhere else, or an empty
     /// directory not yet cloned into. Identity is checked before this flag.
     pub fn adopt(&self, clone_dir: impl AsRef<Path>) -> Result<AllocatedClone, CloneError> {
-        let path = destination(clone_dir.as_ref())?;
+        self.adopt_inner(clone_dir.as_ref(), false)
+    }
+
+    /// Like [`Self::adopt`], restricted to anonymous allocations. Check
+    /// ownership even before reporting an interrupted allocation.
+    pub fn adopt_anonymous(
+        &self,
+        clone_dir: impl AsRef<Path>,
+    ) -> Result<AllocatedClone, CloneError> {
+        let _lock = PoolLock::acquire(&self.root)?;
+        self.adopt_inner(clone_dir.as_ref(), true)
+    }
+
+    fn adopt_inner(&self, clone_dir: &Path, anonymous: bool) -> Result<AllocatedClone, CloneError> {
+        let path = destination(clone_dir)?;
         if !path.exists() {
             return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -5699,6 +5741,9 @@ impl RepoPool {
             }
             Err(e) => return Err(e.into()),
         };
+        if anonymous && record.owner != Owner::Anonymous {
+            return Err(io::Error::other("expected an anonymous allocation").into());
+        }
         record.validate(&path)?;
         if !record.finished {
             return Err(CloneError::UnfinishedAllocation { path });
@@ -5730,7 +5775,25 @@ impl RepoPool {
     /// directory, as [`Self::adopt`] makes it.
     pub fn discard(&self, clone_dir: impl AsRef<Path>) -> Result<(), CloneError> {
         let path = destination(clone_dir.as_ref())?;
-        discard(&self.root, &path).map_err(CloneError::from)
+        discard(&self.root, &path, DiscardGuard::Any).map_err(CloneError::from)
+    }
+
+    /// Recover an idle scratch path, including a broken or unfinished
+    /// allocation. Refuses session ownership and unknown owners. As with
+    /// [`Self::discard`], the caller must guarantee exclusive use of this
+    /// path. An absent record and directory are a no-op. Prefer
+    /// [`AllocatedClone::abandon`] when a handle is available.
+    pub fn discard_anonymous(&self, clone_dir: impl AsRef<Path>) -> Result<(), CloneError> {
+        let path = destination(clone_dir.as_ref())?;
+        discard(&self.root, &path, DiscardGuard::Anonymous).map_err(CloneError::from)
+    }
+
+    /// Clear a missing anonymous reservation at an exclusively owned idle
+    /// path, such as a crash before directory creation. A missing record
+    /// and directory are a no-op. Never removes a present directory.
+    pub fn clear_missing_anonymous(&self, clone_dir: impl AsRef<Path>) -> Result<(), CloneError> {
+        let path = destination(clone_dir.as_ref())?;
+        discard(&self.root, &path, DiscardGuard::Missing).map_err(CloneError::from)
     }
 
     /// Retain `commits` in the pool's mirror under `namespace`, so they
@@ -6475,7 +6538,7 @@ impl RepoPool {
 /// the pool handle's upstream binding if it has one, so a deserialized
 /// handle keeps its pool and its source. Mutations verify the token and
 /// directory identity. Re-adopt handles serialized without a token.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AllocatedClone {
     #[serde(default)]
     token: Option<String>,
@@ -6746,17 +6809,35 @@ impl AllocatedClone {
     /// artifacts, generated files), not tracked changes; for pools
     /// backed by repos with large build trees this can be seconds.
     pub fn release(self) -> Result<(), CloneError> {
-        self.release_as(Owner::Anonymous)
+        self.release_as(Owner::Anonymous, false)
+    }
+
+    /// Recycle this anonymous scratch allocation even with tracked edits.
+    /// Verify identity, owner and anchor under the pool lock before reset.
+    pub fn release_discarding_changes(self) -> Result<(), CloneError> {
+        self.release_as(Owner::Anonymous, true)
+    }
+
+    /// Remove an anonymous allocation even if Git cannot open it. Refuses
+    /// path reuse, directory replacement and session-owned clones. An
+    /// absent record and directory are a no-op.
+    pub fn abandon(self) -> Result<(), CloneError> {
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| io::Error::other("missing allocation token"))?;
+        discard(&self.repo_root, &self.path, DiscardGuard::Allocation(token))?;
+        Ok(())
     }
 
     /// Release only if this handle still names the allocation and `id`
     /// matches its owner. The session index is pruned on the next listing.
     pub fn release_for_session(self, id: &str) -> Result<(), CloneError> {
         validate_session_id(id)?;
-        self.release_as(Owner::Session(id.to_owned()))
+        self.release_as(Owner::Session(id.to_owned()), false)
     }
 
-    fn release_as(self, owner: Owner) -> Result<(), CloneError> {
+    fn release_as(self, owner: Owner, discard_edits: bool) -> Result<(), CloneError> {
         let lock = PoolLock::acquire(&self.repo_root)?;
         if self.synthetic && allocation_record_path(&self.repo_root, &self.path).try_exists()? {
             return Err(io::Error::other("test handle cannot release a live allocation").into());
@@ -6778,7 +6859,7 @@ impl AllocatedClone {
                 .into());
             }
         }
-        release_locked(&self.path, &self.repo_root, &lock).map_err(CloneError::from)
+        release_locked(&self.path, &self.repo_root, &lock, discard_edits).map_err(CloneError::from)
     }
 }
 

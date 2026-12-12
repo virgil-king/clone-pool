@@ -619,8 +619,16 @@ failed local lookup as "not known locally" and go on to ask upstream.
 A session ID labels a caller across processes. It contains 1–250 ASCII
 letters, digits, underscores or hyphens and cannot start with a hyphen.
 The ID is a coordination aid among trusted callers. Anyone with access
-can supply it. Only release enforces the owner. Callers must independently
-ensure that a clone is theirs to edit, discard, abandon or reclaim.
+can supply it. Release and the anonymous recovery APIs enforce the owner. Callers must
+independently ensure that a clone is theirs to edit, discard or reclaim.
+
+A scratch worker can journal the handle returned by `allocate`, then
+use `release_discarding_changes` to recycle it or `abandon` to remove
+a broken allocation. Both check the original token and anonymous owner
+under the pool lock. If a crash precedes journaling, a caller with an
+exclusive destination can use `adopt_anonymous` or `discard_anonymous`.
+Path-based recovery selects the current allocation, so a delayed release
+must use its original handle.
 
 `RepoPool::allocate_for_session` validates the ID before allocation.
 Under the pool lock it publishes an entry in `<state>/<id>.json` with the

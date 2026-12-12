@@ -466,3 +466,44 @@ fn failed_index_write_and_legacy_ownership_require_safe_recovery() {
     repo.discard(&dest).unwrap();
     acquire().unwrap().release_for_session("Alice").unwrap();
 }
+
+#[test]
+fn anonymous_scratch_cleanup_checks_identity_and_owner_before_reset() {
+    let h = common::Harness::setup(0);
+    let repo = h.pool().repo("alpha");
+    let dest = h.work_dir.join("work");
+    let stale = repo.allocate(&dest, h.anchor()).unwrap();
+    stale.clone().release().unwrap();
+    let current = repo.allocate(&dest, h.anchor()).unwrap();
+    let marker = dest.join("keep");
+    std::fs::write(&marker, "anonymous").unwrap();
+    assert!(stale.clone().release_discarding_changes().is_err());
+    assert!(stale.abandon().is_err());
+    assert!(marker.exists());
+    current.release_discarding_changes().unwrap();
+    let owned = repo
+        .allocate_for_session(&dest, h.anchor(), &h.work_dir, "Carol")
+        .unwrap();
+    std::fs::write(&marker, "owned").unwrap();
+    assert!(repo.adopt_anonymous(&dest).is_err());
+    assert!(repo.discard_anonymous(&dest).is_err());
+    assert!(owned.clone().release_discarding_changes().is_err());
+    assert!(owned.clone().abandon().is_err());
+    assert!(marker.exists());
+    owned.release_for_session("Carol").unwrap();
+}
+
+#[test]
+fn missing_reservation_recovery_is_idempotent_and_never_deletes_a_clone() {
+    let h = common::Harness::setup(0);
+    let repo = h.pool().repo("alpha");
+    let dest = h.work_dir.join("work");
+    repo.clear_missing_anonymous(&dest).unwrap();
+    repo.allocate(&dest, h.anchor()).unwrap();
+    assert!(repo.clear_missing_anonymous(&dest).is_err());
+    std::fs::rename(&dest, h.work_dir.join("saved")).unwrap();
+    repo.clear_missing_anonymous(&dest).unwrap();
+    let new = repo.allocate(&dest, h.anchor()).unwrap();
+    new.clone().release().unwrap();
+    new.abandon().unwrap();
+}
