@@ -15,3 +15,6 @@ exercise external callers, concurrent operations and process interruption.
   [object completeness](../docs/design.md#present-means-complete).
 - [resolution.rs](resolution.rs) applies the
   [lookup policies](../docs/design.md#names-and-commits) for each caller.
+- [retention.rs](retention.rs) manages retained work and the merge ledger.
+  [refname.rs](refname.rs) encodes namespaces and [reftxn.rs](reftxn.rs)
+  applies ref transactions.
