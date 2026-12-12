@@ -18,3 +18,5 @@ exercise external callers, concurrent operations and process interruption.
 - [retention.rs](retention.rs) manages retained work and the merge ledger.
   [refname.rs](refname.rs) encodes namespaces and [reftxn.rs](reftxn.rs)
   applies ref transactions.
+- [ownership.rs](ownership.rs) verifies records and directory identity for
+  [adoption and recovery](../docs/design.md#records-adoption-and-crash-recovery).
