@@ -26,6 +26,10 @@
 //! are implementation details — callers go through the handle types and
 //! never touch paths directly.
 //!
+//! Git subprocesses ignore inherited repository, worktree, index and
+//! object store overrides. Callers can use the pool from a Git hook
+//! without first clearing the hook's repository environment.
+//!
 //! ## Locking
 //!
 //! Two advisory file locks, which never nest: the **pool lock** (`lock`)
@@ -289,9 +293,39 @@ impl Drop for PoolLock {
     }
 }
 
+/// Start every Git command here, before applying operation-specific
+/// settings such as the object directories for a quarantined fetch.
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    // Follow `git rev-parse --local-env-vars`, keeping GIT_CONFIG_COUNT
+    // and GIT_CONFIG_PARAMETERS for intentional command-line config
+    // (including Cargo's hook isolation). Also drop namespace and
+    // receive-pack quarantine state, which can affect ref transactions.
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_PREFIX",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_CONFIG",
+        "GIT_NAMESPACE",
+        "GIT_QUARANTINE_PATH",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
 /// True iff a git working tree has zero modifications (tracked or untracked).
 fn is_clean(dir: &Path) -> io::Result<bool> {
-    let output = Command::new("git")
+    let output = git_command()
         .args(["status", "--porcelain"])
         .current_dir(dir)
         .output()?;
@@ -400,7 +434,7 @@ fn run_git_logged(
 fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
     let operation = git_operation(args);
     let output = run_git_logged(
-        Command::new("git").args(args).current_dir(dir),
+        git_command().args(args).current_dir(dir),
         operation,
         Some(dir),
     )?;
@@ -418,7 +452,7 @@ fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
 fn git_output(dir: &Path, args: &[&str]) -> io::Result<String> {
     let operation = git_operation(args);
     let output = run_git_logged(
-        Command::new("git").args(args).current_dir(dir),
+        git_command().args(args).current_dir(dir),
         operation,
         Some(dir),
     )?;
@@ -554,7 +588,7 @@ fn parse_push_porcelain_line(line: &str) -> Option<PushPorcelainStatus> {
 fn ls_remote_branch(upstream_url: &str, branch: &str) -> io::Result<Option<String>> {
     let refname = format!("refs/heads/{branch}");
     let output = run_git_logged(
-        Command::new("git").args(["ls-remote", upstream_url, &refname]),
+        git_command().args(["ls-remote", upstream_url, &refname]),
         "ls_remote",
         None,
     )?;
@@ -583,7 +617,7 @@ fn ls_remote_branch(upstream_url: &str, branch: &str) -> io::Result<Option<Strin
 /// default branch, and the fix is for the caller to name one.
 fn default_branch(upstream_url: &str) -> Result<String, CloneError> {
     let output = run_git_logged(
-        Command::new("git").args(["ls-remote", "--symref", upstream_url, "HEAD"]),
+        git_command().args(["ls-remote", "--symref", upstream_url, "HEAD"]),
         "ls_remote",
         None,
     )?;
@@ -786,7 +820,7 @@ fn quarantined_fetch(repo: &Path, fetch_args: &[&str], verify: &[&str]) -> io::R
     let alternates = alternates_value(&objects)?;
     let run = |args: &[&str], operation: &'static str| -> io::Result<()> {
         let out = run_git_logged(
-            Command::new("git")
+            git_command()
                 .args(args)
                 .current_dir(repo)
                 .env("GIT_OBJECT_DIRECTORY", &quarantine.dir)
@@ -1006,7 +1040,7 @@ fn unique_suffix() -> String {
 /// `git merge-base --is-ancestor` in `dir`. Returns `true` if `ancestor`
 /// is an ancestor of `descendant`. Both must be reachable in `dir`.
 fn is_ancestor_in(dir: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
-    let status = Command::new("git")
+    let status = git_command()
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .current_dir(dir)
         .status()?;
@@ -1039,7 +1073,7 @@ fn is_ancestor_in(dir: &Path, ancestor: &str, descendant: &str) -> io::Result<bo
 /// contract to fail loudly on a transient probe failure should use `?`.
 fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
     let commit = commit.as_ref();
-    let output = Command::new("git")
+    let output = git_command()
         .args(["cat-file", "-e", commit])
         .current_dir(dir)
         .output()?;
@@ -1075,7 +1109,7 @@ fn has_commit(dir: &Path, commit: impl AsRef<str>) -> io::Result<bool> {
 /// it on, since tracing writes to stderr and would otherwise make an
 /// operator's `GIT_TRACE=1` look like an unreadable ref.
 fn git_untraced() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_TRACE") {
             cmd.env_remove(key);
@@ -1387,7 +1421,7 @@ fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
     // surrounding `clone_local` span already carries `source`/`dest`, so a
     // failed clone produces exactly one warn at the git layer.
     let output = run_git_logged(
-        Command::new("git").args(["clone"]).arg(source).arg(dest),
+        git_command().args(["clone"]).arg(source).arg(dest),
         "clone",
         None,
     )?;
@@ -1401,10 +1435,7 @@ fn clone_local(source: &Path, dest: &Path) -> io::Result<()> {
 
 /// `git init --bare <dest>`. Used by [`build_mirror`] to create the mirror.
 fn git_init_bare(dest: &Path) -> io::Result<()> {
-    let out = Command::new("git")
-        .args(["init", "--bare"])
-        .arg(dest)
-        .output()?;
+    let out = git_command().args(["init", "--bare"]).arg(dest).output()?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
             "git init --bare {:?} failed: {}",
@@ -1473,7 +1504,7 @@ fn refuse_pushes(mirror: &Path) -> io::Result<()> {
 /// Every value `key` has in `repo`'s own config file, in order; empty when
 /// the key is unset.
 fn local_config_values(repo: &Path, key: &str) -> io::Result<Vec<String>> {
-    let out = Command::new("git")
+    let out = git_command()
         .current_dir(repo)
         .args(["config", "--local", "--get-all", key])
         .output()
@@ -2339,7 +2370,7 @@ fn is_abbreviated_object_id(input: &str) -> bool {
 /// the emptiness of that output, not the exit code (which is 0 for either
 /// a ref or a bare object id), is what this function keys on.
 fn resolves_as_ref(dir: &Path, input: &str) -> io::Result<bool> {
-    let out = Command::new("git")
+    let out = git_command()
         .args([
             "rev-parse",
             "--verify",
@@ -2685,7 +2716,7 @@ fn ls_remote_lookup(template: &Path, input: &str, source: Source) -> io::Result<
 /// resolver report a name as terminally unresolvable on the strength of a
 /// repository it could not even read.
 fn origin_configured(dir: &Path) -> io::Result<bool> {
-    let out = Command::new("git")
+    let out = git_command()
         .args(["config", "--get", "remote.origin.url"])
         .current_dir(dir)
         .output()?;
@@ -2745,10 +2776,7 @@ fn run_ls_remote(
     let mut args: Vec<&str> = vec!["ls-remote", "--exit-code", source.arg()];
     args.extend_from_slice(patterns);
     let start = std::time::Instant::now();
-    let output = Command::new("git")
-        .args(&args)
-        .current_dir(template)
-        .output()?;
+    let output = git_command().args(&args).current_dir(template).output()?;
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     match output.status.code() {
@@ -3457,7 +3485,7 @@ pub struct Status {
 /// so the parser stays a pure function of the porcelain bytes (handy
 /// for unit-testing with synthetic input).
 fn status(dir: &Path) -> io::Result<Status> {
-    let output = Command::new("git")
+    let output = git_command()
         .args(["status", "--porcelain"])
         .current_dir(dir)
         .output()?;
@@ -3530,7 +3558,7 @@ fn parse_status_porcelain(stdout: &str) -> Status {
 /// Unlike `is_clean`, this ignores untracked files.
 fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
     // -uno excludes untracked files from the output
-    let output = Command::new("git")
+    let output = git_command()
         .args(["status", "--porcelain", "-uno"])
         .current_dir(dir)
         .output()?;
@@ -5885,7 +5913,7 @@ impl RepoPool {
         // Fast-forward confirmed; attempt the push.
         let refspec = format!("{}:refs/heads/{target_branch}", sha.as_str());
         let lease = format!("refs/heads/{target_branch}:{}", expected_target_at.as_str());
-        let out = Command::new("git")
+        let out = git_command()
             .args([
                 "push",
                 "--porcelain",
@@ -6106,7 +6134,7 @@ impl RepoPool {
         }
         let force_prefix = if force { "+" } else { "" };
         let refspec = format!("{force_prefix}{}:refs/heads/{target_branch}", sha.as_str());
-        let out = Command::new("git")
+        let out = git_command()
             .args(["push", "--porcelain", "--no-verify", remote_url, &refspec])
             .current_dir(&retain_repo)
             .output()?;
@@ -6270,7 +6298,7 @@ impl RepoPool {
         fetch_sha_into(&template, &upstream_url, &base_sha)?;
         let refspec = format!("{base_sha}:refs/heads/{branch}");
         let out = run_git_logged(
-            Command::new("git").current_dir(&template).args([
+            git_command().current_dir(&template).args([
                 "push",
                 "--porcelain",
                 "--no-verify",

@@ -62,6 +62,14 @@ or `retained.git/` — clone-pool's legacy two-repo layout — is refused by
 `RepoPool::init`, with an error telling the operator to delete it and
 initialize again.
 
+Git gives environment variables such as `GIT_DIR` and `GIT_WORK_TREE`
+precedence over the working directory. A hook can export both, so even a
+reset run inside an allocated clone could target the hook's checkout.
+Every Git command clears inherited repository selectors, including index,
+object store and ref overrides, before applying any fetch quarantine.
+Global and command-line configuration still supply credential helpers,
+URL rewrites and hook settings.
+
 ## The mirror
 
 `pool.git/` is one non-shallow bare repository per pool. It holds:

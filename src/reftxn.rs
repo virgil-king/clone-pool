@@ -11,12 +11,14 @@
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+use crate::git_command;
 
 /// Apply one `update-ref --stdin` transaction. `stdin` is NUL-terminated
 /// command text. Returns the command's stderr on failure.
 fn run_txn(dir: &Path, stdin: String) -> io::Result<Result<(), String>> {
-    let mut child = Command::new("git")
+    let mut child = git_command()
         .args(["update-ref", "--stdin", "-z"])
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -52,7 +54,7 @@ pub(crate) fn create_ref(dir: &Path, refname: &str, sha: &str) -> io::Result<boo
     match run_txn(dir, stdin)? {
         Ok(()) => Ok(true),
         Err(stderr) => {
-            let out = Command::new("git")
+            let out = git_command()
                 .args([
                     "rev-parse",
                     "--verify",
