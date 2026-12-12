@@ -1057,7 +1057,7 @@ impl RepoPool {
     }
 
     /// Anchor an already-retained `sha` under `namespace`: create a
-    /// ref under `namespace`'s encoded prefix (see [`refname::wip_ref`])
+    /// ref under `namespace`'s encoded prefix
     /// so a dependent job holds its own ref on a base a sibling produced,
     /// surviving the producer's teardown drop. `Ok(true)` if anchored,
     /// `Ok(false)` if the object isn't present (a precondition violation —
@@ -1079,11 +1079,9 @@ impl RepoPool {
     /// is not guaranteed to find it; treat it as permanently
     /// unavailable (non-retryable), not a transient transport error.
     ///
-    /// The ledger check is a direct lookup on `sha`'s own ledger ref name
-    /// ([`ref_exists_at`]) — the merged namespace never prunes, so its cost
-    /// must not grow with how much has ever been merged. The WIP check
-    /// still lists every ref under [`refname::WIP_PREFIX`] ([`ref_exists_for`]):
-    /// `sha`'s namespace isn't known here, and that namespace scan is
+    /// A direct lookup of `sha`'s ledger ref avoids scanning the unbounded
+    /// merge history. The WIP check lists every ref under `refs/retained/wip/`
+    /// because the namespace is unknown. That scan is
     /// small only as long as callers drop each namespace at teardown: it
     /// grows with retained-but-undropped work, not with history, and nothing
     /// enforces a bound. That scan is kept deliberately over a per-sha index
@@ -1311,10 +1309,10 @@ impl RepoPool {
         retain_commits(&clone.path, &self.root, namespace, commits).map_err(CloneError::from)
     }
 
-    /// Drop every retained ref under `namespace`'s encoded prefix (see
-    /// [`refname::wip_prefix`]) in one atomic transaction: every ref goes,
-    /// or `Err` and none do. Idempotent when there is nothing to drop. Use
-    /// at job teardown to reclaim retained objects.
+    /// Drop every retained ref under `namespace`'s encoded prefix in one
+    /// atomic transaction. An error leaves every ref intact. Dropping an
+    /// empty namespace succeeds. Use at job teardown to allow garbage
+    /// collection of unreachable objects.
     pub fn drop_retained(&self, namespace: &str) -> Result<(), CloneError> {
         drop_retained_refs(&self.root, namespace).map_err(CloneError::from)
     }
@@ -1382,16 +1380,14 @@ impl RepoPool {
         has_commit(&retain_repo, commit.as_str()).map_err(CloneError::from)
     }
 
-    /// Whether the ref anchoring `sha` under `namespace` (see
-    /// [`refname::wip_ref`]) exists in this pool's retain target. Pure
-    /// read; takes no locks; creates no refs; mutates nothing. Returns
+    /// Whether the ref anchoring `sha` under `namespace` exists in this
+    /// pool's retain target. This read takes no locks and returns
     /// `Ok(false)` if the retain target does not exist, or if `namespace`
     /// holds no ref at `sha`.
     ///
     /// Both `namespace` and `sha` are known here, so this is a direct
-    /// lookup on the one ref name that combination would anchor
-    /// ([`ref_exists_at`]) rather than a listing — its cost does not grow
-    /// with the number of refs `namespace` holds.
+    /// lookup of a single ref. Its cost does not grow with the number
+    /// of refs `namespace` holds.
     ///
     /// Distinct from [`Self::retain_has_commit`], which reports bare object
     /// presence anywhere in the retain target regardless of which namespace
