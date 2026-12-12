@@ -1,42 +1,5 @@
-//! Regression test for the retain-only-commit bug in the
-//! `RecycledSlot` path of `allocate`.
-//!
-//! Background. The pool's mirror (`<repo_dir>/pool.git`) is the
-//! authoritative store for in-flight WIP commits — pushed there by
-//! `retain_commits` at job-yield boundaries so they survive a clone
-//! being released back to the pool. These commits exist *only* in the
-//! retain repo (and the originating allocation if it's still live);
-//! they are deliberately absent from the bare upstream until a
-//! downstream merge step pushes them there.
-//!
-//! Scenario the buggy `ensure_template_has_commit` would break:
-//!
-//! 1. Template at `sha-A` (pool just bootstrapped).
-//! 2. A recycled slot at `sha-A` is sitting in `clones/` (e.g. from a
-//!    prior allocate + release pair).
-//! 3. The retain repo has a separate commit `sha-C` (pushed there by
-//!    a yield), and `sha-C` is *not* in the template's object DB.
-//! 4. The bare upstream does *not* have `sha-C` either — it's a
-//!    council-private artifact until the merge service publishes it.
-//! 5. A new `allocate(dest, sha-C)` call picks the recycled slot
-//!    (`take_free_slot` falls back to it since no slot has `sha-C`),
-//!    so the `RecycledSlot` finishing path runs.
-//!
-//! The buggy `ensure_template_has_commit` returned early on the
-//! "retain has the commit" branch on the assumption that the
-//! `FreshClone` retain fast-path would pull `sha-C` out of the retain
-//! repo. But the `RecycledSlot` path does *not* fetch from the retain
-//! repo — it calls `prepare_clone` which fetches from the *template*.
-//! The template lacks `sha-C`, so the fetch is a no-op and the
-//! subsequent `git checkout --detach sha-C` fails with
-//! `fatal: unable to read tree`.
-//!
-//! The fix must make the `RecycledSlot` path land `sha-C` somewhere
-//! it can be checked out from — either by fetching from retain into
-//! the template, or by fetching directly into the freshly-renamed
-//! dest. This test exercises the failure regardless of which shape
-//! the fix takes: it just asserts that `allocate(dest, sha-C)`
-//! succeeds and `HEAD == sha-C` afterward.
+//! A commit held only in the mirror must reach both fresh clones and
+//! recycled slots that predate the retain, even when requested by prefix.
 
 use clone_pool::{Pool, Sha};
 use std::path::{Path, PathBuf};
@@ -255,15 +218,7 @@ fn allocate_succeeds_for_retain_only_commit_via_recycled_slot() {
     drop(retain_src);
 }
 
-/// The retain-fast-path's own `git fetch` requires a *complete* object id
-/// (a fetch by abbreviation fails with "couldn't find remote ref"), so
-/// gating the fast path on "is this a sha at all" is not enough by
-/// itself — the fetch step must also resolve an abbreviation to its full
-/// sha before fetching. This covers both `materialize_allocation` arms
-/// (`RecycledSlot` via a recycled slot, `FreshClone` via a second,
-/// independent pool with no recycled slots) with an *abbreviated*
-/// retain-only sha, mirroring
-/// `allocate_succeeds_for_retain_only_commit_via_recycled_slot` above.
+/// An abbreviated id must be expanded before a fetch from the mirror.
 #[test]
 fn allocate_succeeds_for_abbreviated_retain_only_commit() {
     let tmp = tempdir().unwrap();

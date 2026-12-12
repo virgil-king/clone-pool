@@ -2,7 +2,7 @@
 
 A small Rust library and CLI for managing a pool of reusable local git
 clones. Allocating a clone is cheap: you get back either a recycled clone
-(fast-forwarded to the requested commit if needed) or a fresh local clone
+(reset to the requested commit if needed) or a fresh local clone
 from the pool's mirror. Releasing a clone returns it to the pool for
 reuse. This is useful when you need many short-lived working copies of
 the same repo — e.g. build sandboxes, agent session directories, or
@@ -199,9 +199,9 @@ Other surface highlights:
 - `AllocatedClone::reuse_at(commit)` — re-base a live clone onto
   `commit` in place (fetching it if absent) so the same handle can be
   recycled for a new job without a `release` + `allocate` round-trip.
-  Destructive like `reset_to`; takes the pool lock once and never
-  renames the directory. `reset_to` stays the lightweight, lock-free,
-  no-fetch primitive that assumes the commit is already present.
+  It briefly locks for the anchor check and record updates and never
+  renames the directory. Like `reset_to`, it discards uncommitted work.
+  `reset_to` assumes the commit is present and takes no lock.
 - `AllocatedClone::fetch(remote, refspec)` — run `git -C <clone>
   fetch <remote> <refspec>` against an arbitrary remote (URL, local
   path, or named remote already configured in the clone), for

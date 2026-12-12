@@ -1669,7 +1669,7 @@ fn write_pool_anchor(repo_dir: &Path, commit: &str) -> io::Result<()> {
 /// (lock-free) finishing phase which slow path it owes.
 enum AllocationClaim {
     /// A recycled slot was found, renamed into `dest`, and is ready for
-    /// the fetch-and-reset finishing pass ([`prepare_clone`]).
+    /// staging ([`prepare_clone`]) and checkout.
     RecycledSlot,
     /// No recycled slot was available; the allocation record reserves
     /// `dest` and the finishing phase must produce a clone there from
@@ -1685,17 +1685,15 @@ enum AllocationClaim {
 ///
 /// # Lock scope
 ///
-/// The per-repo exclusive `flock` is held only for the **claim phase**:
+/// The per-repo exclusive `flock` guards the claim phase.
 ///
 /// 1. Anchor read; on first allocate ever, anchor write.
 /// 2. Allocation-record write (reserves `dest` against crash-recovery
 ///    and the parallel [`reclaim_in`] walker).
 /// 3. Slot scan + rename, *or* the decision that no slot exists.
 ///
-/// Everything after that — the [`prepare_clone`] fetch/reset on a
-/// recycled slot, or the [`clone_local`] + retain-fetch + reset on the
-/// fresh-clone path — runs with the lock dropped. Concurrent allocators
-/// serialize on the slot claim but their fetches overlap.
+/// Resolution, any fresh clone, staging and checkout run without the
+/// lock. Finishing the record or recovering a failed claim retakes it.
 ///
 /// This is safe because:
 ///
@@ -1706,13 +1704,8 @@ enum AllocationClaim {
 ///   outside the pool's slot namespace, which [`reserve_destination`]
 ///   created empty under the lock and the allocation record reserves; no
 ///   other allocator touches it.
-/// - Retained refs in the mirror are written under the *separate* retain
-///   lock ([`retain_commits`]), not the pool lock, so reading them with or
-///   without the pool lock has the same semantics. The read here
-///   (`has_commit` + a local fetch from the mirror) is safe to run
-///   concurrently with a retain write: git's object database tolerates
-///   concurrent readers and writers, and a missed in-flight object only
-///   sends this allocate down the slower fresh-clone path.
+/// - Git publishes objects atomically. A concurrent retain can add
+///   objects while the resolver reads the mirror.
 /// - `reclaim_in` (which holds the same lock) walks records atomically
 ///   with respect to the claim phase and sees a self-consistent record
 ///   set. Its caller asserts that nothing in its scope is in use; if an
@@ -2318,39 +2311,9 @@ fn is_full_object_id(input: &str) -> bool {
 /// than a complete id. A hex string this short can equally be a legal
 /// branch name (`cafe`, `dead`, `1234abc`) — nothing rejects one — so this
 /// is a shape heuristic only, never sufficient on its own to conclude
-/// `input` is a sha. [`resolves_as_ref`] answers the question this can't:
-/// whether `input` actually *is* a ref in a given repo, as opposed to
-/// merely being shaped like a sha abbreviation.
+/// `input` is a sha. An upstream ref can claim the same name.
 fn is_abbreviated_object_id(input: &str) -> bool {
     (4..40).contains(&input.len()) && input.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Whether `input` resolves to an actual ref (branch, tag, or other named
-/// ref) in `dir`, as opposed to resolving only as a raw object id (full or
-/// abbreviated sha) or not resolving at all.
-///
-/// Distinguishes a hex-shaped branch name (e.g. `cafe` — a legal git
-/// branch name that also happens to be valid hex) from a genuine sha
-/// abbreviation. Git's own revision disambiguation always tries ref
-/// interpretations before a sha-prefix interpretation and never warns
-/// about the collision, so shape alone ([`is_abbreviated_object_id`])
-/// cannot tell them apart; asking git directly can. `--symbolic-full-name`
-/// prints the resolved ref's full name when `input` names one, and prints
-/// nothing when `input` resolves only to a raw object (or not at all) —
-/// the emptiness of that output, not the exit code (which is 0 for either
-/// a ref or a bare object id), is what this function keys on.
-fn resolves_as_ref(dir: &Path, input: &str) -> io::Result<bool> {
-    let out = git_command()
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--symbolic-full-name",
-            input,
-        ])
-        .current_dir(dir)
-        .output()?;
-    Ok(out.status.success() && !out.stdout.is_empty())
 }
 
 /// Resolve `input` for a handle bound to `upstream` ([`RepoPool::with_upstream`])
@@ -2413,7 +2376,8 @@ fn resolve_bound(dir: &Path, input: &str, upstream: &str) -> Result<String, Clon
 /// asked of the object store alone, so neither a prefix nor a ref named like
 /// an id qualifies. Ids compare without regard to case, as git reads them.
 fn held_full_id(dir: &Path, input: &str) -> io::Result<bool> {
-    Ok(commit_by_object_id(dir, input)?.is_some_and(|sha| sha.eq_ignore_ascii_case(input)))
+    Ok(is_full_object_id(input)
+        && commit_by_object_id(dir, input)?.is_some_and(|sha| sha.eq_ignore_ascii_case(input)))
 }
 
 /// The commit `input` names as an object id (full or abbreviated), matched
@@ -2436,55 +2400,25 @@ fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Resul
     allocate_from(repo_dir, dest, base_commit.as_ref(), None, None).map(drop)
 }
 
-/// Resolve an allocation's `input` the way its handle resolves names:
-/// against the bound upstream ([`resolve_bound`]) or against `origin`
-/// ([`resolve_input_to_sha`]).
+/// Pin the request in the mirror before consulting the destination. A held
+/// full id (including retained work) needs no upstream access. A failed
+/// speculative read leaves the decision to the normal source resolver.
+/// Names and prefixes always go through that resolver exactly once.
 fn resolve_for_allocation(
     template: &Path,
     input: &str,
     upstream: Option<&str>,
 ) -> Result<String, CloneError> {
+    match held_full_id(template, input) {
+        Ok(true) => return Ok(input.to_ascii_lowercase()),
+        Ok(false) => {}
+        Err(e) => debug!(target: "clone_pool::materialize", %input, error = %e,
+            "mirror probe failed, resolving against source"),
+    }
     match upstream {
         Some(upstream) => resolve_bound(template, input, upstream),
         None => resolve_input_to_sha(template, input),
     }
-}
-
-/// Whether `input` addresses a commit by object id, so that allocation may
-/// serve it straight from the pool's mirror without asking origin what it
-/// names — the retain fast path.
-///
-/// Git resolves a ref before a sha prefix, so a sha-shaped input is only a
-/// sha if no ref claims the name: not in the mirror ([`resolves_as_ref`]),
-/// and — for an *abbreviated* id — not at origin either, because a branch
-/// origin advertises is still that branch while the mirror has yet to hear
-/// of it. A full object id skips the origin check: git itself takes a
-/// complete id as an object name whatever refs exist, so that common case
-/// costs no network round-trip.
-///
-/// An `Err` means the question could not be answered; callers skip the fast
-/// path rather than guess, and ordinary resolution decides.
-fn is_local_sha_input(repo_dir: &Path, input: &str, upstream: Option<&str>) -> io::Result<bool> {
-    let full = is_full_object_id(input);
-    // A bound handle takes only the full id of a commit the mirror holds,
-    // asked of the object store: a prefix, or a name merely shaped like an
-    // id of another hash length, could match a ref in the mirror, which
-    // never answers for a bound source. Everything else goes to
-    // [`resolve_bound`].
-    if upstream.is_some() {
-        return held_full_id(&source_repo(repo_dir), input);
-    }
-    if !full && !is_abbreviated_object_id(input) {
-        return Ok(false);
-    }
-    let mirror = source_repo(repo_dir);
-    if resolves_as_ref(&mirror, input)? {
-        return Ok(false);
-    }
-    if !full && ls_remote_lookup(&mirror, input, Source::Origin)?.is_some() {
-        return Ok(false);
-    }
-    Ok(true)
 }
 
 /// Collapse a multi-line git error into one line for embedding in an
@@ -2856,18 +2790,8 @@ fn stage_retained_namespace(repo_dir: &Path, dest: &Path, namespace: &str) -> io
 /// Fetch `commit` from the retain repo directly into `dest` if the
 /// retain repo holds it.
 ///
-/// Used by the `RecycledSlot` finishing path so a retain-only commit
-/// (one the bare upstream has not yet learned about, e.g. an
-/// in-flight PR artifact imported via [`retain_commits`]) can be
-/// checked out without first detouring through the template. The
-/// fetch is SHA-direct so it lands the object under `FETCH_HEAD`
-/// without creating any `refs/retained/**` ref in the clone —
-/// [`reset_to`] later pins it as reachable from HEAD.
-///
-/// `Ok(true)` means we successfully fetched the commit;
-/// `Ok(false)` means the retain repo does not have the commit (or
-/// does not exist) and the caller should fall back to the
-/// template-refresh path.
+/// Explicit staging writes `FETCH_HEAD` without creating retained refs
+/// in the clone. Returns false if the mirror or the commit is absent.
 fn try_fetch_retain_only_commit_into(
     repo_dir: &Path,
     dest: &Path,
@@ -2913,9 +2837,7 @@ fn try_fetch_retain_only_commit_into(
     // those against the whole object database, but `git fetch`'s "want" line
     // requires a *complete* object id (a fetch by abbreviation fails outright
     // with "couldn't find remote ref"). Resolve to the full sha the retain
-    // repo already has before fetching; the caller then resets `dest` to the
-    // original (possibly abbreviated) `commit`, which resolves fine locally
-    // once the object has landed.
+    // repo already has before fetching.
     let full_sha = canonicalize_commit(&retain_repo, commit)?;
     let retain_repo_str = retain_repo
         .to_str()
@@ -2944,46 +2866,9 @@ fn try_fetch_retain_only_commit_into(
     Ok(true)
 }
 
-/// Lock-free finishing pass for [`allocate_from`]. Performs whichever git
-/// work the claim phase ([`AllocationClaim`]) deferred:
-///
-/// - [`AllocationClaim::RecycledSlot`]: `dest` already holds a renamed
-///   slot. If `base_commit` is a commit id the mirror already holds (a
-///   retained commit, say), fetch it from the mirror into `dest` and
-///   reset. Otherwise resolve `base_commit` ([`resolve_for_allocation`]:
-///   against origin, or against the bound source when `upstream` is set),
-///   which lands its objects in the mirror as needed, then
-///   [`prepare_clone`] fetches from the mirror, resets, and cleans.
-/// - [`AllocationClaim::FreshClone`]: `dest` is empty; clone fresh from
-///   the mirror, then reset to the commit, resolved the same way.
-///
-/// Retain-handling parity: both arms must consult the retain repo
-/// *before* attempting an origin refresh. The retain repo is the
-/// authoritative store for in-flight commits that the bare upstream
-/// has not yet seen; a `git fetch origin <retain-only-sha>` (via
-/// [`resolve_input_to_sha`]) would fail and the `unable to read tree`
-/// checkout error would follow. The resolve helper therefore handles
-/// only origin → template; the retain step is the caller's
-/// responsibility.
-///
-/// `dest` is exclusively owned by this process for the duration of
-/// this call (via the allocation record written by the claim phase),
-/// so no further locking is needed for the success path. The template
-/// and retain repo are read-only here; concurrent allocators reading
-/// either are safe under git's own per-repo file locking. The resolve
-/// helper is itself race-free without locking — see
-/// [`resolve_input_to_sha`].
-///
-/// Slot-recovery contract: if the `RecycledSlot` finishing pass fails
-/// — whether in the retain-fetch step, the resolve step
-/// ([`resolve_input_to_sha`]), or [`prepare_clone`] itself —
-/// the half-prepared `dest` is renamed back into `clones/` under a
-/// briefly-reacquired pool lock before the error propagates. The
-/// slot is a previously-valid recycled clone whose only fault was a
-/// transient fetch failure, so wiping it would silently shrink the
-/// pool by one slot on every transient hiccup. `FreshClone` failures,
-/// by contrast, leave an unrecoverable partial directory and fall
-/// through to the wrapper's `remove_dir_all`.
+/// Resolve once, clone if necessary, and check out the pinned id without
+/// holding the pool lock. On failure, restore a recycled slot under the
+/// lock. The caller cleans up any remaining partial destination.
 #[tracing::instrument(
     level = "info",
     name = "materialize_allocation",
@@ -3014,346 +2899,96 @@ fn materialize_allocation(
         dest = %dest.display(),
         "materialize_allocation: entry"
     );
-    match claim {
-        AllocationClaim::RecycledSlot => {
-            // Check the retain repo first, mirroring the FreshClone
-            // arm: a retain-only commit (one the bare upstream has not
-            // yet learned about, e.g. an in-flight PR artifact pushed
-            // via `retain_commits`) must be pulled directly out of
-            // retain into `dest`, because both `resolve_input_to_sha`
-            // (which only consults origin) and `prepare_clone`
-            // (which only fetches from the template) cannot reach
-            // such a commit. If retain serves the commit, we skip the
-            // template refresh entirely — there is no need to bloat
-            // the template with retain-only commits, and the origin
-            // would fail the fetch anyway.
-            //
-            // Whichever path lands the commit, the whole pass runs
-            // *inside* the slot's failure-handling envelope so a fetch
-            // error doesn't permanently shrink the pool: the
-            // half-claimed slot is restored to `clones/` exactly the
-            // same way `prepare_clone` failures are.
-            // The closure is typed `Result<(), CloneError>`, not
-            // `io::Result<()>`: `resolve_input_to_sha` classifies an
-            // unresolvable commit-ish as the terminal
-            // `CloneError::UnresolvableRef`, and an `io::Result`
-            // boundary here would round-trip it through
-            // `impl From<CloneError> for io::Error` and back, landing
-            // it in `CloneError::Other`. The message would survive but
-            // `is_retryable()` would flip to `true`, so a caller would
-            // spend its whole retry budget on a ref that resolves
-            // nowhere. Steps that genuinely produce `io::Error`
-            // (`reset_to`, `prepare_clone`) widen into `CloneError`
-            // instead, which loses nothing.
-            let finish = (|| -> Result<(), CloneError> {
-                debug!(
-                    target: "clone_pool::materialize",
-                    "materialize: RecycledSlot - probing retain"
-                );
-                // Speculative retain probe: if the retain repo serves
-                // the commit, we use the retain fast-path. Any other
-                // result — probe `Err` *or* `Ok(false)` — falls
-                // through to the regular template path. The retain
-                // probe is an optimization, never a precondition: a
-                // probe failure (e.g. a non-existent object name)
-                // must not abort the whole allocate.
-                //
-                // Only attempted for a full or abbreviated object id that is
-                // NOT also a ref in the mirror. The retain repo is the
-                // pool's mirror, so a refname — including a hex-shaped
-                // branch name like `cafe`, which nothing rejects — always
-                // resolves there too (to whatever local tip it last
-                // landed). Taking the fast path on one would check out
-                // that stale local tip instead of asking origin for the
-                // branch's current one, silently reintroducing the
-                // staleness `resolve_input_to_sha` exists to prevent, so
-                // `is_local_sha_input` rules that out first — asking the
-                // mirror, and for an abbreviation origin too, since a branch
-                // origin advertises is that branch before the mirror has
-                // heard of it.
-                // Retain-only commits are themselves always addressed by
-                // sha and never become refs, so this excludes no real
-                // retain hit — including an abbreviated one, which
-                // `try_fetch_retain_only_commit_into` resolves to a full sha
-                // itself before fetching.
-                let retain_probe = match is_local_sha_input(repo_dir, base_commit, upstream) {
-                    Ok(true) => {
-                        validate()?;
-                        try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)
-                    }
-                    Ok(false) => Ok(false),
-                    Err(e) => Err(e),
-                };
-                match retain_probe {
-                    Ok(true) => {
-                        info!(
-                            target: "clone_pool::materialize",
-                            sha = %base_commit,
-                            "materialize: retain-fast-path hit; staging from retain"
-                        );
-                        validate()?;
-                        return reset_to(dest, base_commit).map_err(Into::into);
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        debug!(
-                            target: "clone_pool::materialize",
-                            input = %base_commit,
-                            error = %e,
-                            "materialize: RecycledSlot retain probe failed; \
-                             falling through to template path (best-effort)"
-                        );
-                    }
-                }
-                // Resolve here, not at the top of materialize_allocation —
-                // otherwise we'd try to resolve retain-only commits against
-                // origin and fail (origin doesn't have them).
-                debug!(
-                    target: "clone_pool::materialize",
-                    input = %base_commit,
-                    "materialize: retain miss; calling resolve_input_to_sha"
-                );
-                let resolved = resolve_for_allocation(template, base_commit, upstream)?;
-                debug!(
-                    target: "clone_pool::materialize",
-                    resolved_sha = %resolved,
-                    "materialize: prepare_clone"
-                );
-                validate()?;
-                prepare_clone(dest, template, &resolved).map_err(Into::into)
-            })();
-            if let Err(e) = finish {
-                warn!(
-                    target: "clone_pool::materialize",
-                    error = ?e,
-                    "materialize: RecycledSlot finishing failed; restoring slot"
-                );
-                // Restoration is four fallible steps, and every one of
-                // them is a *second, independent* fault: it says
-                // nothing about whether the ref that started this is
-                // resolvable. So none of them may return in its own
-                // right — a bare `?` here discards `e` entirely and
-                // hands the caller a retryable `Other`, silently
-                // downgrading a terminal `UnresolvableRef` and costing
-                // it a full retry budget on a ref that resolves
-                // nowhere. Each step instead yields an annotation
-                // appended to `e`, which keeps its variant.
-                //
-                // The closure also scopes the pool lock: it is
-                // re-acquired only for the restore, because the slot
-                // index assignment must be race-free against
-                // concurrent allocators' `take_free_slot` /
-                // `next_slot_index`, and it is dropped as soon as the
-                // rename lands.
-                let restore = (|| -> Result<(), String> {
-                    let _lock = PoolLock::acquire(repo_dir).map_err(|lock_err| {
-                        format!("; additionally failed to re-acquire the pool lock: {lock_err}")
-                    })?;
-                    // A path discarded and allocated again meanwhile holds
-                    // another allocation's clone, which stays where it is.
-                    match owns_allocation_record(repo_dir, dest, token) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return Err(format!(
-                                "; the slot was not restored: {} was discarded \
-                                 meanwhile, and may hold another allocation",
-                                dest.display()
-                            ));
-                        }
-                        Err(read_err) => {
-                            return Err(format!(
-                                "; additionally failed to read the allocation record: {read_err}"
-                            ));
-                        }
-                    }
-                    let cd = clones_dir(repo_dir);
-                    std::fs::create_dir_all(&cd).map_err(|mkdir_err| {
-                        format!(
-                            "; additionally failed to create {}: {mkdir_err}",
-                            cd.display()
-                        )
-                    })?;
-                    let slot = next_slot_index(&cd).map_err(|slot_err| {
-                        format!(
-                            "; additionally failed to pick a free slot in {}: {slot_err}",
-                            cd.display()
-                        )
-                    })?;
-                    let restored = cd.join(slot.to_string());
-                    std::fs::rename(dest, &restored).map_err(|rename_err| {
-                        format!(
-                            "; additionally failed to restore slot to {}: {rename_err}",
-                            restored.display()
-                        )
-                    })
-                })();
-                if let Err(annotation) = restore {
-                    // Restoration failed — fall through to the
-                    // wrapper's `remove_dir_all` to avoid leaking a
-                    // half-prepared dest. Annotate the original error
-                    // so the operator sees both causes, *keeping its
-                    // variant*.
-                    warn!(
-                        target: "clone_pool::materialize",
-                        restore_error = %annotation,
-                        "materialize: slot restoration also failed"
-                    );
-                    return Err(match e {
-                        CloneError::UnresolvableRef { refspec, details } => {
-                            CloneError::UnresolvableRef {
-                                refspec,
-                                details: format!("{details}{annotation}"),
-                            }
-                        }
-                        other => {
-                            CloneError::Other(io::Error::other(format!("{other}{annotation}")))
-                        }
-                    });
-                }
-                return Err(e);
-            }
-            Ok(())
-        }
-        AllocationClaim::FreshClone => {
-            // Check the retain repo for the requested commit before
-            // falling back to a fresh template clone. This handles the
-            // case of work retained before its clone was released: the WIP
-            // commit lives only among the retained refs, not in any slot. Without
-            // this check, allocate would fall through to `clone_local +
-            // reset_to`, which fails with "fatal: reference is not a
-            // tree" for a SHA the template's checked-out branches don't
-            // reach.
-            let retain_repo = source_repo(repo_dir);
-            debug!(
-                target: "clone_pool::materialize",
-                "materialize: FreshClone - probing retain"
-            );
-            // Speculative retain probe: only take the retain fast-path
-            // when `has_commit` definitively says yes. Any other
-            // outcome — probe `Err` *or* `Ok(false)` — falls through
-            // to the regular template clone. The retain probe is an
-            // optimization, never a precondition: a probe error is
-            // logged and treated as "fall through", not as a fatal env
-            // error.
-            //
-            // Only attempted for a full or abbreviated object id that is
-            // NOT also a ref in the mirror, for the same reason as the
-            // RecycledSlot arm: the retain repo is the pool's mirror, so a
-            // refname — including a hex-shaped branch name like `cafe`,
-            // which nothing rejects — always resolves there too (to
-            // whatever local tip it last landed), and taking the fast
-            // path on it would check out that stale local tip instead of
-            // asking origin for the branch's current one.
-            // `is_local_sha_input` asks git — the mirror, and origin for an
-            // abbreviation — rather than guessing from the input's shape.
-            let local_sha = match is_local_sha_input(repo_dir, base_commit, upstream) {
-                Ok(local) => local,
-                Err(e) => {
-                    debug!(
-                        target: "clone_pool::materialize",
-                        input = %base_commit,
-                        error = %e,
-                        "materialize: could not tell whether input is a sha; \
-                         skipping the retain fast path"
-                    );
-                    false
-                }
-            };
-            let retain_hit = local_sha
-                && retain_repo.exists()
-                && match has_commit(&retain_repo, base_commit) {
-                    Ok(hit) => hit,
-                    Err(e) => {
-                        debug!(
-                            target: "clone_pool::materialize",
-                            input = %base_commit,
-                            error = %e,
-                            "materialize: FreshClone retain probe failed; \
-                             falling through to template path (best-effort)"
-                        );
-                        false
-                    }
-                };
-            if retain_hit {
-                info!(
-                    target: "clone_pool::materialize",
-                    sha = %base_commit,
-                    "materialize: retain-fast-path used (FreshClone)"
-                );
-                validate()?;
-                clone_local(template, dest)?;
-                let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
-                })?;
-                // `base_commit` may be an abbreviation — `has_commit` above
-                // resolves those against the whole object database, but
-                // `git fetch`'s "want" line requires a *complete* object id
-                // (a fetch by abbreviation fails outright with "couldn't
-                // find remote ref"). Resolve to the full sha the retain
-                // repo already has before fetching; `reset_to` below still
-                // uses the original `base_commit`, which resolves fine
-                // locally in `dest` once the object has landed.
-                let full_sha = canonicalize_commit(&retain_repo, base_commit)?;
-                // Fetch only the requested SHA's reachable objects from
-                // the bare retain repo. A wildcard refspec like
-                // `+refs/retained/*:refs/retained/*` would also pull
-                // every other namespace's retained refs into the clone,
-                // which then travel with the slot when it's recycled
-                // and leak into unrelated allocations. Direct SHA fetch
-                // lands the objects under FETCH_HEAD without creating
-                // any `refs/retained/**` ref in the clone — `reset_to`
-                // below pins them as reachable from HEAD. The retain
-                // repo is a local bare git repo, so SHA-direct fetches
-                // always work (no `uploadpack.allowAnySHA1InWant`
-                // needed for local-path remotes).
-                run_git(dest, &["fetch", "--no-tags", retain_repo_str, &full_sha])?;
-                validate()?;
-                return reset_to(dest, base_commit).map_err(Into::into);
-            }
-            // No recycled clones and no retain repo hit — clone fresh
-            // from template. Resolve the caller's input (refname or
-            // sha) against origin first so the resolved sha's objects
-            // are in the template's ODB before we clone-and-checkout.
-            // Without this, `git checkout --detach <sha>` below would
-            // fail with `fatal: unable to read tree` for any sha the
-            // template never fetched.
-            debug!(
-                target: "clone_pool::materialize",
-                input = %base_commit,
-                "materialize: FreshClone - resolving and cloning from template"
-            );
-            let resolved = resolve_for_allocation(template, base_commit, upstream)?;
-            validate()?;
+    let finish = (|| -> Result<(), CloneError> {
+        let sha = resolve_for_allocation(template, base_commit, upstream)?;
+        debug!(target: "clone_pool::materialize", %sha, "materialize: pinned commit");
+        validate()?;
+        if matches!(claim, AllocationClaim::FreshClone) {
             clone_local(template, dest)?;
-            debug!(
-                target: "clone_pool::materialize",
-                resolved_sha = %resolved,
-                "materialize: prepare_clone (FreshClone)"
-            );
-            // `prepare_clone`, not a bare `reset_to`: the resolved commit
-            // is in the template's object store but routinely at none of
-            // its refs, because resolution deliberately fetches objects
-            // without moving `refs/heads/*`. `git clone` of the template
-            // carries refs, and carries an object unreachable from any of
-            // them only via the local hard-link optimization, which is
-            // not guaranteed to run. Probing and sha-direct fetching from
-            // the template covers both cases, and is what the
-            // recycled-slot arm already does.
             validate()?;
-            let res = prepare_clone(dest, template, &resolved);
-            if res.is_ok() {
-                debug!(
-                    target: "clone_pool::materialize",
-                    resolved_sha = %resolved,
-                    "materialize: prepare_clone completed"
-                );
-            }
-            res.map_err(Into::into)
         }
+        prepare_clone(dest, template, &sha)?;
+        validate()?;
+        reset_to(dest, &sha)?;
+        Ok(())
+    })();
+    let e = match (claim, finish) {
+        (AllocationClaim::RecycledSlot, Err(e)) => e,
+        (_, result) => return result,
+    };
+    warn!(
+        target: "clone_pool::materialize",
+        error = ?e,
+        "materialize: RecycledSlot finishing failed; restoring slot"
+    );
+    // A second failure during recovery must preserve the resolution
+    // verdict. Hold the lock only while choosing and restoring a slot.
+    let restore = (|| -> Result<(), String> {
+        let _lock = PoolLock::acquire(repo_dir).map_err(|lock_err| {
+            format!("; additionally failed to re-acquire the pool lock: {lock_err}")
+        })?;
+        // A path discarded and allocated again meanwhile holds
+        // another allocation's clone, which stays where it is.
+        match owns_allocation_record(repo_dir, dest, token) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "; the slot was not restored: {} was discarded \
+                     meanwhile, and may hold another allocation",
+                    dest.display()
+                ));
+            }
+            Err(read_err) => {
+                return Err(format!(
+                    "; additionally failed to read the allocation record: {read_err}"
+                ));
+            }
+        }
+        let cd = clones_dir(repo_dir);
+        std::fs::create_dir_all(&cd).map_err(|mkdir_err| {
+            format!(
+                "; additionally failed to create {}: {mkdir_err}",
+                cd.display()
+            )
+        })?;
+        let slot = next_slot_index(&cd).map_err(|slot_err| {
+            format!(
+                "; additionally failed to pick a free slot in {}: {slot_err}",
+                cd.display()
+            )
+        })?;
+        let restored = cd.join(slot.to_string());
+        std::fs::rename(dest, &restored).map_err(|rename_err| {
+            format!(
+                "; additionally failed to restore slot to {}: {rename_err}",
+                restored.display()
+            )
+        })
+    })();
+    if let Err(annotation) = restore {
+        // Restoration failed — fall through to the
+        // wrapper's `remove_dir_all` to avoid leaking a
+        // half-prepared dest. Annotate the original error
+        // so the operator sees both causes, *keeping its
+        // variant*.
+        warn!(
+            target: "clone_pool::materialize",
+            restore_error = %annotation,
+            "materialize: slot restoration also failed"
+        );
+        return Err(match e {
+            CloneError::UnresolvableRef { refspec, details } => CloneError::UnresolvableRef {
+                refspec,
+                details: format!("{details}{annotation}"),
+            },
+            other => CloneError::Other(io::Error::other(format!("{other}{annotation}"))),
+        });
     }
+    Err(e)
 }
 
-/// Fetch missing commit and reset. Used after moving a recycled clone to dest.
+/// Stage a resolved commit without moving HEAD. The caller can still
+/// validate ownership or mark a live record unfinished before checkout.
 fn prepare_clone(dest: &Path, template: &Path, base_commit: &str) -> io::Result<()> {
     debug!(
         target: "clone_pool::prepare_clone",
@@ -3377,18 +3012,8 @@ fn prepare_clone(dest: &Path, template: &Path, base_commit: &str) -> io::Result<
             sha = %base_commit,
             "prepare_clone: sha-direct fetching from template"
         );
-        // Sha-direct fetch: pull EXACTLY the requested commit, not
-        // whatever template's HEAD/master happens to point at.
-        // Template's local refs can lag origin — `resolve_input_to_sha`
-        // deepens template's ODB via `--no-write-fetch-head` fetches
-        // that deliberately do not update `refs/heads/*`, so the same
-        // sha can be in template's ODB but not at any of template's
-        // refs. A bare `git fetch <template>` would follow template's
-        // HEAD-branch tip and miss the resolved sha entirely; the
-        // subsequent `reset_to` would then fail with "fatal: reference
-        // is not a tree". A sha-direct fetch works against local-path
-        // sources without needing `uploadpack.allowAnySHA1InWant` and
-        // sidesteps the stale-refs trap by naming the exact commit.
+        // The mirror's labels can lag upstream and retained work may
+        // have no branch at all. Fetch the exact object by id.
         if let Err(e) = run_git(
             dest,
             &[
@@ -3407,11 +3032,7 @@ fn prepare_clone(dest: &Path, template: &Path, base_commit: &str) -> io::Result<
             return Err(e);
         }
     }
-    debug!(
-        target: "clone_pool::prepare_clone",
-        "prepare_clone: reset_to"
-    );
-    reset_to(dest, base_commit)
+    Ok(())
 }
 
 /// Discard all uncommitted changes (tracked + untracked) in place.
@@ -3637,52 +3258,10 @@ fn move_to_slot(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
 /// Re-base a live clone onto `new_commit` in place, without releasing
 /// it back to the pool and re-allocating.
 ///
-/// This is the fast path for the "release then immediately re-acquire
-/// at a different commit" pattern (high-churn callers like build
-/// sandboxes): it holds the pool lock once and never renames the
-/// directory through a recycled slot, where release + allocate would
-/// take the lock twice and round-trip the clone in and out of
-/// `clones/`. The clone keeps its path and its allocation record — the
-/// caller's handle remains usable, now pointing at `new_commit`. The
-/// record is marked unfinished while the clone moves, so a clone whose
-/// `reuse_at` was cut short cannot be adopted as if it were at either
-/// commit.
-///
-/// **Destructive.** Like [`reset_to`], this discards all uncommitted
-/// work and any commits not reachable from `new_commit`. Callers that
-/// need to preserve WIP must [`retain_commits`] first (exactly as they
-/// would before [`release_locked`]).
-///
-/// Lock scoping mirrors [`allocate_from`]: the pool lock guards only the
-/// brief check against shared pool state, and the slow git work runs
-/// lock-free so concurrent pool operations are not stalled by a slow
-/// upstream.
-///
-/// 1. Lock held — anchor check: reject a clone misrouted from another
-///    pool. The anchor is shared pool state, so the read is serialized
-///    against a concurrent [`allocate_from`] that may be writing it for a
-///    brand-new pool.
-/// 2. Lock-free — materialize at `new_commit`:
-///    - fetch `new_commit` if absent: from the template, then the retain
-///      repo (which may hold a WIP commit after a yield), mirroring
-///      [`materialize_allocation`].
-///    - mark the allocation record unfinished, naming `new_commit`
-///      (briefly taking the lock). The fetches move no ref, so a clone
-///      whose fetch failed is still at the commit its record names.
-///    - `reset_to(new_commit)`: detach, hard reset, clean.
-///    - strip `refs/retained/**` so the reused clone starts as clean a
-///      slate as a fresh allocation.
-/// 3. Lock held, briefly — mark the record finished.
-///
-/// An error leaves the record unfinished; calling `reuse_at` again
-/// finishes it.
-///
-/// Phase 2 touches only the live clone's own working tree and object
-/// store; the template and retain repo are read as remotes (fetched
-/// from, never written), exactly as [`allocate_from`]'s lock-free finishing
-/// phase does. The clone already holds a live allocation record and is
-/// never visible to a concurrent [`allocate_from`]'s slot scan, so no shared
-/// pool state is read or written outside the lock.
+/// The public method resolves bound requests before entering here.
+/// Unbound requests give the live clone precedence. Stage the target
+/// before marking the record unfinished so a failed fetch leaves the
+/// clone adoptable. Only the anchor and record checks take the pool lock.
 fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<()> {
     // ----------------------------------------------------------------
     // Phase 1: lock-protected anchor check.
@@ -3709,52 +3288,25 @@ fn reuse_at(clone_dir: &Path, repo_dir: &Path, new_commit: &str) -> io::Result<(
             }
         }
     }
-
-    // ----------------------------------------------------------------
-    // Phase 2: lock-free materialization.
-    //
-    // Slow git work (fetch / reset / clean) on the live clone's own
-    // working tree and object store. The template and retain repo are
-    // read as remotes only. None of this touches shared pool state, so
-    // a slow upstream here never stalls concurrent pool operations.
-    // ----------------------------------------------------------------
-    if !has_commit(clone_dir, new_commit)? {
-        let template = source_repo(repo_dir);
-        let template_str = template
-            .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 template path"))?;
-        run_git(clone_dir, &["fetch", template_str])?;
-        // Still missing? The commit may be a retained WIP commit that
-        // only lives in the bare retain repo — the same `pool.git`
-        // mirror `template` already points at. Fetch it by SHA (lands
-        // under FETCH_HEAD without creating any refs/retained ref in the
-        // clone; reset_to pins it as reachable from HEAD). `git fetch`'s
-        // want line requires a complete object id, so canonicalize a
-        // possibly-abbreviated `new_commit` against the mirror first —
-        // an abbreviation sent over the wire fails with "couldn't find
-        // remote ref", matching the sibling fetch-by-sha sites.
-        if !has_commit(clone_dir, new_commit)? {
-            // Fail before the record is marked unfinished: nothing has
-            // moved, and the clone is still adoptable where it is.
-            if !has_commit(&template, new_commit)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "reuse_at: {new_commit} is in neither the clone at {} \
-                         nor the pool's mirror",
-                        clone_dir.display()
-                    ),
-                ));
-            }
-            let full_sha = canonicalize_commit(&template, new_commit)?;
-            run_git(clone_dir, &["fetch", "--no-tags", template_str, &full_sha])?;
+    let template = source_repo(repo_dir);
+    let sha = if has_commit(clone_dir, new_commit)? {
+        canonicalize_commit(clone_dir, new_commit)?
+    } else {
+        if !has_commit(&template, new_commit)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "reuse_at: {new_commit} is in neither the clone at {} nor the pool's mirror",
+                    clone_dir.display()
+                ),
+            ));
         }
-    }
-    // The fetches above move no ref. From here until the record is marked
-    // finished again, a process killed part way leaves a clone `adopt`
-    // refuses.
+        let sha = canonicalize_commit(&template, new_commit)?;
+        prepare_clone(clone_dir, &template, &sha)?;
+        sha
+    };
     let recorded = unfinish_allocation_record(repo_dir, clone_dir, new_commit)?;
-    reset_to(clone_dir, new_commit)?;
+    reset_to(clone_dir, &sha)?;
     strip_retained_refs(clone_dir)?;
     if let Some(token) = recorded {
         finish_allocation_record(repo_dir, clone_dir, token.as_deref())?;
@@ -5614,6 +5166,9 @@ impl RepoPool {
     /// Missing parent directories are created. If identity cannot be
     /// verified, cleanup leaves the directory and record for inspection.
     ///
+    /// Fresh and recycled clones check out the same resolved id. Branches
+    /// left by a previous user never participate in allocation resolution.
+    ///
     /// A `base_commit` shaped like an *abbreviated* sha is checked against
     /// origin first, since a branch origin advertises under that name takes
     /// precedence over the prefix: allocating an abbreviated sha therefore
@@ -6644,14 +6199,11 @@ impl AllocatedClone {
     /// so the same handle can be reused for a new job without a
     /// release + re-allocate round-trip.
     ///
-    /// Unlike [`Self::reset_to`], this takes the pool lock, fetches
-    /// `commit` from the mirror if the clone
-    /// doesn't already have it, verifies the pool anchor, and strips any
-    /// `refs/retained/**` so the clone starts as clean as a fresh
-    /// allocation. It is the in-place equivalent of
-    /// `clone.release()?; repo.allocate(path, commit)?` but acquires the
-    /// lock once and never renames the directory through a recycled
-    /// slot.
+    /// An unbound clone looks in its own repository first, including
+    /// local branches from earlier jobs. It can fetch missing commits
+    /// from the mirror without contacting upstream. The pool lock guards
+    /// the anchor check and record updates. Staging, checkout and removal
+    /// of `refs/retained/**` run outside it and the clone stays in place.
     ///
     /// **Destructive.** Discards all uncommitted work and any commits
     /// unreachable from `commit`. Callers needing to preserve WIP must
@@ -11518,7 +11070,7 @@ mod tests {
     }
 
     /// Regression: `allocate` must release the pool lock *before* its
-    /// slow finishing phase (`prepare_clone`'s fetch / reset / clean on a
+    /// slow finishing phase (staging, reset and clean on a
     /// recycled slot, or `clone_local` + reset on a fresh clone). Two
     /// concurrent `allocate` calls should therefore be able to overlap
     /// in their finishing phases — only the brief lock-protected claim
@@ -11562,15 +11114,8 @@ mod tests {
                     release(&s, &rd).unwrap();
                 }
 
-                // Advance origin, not the template, by one commit. The
-                // template must not have `new_commit`: if it did, allocate
-                // would take the retain fast path (a fetch of the commit
-                // straight from the template) and never reach
-                // prepare_clone. Without it, each allocate first lands the
-                // commit in the template from origin, which the gate lets
-                // through, then has prepare_clone fetch it from the template
-                // into the recycled slot. That second fetch is what the gate
-                // parks.
+                // Advance origin so the recycled slots need the new object.
+                // The gate parks the fetch from the mirror into each slot.
                 let work = tmp.path().join("source-work");
                 fs::write(work.join("c5_marker.txt"), "marker").unwrap();
                 run_git(&work, &["add", "."]).unwrap();

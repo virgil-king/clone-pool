@@ -1,5 +1,5 @@
 mod common;
-use clone_pool::{AllocatedClone, Pool, RepoPool, Sha};
+use clone_pool::{AllocatedClone, CloneError, Pool, RepoPool, Sha};
 use common::{add_and_commit, git};
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -407,4 +407,73 @@ fn binding_serves_a_held_commit_named_in_uppercase_without_its_source() {
     assert_eq!(fresh.head().unwrap(), kept, "fresh allocation");
     recycled.release().unwrap();
     fresh.release().unwrap();
+}
+
+#[test]
+fn allocation_pins_prefix_even_when_a_recycled_branch_shadows_it() {
+    for bound in [false, true] {
+        let f = Fixture::new();
+        let (repo, tip) = if bound {
+            (f.bound(), &f.remote_tip)
+        } else {
+            (f.pool.clone(), &f.local_tip)
+        };
+        let prefix = &tip.as_str()[..12];
+        let dest = f.tmp.path().join("slot");
+        let first = repo.allocate(&dest, "main").unwrap();
+        assert_eq!(&first.head().unwrap(), tip);
+        let parent = git(&dest, &["rev-parse", "HEAD^"]);
+        git(&dest, &["branch", prefix, &parent]);
+        first.reuse_at(prefix).unwrap();
+        assert_eq!(
+            first.head().unwrap().as_str(),
+            if bound { tip.as_str() } else { &parent }
+        );
+        first.release().unwrap();
+
+        let recycled = repo.allocate(&dest, prefix).unwrap();
+        let fresh = repo.allocate(&f.tmp.path().join("fresh"), prefix).unwrap();
+        assert_eq!(&fresh.head().unwrap(), tip);
+        assert_eq!(recycled.head().unwrap(), fresh.head().unwrap());
+    }
+}
+
+#[test]
+fn allocation_distinguishes_missing_names_from_unreachable_sources() {
+    for bound in [false, true] {
+        let f = Fixture::new();
+        let (pool, source) = if bound {
+            (f.bound(), &f.remote)
+        } else {
+            (f.pool.clone(), &f.local)
+        };
+        let dest = f.tmp.path().join("slot");
+        let seed = pool.allocate(&dest, "main").unwrap();
+        let second = f.tmp.path().join("second");
+        let check = |name: &str, retryable: bool| {
+            let err = pool.allocate(&second, name).unwrap_err();
+            assert_eq!(err.is_retryable(), retryable, "{err:?}");
+            assert_eq!(
+                matches!(err, CloneError::UnresolvableRef { .. }),
+                !retryable
+            );
+        };
+        check("absent", false);
+        let offline = f.tmp.path().join("offline");
+        std::fs::rename(source, &offline).unwrap();
+        check("main", true);
+        seed.release().unwrap();
+        check("main", true);
+        std::fs::rename(&offline, source).unwrap();
+        check("absent", false);
+        assert_eq!(pool.recycled_slot_count().unwrap(), 1);
+        git(&f.work, &["fetch", source.to_str().unwrap(), "main"]);
+        git(&f.work, &["reset", "--hard", "FETCH_HEAD"]);
+        let tip = common::git_commit(&f.work, "advance");
+        git(&f.work, &["push", source.to_str().unwrap(), "main"]);
+        let recycled = pool.allocate(&dest, "main").unwrap();
+        let fresh = pool.allocate(&second, "main").unwrap();
+        assert_eq!(recycled.head().unwrap().as_str(), tip);
+        assert_eq!(fresh.head().unwrap(), recycled.head().unwrap());
+    }
 }

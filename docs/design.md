@@ -263,12 +263,12 @@ checked out at `commit`. Allocation has two phases:
    `dest` and its record belong to this allocation, and its failure
    cleanup, which runs under the lock for a claim failure, removes only
    those.
-2. **Materialize**, with no lock held: resolve the commit (which may ask
-   upstream and fetch into the mirror, as in
-   [Names and commits](#names-and-commits)), bring it from the mirror
-   into the clone, and check it out — or make a fresh clone of the mirror
-   at it. Last, under the lock again for a moment, mark the record
-   finished (see [Records](#records-adoption-and-crash-recovery)).
+2. **Materialize** without the lock. [Resolve the request](#names-and-commits)
+   to a full commit id in the mirror. Clone the mirror if the claim
+   reserved an empty directory. Both paths fetch that exact id from the
+   mirror only if the clone lacks it, then detach and reset to the id.
+   A recycled branch cannot shadow a prefix at checkout. Briefly retake
+   the lock to mark the record [finished](#records-adoption-and-crash-recovery).
 
 Concurrent allocations serialize only on the claim; their resolution,
 fetches and checkouts run in parallel. Once a slot is renamed into `dest`,
@@ -283,11 +283,12 @@ clone's own refs first, so it can find a previous user's branch.
 
 `AllocatedClone::reuse_at(commit)` moves a live clone to another commit in
 place, for callers that want to reuse a handle without a release and
-allocate. On an unbound clone it fetches the commit from the mirror into
-the clone, and fails for one the mirror lacks; a bound clone resolves
-against its source. Given a name, it uses the clone's own ref first, which
-can be a previous user's branch. It marks the allocation record unfinished
-before it moves `HEAD` and finished after, as an allocation does.
+allocate. An unbound clone gives its own refs precedence, including a
+previous user's branches, and can fetch missing commits from the mirror.
+A bound clone uses its [bound source](#bound-upstreams) for names and
+accepts full commit ids held in the clone or mirror offline. Both stage
+the resolved commit, mark the record unfinished before moving `HEAD`,
+and mark it finished after cleanup.
 
 ### Each clone has its own object store
 

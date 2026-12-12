@@ -1,29 +1,5 @@
-//! Regression test for issue #89 (companion fix #86): the
-//! `materialize_allocation` retain probe must never abort `allocate`.
-//!
-//! Background. Both arms of `materialize_allocation` speculatively
-//! check the retain repo (the pool's mirror) for the caller's
-//! `base_commit` before falling back to the regular template path. The
-//! probe only ever runs for a full object id — the retain repo is the
-//! pool's mirror, so a refname would always resolve there too (to
-//! whatever local tip it last landed), and taking the fast path on it
-//! would check out that stale local tip instead of asking origin for
-//! the branch's current one. Retain-only commits are themselves always
-//! addressed by sha, so this exclusion never hides a real retain hit.
-//!
-//! These tests exercise `allocate` with a *refname* (`"master"`) as
-//! `base_commit` while the mirror also holds an unrelated retained
-//! commit. Because `"master"` is not a full object id, the retain probe
-//! is skipped outright and `allocate` falls through to the regular
-//! `resolve_input_to_sha` + template path — which must land the clone
-//! at the branch's real tip regardless of the unrelated retained
-//! commit sitting in the same mirror.
-//!
-//! Two variants exercise both retain-probe call sites:
-//!   - `recycled_slot` — a slot has been released back to the pool,
-//!     so `allocate` takes the `RecycledSlot` arm.
-//!   - `fresh_clone` — no recyclable slot exists, so `allocate` takes
-//!     the `FreshClone` arm.
+//! Allocation by name follows the upstream tip even when the mirror
+//! contains unrelated retained work. Exercise both claim types.
 
 use clone_pool::{Pool, Sha};
 use std::path::{Path, PathBuf};
@@ -105,12 +81,6 @@ fn author_retain_only_commit(clone_dir: &Path) -> String {
 /// `RecycledSlot` arm: `allocate` with a refname against a mirror that
 /// also holds an unrelated retained commit must still land the clone
 /// at the branch's real tip.
-///
-/// `"master"` is not a full object id, so the speculative retain probe
-/// (`try_fetch_retain_only_commit_into`) is skipped entirely; the
-/// finishing closure falls through to `resolve_input_to_sha` against
-/// the template/origin, resolves `"master"` to `sha-A`, and
-/// `prepare_clone` checks out `sha-A`.
 #[test]
 fn allocate_refname_with_existing_retain_succeeds_on_recycled_slot() {
     let tmp = tempdir().unwrap();
@@ -164,10 +134,6 @@ fn allocate_refname_with_existing_retain_succeeds_on_recycled_slot() {
 /// `FreshClone` arm: same shape as the test above, but the pool has
 /// *no* recyclable slot at allocate time, so `materialize_allocation`
 /// takes the `FreshClone` arm.
-///
-/// `"master"` is not a full object id, so the FreshClone arm's retain
-/// probe (`has_commit(&retain_repo, base_commit)`) is skipped; `allocate`
-/// falls through to `resolve_input_to_sha` + `clone_local` + `reset_to`.
 #[test]
 fn allocate_refname_with_existing_retain_succeeds_on_fresh_clone() {
     let tmp = tempdir().unwrap();
