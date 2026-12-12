@@ -208,13 +208,8 @@ Other surface highlights:
   history the pool does not serve — e.g. a build sandbox fetching a
   PR head ref from a fork. The method does not add/remove remotes; named-
   remote management is the caller's responsibility.
-- `AllocatedClone::status() -> Status` — structured snapshot of `git
-  status --porcelain` with `modified`, `untracked`, `staged`, and
-  `deleted` buckets. Use when `is_clean` / `has_uncommitted_changes`
-  isn't enough and the caller wants to log or branch on *which*
-  files changed. A file can appear in more than one bucket when
-  both columns of porcelain carry status (e.g. `MM` lands in both
-  `staged` and `modified`).
+- `AllocatedClone::status() -> Status` reports which paths changed.
+  See the [`Status` rustdoc](src/lib.rs) for how paths are grouped.
 
 Dropping an `AllocatedClone` without calling `release` leaves the
 allocation record on disk, reserving the path; a later

@@ -3441,9 +3441,9 @@ fn discard_changes(dir: &Path) -> io::Result<()> {
 /// - `deleted` — file deleted in the index (`X == 'D'`) or in the
 ///   worktree (`Y == 'D'`).
 ///
-/// Renames (`R  old -> new`) record the new path. Ignored entries
-/// (`!!`) are not requested (the porcelain call doesn't pass
-/// `--ignored`) and so never appear.
+/// Paths are relative to the clone root and preserve the filename
+/// bytes reported by Git. Renames and copies record only the destination.
+/// Git omits ignored entries (`!!`) because we do not pass `--ignored`.
 ///
 /// This type is intentionally not `Serialize` — callers needing a
 /// stable wire format should map it themselves so changes to the
@@ -3462,13 +3462,10 @@ pub struct Status {
     pub deleted: Vec<PathBuf>,
 }
 
-/// Run `git status --porcelain` in `dir` and parse the output into a
-/// [`Status`] snapshot. Used by [`AllocatedClone::status`]; pulled out
-/// so the parser stays a pure function of the porcelain bytes (handy
-/// for unit-testing with synthetic input).
+/// Read a NUL-delimited snapshot so Git emits unquoted paths.
 fn status(dir: &Path) -> io::Result<Status> {
     let output = git_command()
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain=v1", "-z"])
         .current_dir(dir)
         .output()?;
     if !output.status.success() {
@@ -3478,58 +3475,46 @@ fn status(dir: &Path) -> io::Result<Status> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    Ok(parse_status_porcelain(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    Ok(parse_status_porcelain(&output.stdout))
 }
 
-/// Parse `git status --porcelain` (v1) stdout into a [`Status`].
-///
-/// Each non-empty line has the form `XY<space>path` where `X` is the
-/// index status and `Y` is the worktree status. Untracked files are
-/// `??`; renames are `R  old -> new` (we record the new path).
-///
-/// Bucketing follows the rules documented on [`Status`]: a file can
-/// land in multiple buckets when both columns carry status.
-fn parse_status_porcelain(stdout: &str) -> Status {
+/// Parse `git status --porcelain=v1 -z` into the buckets on [`Status`].
+fn parse_status_porcelain(stdout: &[u8]) -> Status {
+    use std::os::unix::ffi::OsStrExt;
+
     let mut out = Status::default();
-    for line in stdout.lines() {
-        // Porcelain v1 line: two status chars, a space, then the path.
-        // Anything shorter is malformed; skip defensively.
-        if line.len() < 4 {
+    let mut fields = stdout.split(|&byte| byte == 0);
+    while let Some(field) = fields.next() {
+        let &[x, y, b' ', ref name @ ..] = field else {
             continue;
-        }
-        let bytes = line.as_bytes();
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        if bytes[2] != b' ' {
-            continue;
-        }
-        let path_part = &line[3..];
-        // Rename / copy: "<old> -> <new>". Record the destination.
-        let path = match path_part.split_once(" -> ") {
-            Some((_old, new)) => PathBuf::from(new),
-            None => PathBuf::from(path_part),
         };
+        if name.is_empty() {
+            continue;
+        }
+        // With -z, the destination comes first, followed by a separate source.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            fields.next();
+        }
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(name));
         // Untracked is exclusively `??` and never co-occurs with other
         // statuses — short-circuit so we don't double-bucket it as
         // staged-`?` or worktree-`?`.
-        if x == '?' && y == '?' {
+        if x == b'?' && y == b'?' {
             out.untracked.push(path);
             continue;
         }
         // Index column: anything other than space (or `?`, handled
         // above) means the index differs from HEAD.
-        if x != ' ' && x != '?' {
+        if x != b' ' && x != b'?' {
             out.staged.push(path.clone());
         }
         // Worktree column: 'M' is modification, 'D' is deletion. Other
         // worktree codes (e.g. 'U' unmerged) don't fit the documented
         // buckets and are left to a future expansion.
-        if y == 'M' {
+        if y == b'M' {
             out.modified.push(path.clone());
         }
-        if y == 'D' || x == 'D' {
+        if y == b'D' || x == b'D' {
             out.deleted.push(path);
         }
     }
@@ -6785,7 +6770,7 @@ impl AllocatedClone {
     }
 
     /// Snapshot of the working tree and index, parsed from
-    /// `git status --porcelain`.
+    /// `git status --porcelain=v1 -z`.
     ///
     /// Stricter callers can keep using [`Self::is_clean`] /
     /// [`Self::has_uncommitted_changes`] as cheap predicates; `status`
@@ -8076,6 +8061,49 @@ mod tests {
         assert!(status.untracked.is_empty());
     }
 
+    #[test]
+    fn allocated_clone_status_preserves_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = create_source_repo(tmp.path());
+        let rd = setup_repo(tmp.path(), "repo", &source);
+        let base = head_commit(&source_repo(&rd));
+        let clone = Pool::open(tmp.path())
+            .repo("repo")
+            .allocate(&tmp.path().join("alloc"), &base)
+            .unwrap();
+
+        let mut names = vec![
+            PathBuf::from("two words"),
+            PathBuf::from("a -> b"),
+            PathBuf::from("tab\there"),
+            PathBuf::from("line\nbreak"),
+            PathBuf::from("a\"quote"),
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"raw\xff")),
+        ];
+        for name in &names {
+            fs::write(clone.path().join(name), "scratch").unwrap();
+        }
+        assert!(!clone.has_uncommitted_changes().unwrap());
+        let mut status = clone.status().unwrap();
+        names.sort();
+        status.untracked.sort();
+        assert_eq!(status.untracked, names);
+
+        let dest = "renamed -> file\n";
+        run_git(clone.path(), &["config", "status.renames", "true"]).unwrap();
+        run_git(clone.path(), &["mv", "README.md", dest]).unwrap();
+        fs::write(clone.path().join(dest), "unstaged edit").unwrap();
+        assert!(clone.has_uncommitted_changes().unwrap());
+        let mut status = clone.status().unwrap();
+        status.untracked.sort();
+        assert_eq!(status.untracked, names);
+        assert_eq!(status.staged, [PathBuf::from(dest)]);
+        assert_eq!(status.modified, [PathBuf::from(dest)]);
+        assert!(status.deleted.is_empty());
+    }
+
     /// `AllocatedClone::status` reports a mixed working tree exactly
     /// once per (file, bucket) pair — including the dual-bucket `MM`
     /// case (staged change with further unstaged edits lands in both
@@ -8165,23 +8193,30 @@ mod tests {
     #[test]
     fn parse_status_porcelain_dual_column_cases() {
         // Staged deletion: D in index, space in worktree.
-        let s = parse_status_porcelain("D  gone.txt\n");
+        let s = parse_status_porcelain(b"D  gone.txt\0");
         assert_eq!(s.staged, vec![PathBuf::from("gone.txt")]);
         assert_eq!(s.deleted, vec![PathBuf::from("gone.txt")]);
         assert!(s.modified.is_empty());
         assert!(s.untracked.is_empty());
 
         // Added to index then deleted in worktree.
-        let s = parse_status_porcelain("AD added_then_gone.txt\n");
+        let s = parse_status_porcelain(b"AD added_then_gone.txt\0");
         assert_eq!(s.staged, vec![PathBuf::from("added_then_gone.txt")]);
         assert_eq!(s.deleted, vec![PathBuf::from("added_then_gone.txt")]);
 
-        // Rename: record the new path only.
-        let s = parse_status_porcelain("R  old.txt -> new.txt\n");
-        assert_eq!(s.staged, vec![PathBuf::from("new.txt")]);
+        // Sources can look like status records. Skip exactly one per rename or copy.
+        let s = parse_status_porcelain(
+            b"R  new.txt\0?? old.txt\0C  copy.txt\0 M source.txt\0MM a -> b\0",
+        );
+        assert_eq!(
+            s.staged,
+            ["new.txt", "copy.txt", "a -> b"].map(PathBuf::from)
+        );
+        assert_eq!(s.modified, [PathBuf::from("a -> b")]);
+        assert!(s.untracked.is_empty());
 
         // Untracked never co-occurs with other buckets.
-        let s = parse_status_porcelain("?? scratch.txt\n");
+        let s = parse_status_porcelain(b"?? scratch.txt\0");
         assert_eq!(s.untracked, vec![PathBuf::from("scratch.txt")]);
         assert!(s.staged.is_empty());
     }
