@@ -6927,15 +6927,34 @@ pub struct OwnershipRecord {
     pub pool_dir: PathBuf,
     /// Name of the repo within the pool.
     pub name: String,
-    /// Allocation identity. Tokenless legacy rows cannot establish ownership.
-    #[serde(default)]
-    token: Option<String>,
     /// Absolute destination of the allocated clone.
     pub dest: PathBuf,
     /// Commit SHA the clone was checked out to at acquisition time.
     pub commit: String,
     /// Unix timestamp (seconds) when the record was created.
     pub acquired_at: u64,
+}
+
+impl OwnershipRecord {
+    /// Describe a clone to repair its session index with [`record_ownership`].
+    /// Only [`RepoPool::allocate_for_session`] can establish ownership.
+    pub fn new(pool_dir: PathBuf, name: String, dest: PathBuf, commit: String) -> Self {
+        Self {
+            pool_dir,
+            name,
+            dest,
+            commit,
+            acquired_at: now_unix_secs(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct IndexEntry {
+    #[serde(flatten)]
+    record: OwnershipRecord,
+    #[serde(default)]
+    token: Option<String>,
 }
 
 struct Session<'a> {
@@ -6964,7 +6983,7 @@ impl Session<'_> {
         self.state_dir.join(format!("{}.json", self.id))
     }
 
-    fn read(&self) -> io::Result<Vec<OwnershipRecord>> {
+    fn read(&self) -> io::Result<Vec<IndexEntry>> {
         match std::fs::read(self.path()) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -6972,7 +6991,7 @@ impl Session<'_> {
         }
     }
 
-    fn update(&self, change: impl FnOnce(&mut Vec<OwnershipRecord>)) -> io::Result<()> {
+    fn update(&self, change: impl FnOnce(&mut Vec<IndexEntry>)) -> io::Result<()> {
         let path = self.path();
         let _lock = PoolLock::acquire_session(&path)?;
         let mut records = self.read()?;
@@ -6991,36 +7010,40 @@ impl Session<'_> {
             return Err(io::Error::other("invalid repo directory"));
         };
         self.update(|records| {
-            records.retain(|r| r.dest != dest || r.pool_dir != pool || r.name != name);
-            records.push(OwnershipRecord {
-                pool_dir: pool.to_owned(),
-                name: name.into(),
-                dest: dest.to_owned(),
-                commit: commit.into(),
-                acquired_at: now_unix_secs(),
+            records.retain(|r| {
+                r.record.dest != dest || r.record.pool_dir != pool || r.record.name != name
+            });
+            records.push(IndexEntry {
+                record: OwnershipRecord::new(
+                    pool.to_owned(),
+                    name.into(),
+                    dest.to_owned(),
+                    commit.into(),
+                ),
                 token: Some(token.into()),
             });
         })
     }
 }
 
-impl OwnershipRecord {
+impl IndexEntry {
     fn live(&self, id: &str) -> io::Result<bool> {
         let Some(token) = &self.token else {
             return Ok(false);
         };
-        if !self.pool_dir.is_absolute()
-            || !self.dest.is_absolute()
-            || Path::new(&self.name).file_name() != Some(self.name.as_ref())
+        let row = &self.record;
+        if !row.pool_dir.is_absolute()
+            || !row.dest.is_absolute()
+            || Path::new(&row.name).file_name() != Some(row.name.as_ref())
         {
             return Ok(false);
         }
-        let repo = self.pool_dir.join(&self.name);
+        let repo = row.pool_dir.join(&row.name);
         if !repo.try_exists()? {
             return Ok(false);
         }
         let _lock = PoolLock::acquire(&repo)?;
-        let record = match read_allocation_record(&allocation_record_path(&repo, &self.dest)) {
+        let record = match read_allocation_record(&allocation_record_path(&repo, &row.dest)) {
             Ok(record) => record,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e),
@@ -7030,8 +7053,47 @@ impl OwnershipRecord {
         {
             return Ok(false);
         }
-        record.validate(&self.dest)
+        record.validate(&row.dest)
     }
+}
+
+/// Repair an index from an existing session allocation. A path alone
+/// cannot claim an anonymous allocation or transfer another owner's clone.
+pub fn record_ownership(
+    state_dir: &Path,
+    session_id: &str,
+    record: OwnershipRecord,
+) -> Result<(), CloneError> {
+    validate_session_id(session_id)?;
+    let repo = record.pool_dir.join(record.name).canonicalize()?;
+    let dest = destination(&record.dest)?;
+    let _lock = PoolLock::acquire(&repo)?;
+    let allocation = read_allocation_record(&allocation_record_path(&repo, &dest))?;
+    if !allocation.validate(&dest)? || allocation.owner != Owner::Session(session_id.to_owned()) {
+        return Err(io::Error::other("no matching session allocation").into());
+    }
+    let token = allocation
+        .token
+        .as_deref()
+        .ok_or_else(|| io::Error::other("missing allocation token"))?;
+    Session {
+        state_dir,
+        id: session_id,
+    }
+    .publish(&repo, &dest, &allocation.base_commit, token)?;
+    Ok(())
+}
+
+/// Prune stale ownership entries after release. Refuse to clear an active
+/// allocation, including a newer one that reused the same path.
+pub fn clear_ownership(state_dir: &Path, session_id: &str, dest: &Path) -> Result<(), CloneError> {
+    if list_ownership(state_dir, session_id)?
+        .iter()
+        .any(|r| r.dest == dest)
+    {
+        return Err(io::Error::other("cannot clear an active allocation").into());
+    }
+    Ok(())
 }
 
 /// List allocations whose owner, token and physical destination match this
@@ -7053,7 +7115,7 @@ pub fn list_ownership(
     let mut stale = Vec::new();
     for record in session.read()? {
         if record.live(session_id)? {
-            live.push(record);
+            live.push(record.record);
         } else {
             stale.push(record);
         }

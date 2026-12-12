@@ -507,3 +507,24 @@ fn missing_reservation_recovery_is_idempotent_and_never_deletes_a_clone() {
     new.clone().release().unwrap();
     new.abandon().unwrap();
 }
+
+#[test]
+fn index_repair_cannot_transfer_or_hide_an_allocation() {
+    use clone_pool::{clear_ownership, list_ownership, record_ownership};
+    let h = common::Harness::setup(0);
+    let repo = h.pool().repo("alpha");
+    let dest = h.work_dir.join("work");
+    let state = h.work_dir.join("state");
+    let clone = repo
+        .allocate_for_session(&dest, h.anchor(), &state, "Alice")
+        .unwrap();
+    let row = list_ownership(&state, "Alice").unwrap().pop().unwrap();
+    std::fs::remove_file(state.join("Alice.json")).unwrap();
+    assert!(record_ownership(&state, "Bob", row.clone()).is_err());
+    record_ownership(&state, "Alice", row).unwrap();
+    assert!(clear_ownership(&state, "Alice", &dest).is_err());
+    assert_eq!(list_ownership(&state, "Alice").unwrap().len(), 1);
+    clone.release_for_session("Alice").unwrap();
+    clear_ownership(&state, "Alice", &dest).unwrap();
+    assert!(list_ownership(&state, "Alice").unwrap().is_empty());
+}

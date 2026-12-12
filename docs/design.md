@@ -651,6 +651,10 @@ removing only exact matches from the latest index. Writers serialize
 on `<id>.lock` and atomically replace the JSON with a synced file from
 the same directory. A malformed index raises an error. Preserve it for
 inspection and recover known clones using their allocation records.
+`record_ownership` can rebuild a missing entry for the verified owner.
+`clear_ownership` prunes stale entries and refuses to hide a live clone.
+The token is internal to the index. The public listing keeps its path,
+repository, commit and timestamp fields.
 
 Before upgrading, resolve outstanding sessions with the matching binary.
 Tokenless index entries are pruned on read. An allocation with unknown
