@@ -52,15 +52,13 @@ fn additional_context(out: &Output) -> String {
         .to_string()
 }
 
-/// Seed `<state>/<owner>.json` with one record whose absolute `dest` exists.
-fn seed(state: &Path, owner: &str, dest: &Path) {
-    std::fs::create_dir_all(state).unwrap();
-    std::fs::create_dir_all(dest).unwrap();
-    let records = serde_json::json!([{
-        "pool_dir": "/pool", "name": "r", "dest": dest,
-        "commit": "c", "acquired_at": 0,
-    }]);
-    std::fs::write(state.join(format!("{owner}.json")), records.to_string()).unwrap();
+mod common;
+
+fn seed(h: &common::Harness, state: &Path, owner: &str, dest: &Path) {
+    h.pool()
+        .repo("alpha")
+        .allocate_for_session(dest, h.anchor(), state, owner)
+        .unwrap();
 }
 
 #[test]
@@ -168,8 +166,9 @@ fn stop_hooks_only_block_on_the_finishing_agents_own_clones() {
     let state = tmp.path().join("state");
     let main_dest = tmp.path().join("main-dest");
     let sub_dest = tmp.path().join("sub-dest");
-    seed(&state, "sess1", &main_dest);
-    seed(&state, "sess1--agent-a1b2", &sub_dest);
+    let h = common::Harness::setup(0);
+    seed(&h, &state, "sess1", &main_dest);
+    seed(&h, &state, "sess1--agent-a1b2", &sub_dest);
     let path = path_with_binary();
 
     let main_stop = run_hook(
@@ -204,13 +203,27 @@ fn stop_hooks_only_block_on_the_finishing_agents_own_clones() {
     );
     assert_eq!(other_sub.status.code(), Some(0));
     assert!(other_sub.stderr.is_empty());
+
+    h.pool().repo("alpha").discard(&main_dest).unwrap();
+    seed(&h, &state, "Carol", &main_dest);
+    let stop = |id| {
+        run_hook(
+            "stop-guard.sh",
+            &state,
+            &path,
+            &serde_json::json!({"hook_event_name":"Stop","session_id":id}).to_string(),
+        )
+    };
+    assert!(stop("sess1").status.success());
+    assert_eq!(stop("Carol").status.code(), Some(2));
 }
 
 #[test]
 fn stop_hook_fails_open_silently() {
     let tmp = tempfile::TempDir::new().unwrap();
     let state = tmp.path().join("state");
-    seed(&state, "sess1", &tmp.path().join("dest"));
+    let h = common::Harness::setup(0);
+    seed(&h, &state, "sess1", &tmp.path().join("dest"));
     let tools = tempfile::TempDir::new().unwrap();
     for (path, payload) in [
         (path_with_binary(), "not json"),

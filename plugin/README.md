@@ -34,16 +34,19 @@ because Codex has no `CLAUDE_ENV_FILE`, and an environment variable would
 leak the parent's id into every subagent anyway.
 
 `stop-guard.sh` derives the same owner id from its own payload and checks
-only that owner's clones. So a subagent is blocked until it releases its
-clones, and a parent — including one whose turn ends while a background
-subagent still holds a clone — is never blocked by a subagent's clones.
+only that owner's clones. The CLI
+[verifies each allocation](../docs/design.md#session-ownership)
+so a path reused by another owner cannot block the first agent.
+A subagent's outstanding clones block only that subagent, even when
+its parent finishes while the subagent is still running.
 
 ## Hook contracts
 
 - Both scripts fail open: exit 0 with no output when `clone-pool` or `jq`
   is missing, stdin is malformed, a required id is absent, or an id
   contains anything outside `[A-Za-z0-9_-]` (a `session_id` also may not
-  start with `-` or contain `--agent-`).
+  start with `-` or contain `--agent-`). The Stop guard also fails open if
+  the CLI cannot read the index or verify an allocation.
 - Ownership follows the owner id, not the conversation. Anything that
   gives an agent a new `session_id` — `/clear` or `--fork-session` in
   Claude Code — leaves clones acquired under the old id outside every stop
@@ -55,8 +58,8 @@ subagent still holds a clone — is never blocked by a subagent's clones.
   owner id has any. It never releases or discards anything itself.
 - Sessions that never run `clone-pool acquire --session` — including
   agents whose working clone an orchestrator allocates and releases
-  through the library — have no records, so the stop hooks never block
-  them.
+  through the anonymous library API — have no records, so the stop hooks
+  never block them.
 
 ## Install
 

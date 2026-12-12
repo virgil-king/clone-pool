@@ -90,9 +90,9 @@ clone-pool status /tmp/mypool
 | `add <pool-dir> <name> <url> [--branch <b>]` | Create the mirror for a new repo in the pool, for `<b>` or the source's default branch. |
 | `ensure <pool-dir> <name> --branch <b>` | Resolve branch `<b>` to upstream's current tip and land it in the mirror. Prints the SHA. |
 | `acquire <pool-dir> <name> <dest> --commit <sha> [--session <id>]` | Allocate a clone at `<dest>`, checked out to `<sha>`. With `--session`, records durable ownership (canonicalized to an absolute path) so `sessions`/a `Stop` hook can find it later. |
-| `release <clone-dir> <pool-dir> <name> [--session <id>]` | Return a clone to the pool's recycled slots. Fails on dirty tracked files, and on a clone whose `acquire` was killed before it finished: `abandon` that one instead. With `--session`, clears the ownership record from `acquire --session` (must match). |
+| `release <clone-dir> <pool-dir> <name> [--session <id>]` | Return a clone to the pool's recycled slots. Fails on dirty tracked files, and on a clone whose `acquire` was killed before it finished: `abandon` that one instead. Supply the same `--session` as on acquire, or omit it on both commands. |
 | `discard <clone-dir> <pool-dir> <name>` | Hard-reset and clean to throw away in-progress work. |
-| `abandon <clone-dir> <pool-dir> <name>` | Remove a clone and its allocation record, keeping nothing, so the path can be acquired again: for a clone that cannot be released (unfinished, broken, or its directory already deleted, which leaves the path reserved). A session's ownership record for it is pruned with the directory. |
+| `abandon <clone-dir> <pool-dir> <name>` | Remove a clone and its allocation record, keeping nothing, so the path can be acquired again: for a clone that cannot be released (unfinished, broken, or its directory already deleted, which leaves the path reserved). The next session listing prunes this allocation. |
 | `validate <clone-dir> <pool-dir> <name> --commit <sha>` | Check the clone is clean and contains `<sha>`. Exits 1 on problems. |
 | `status <pool-dir>` | Show each mirror's HEAD and recycled slot count. |
 | `clean <pool-dir> [<name>]` | Remove recycled slots for one repo or all repos. Mirrors are kept. |
@@ -226,17 +226,15 @@ those errors.
 
 ## Session ownership & the agent plugin
 
-`acquire --session <id>` / `release --session <id>` record and clear a
-durable ownership entry (one JSON file per owner id under
-`$CLONE_POOL_STATE_DIR`, default `~/.clone-pool/sessions`), so a later
-process can ask `clone-pool sessions <id>` what that owner still holds.
-It is separate from the pool's allocation records: an owner id doesn't
-correspond to one OS process. A record outlives an agent that is killed
-before releasing; list it with `clone-pool sessions <id>`, then `release`
-the clone, or `abandon` it if it cannot be released. Deleting the
-directory instead prunes the session record on the next read, but leaves
-the allocation record, which keeps the path reserved until it is
-abandoned.
+`acquire --session <id>` binds a clone to a caller-supplied ID, such as
+an agent session or a CI job. Use the same ID for `release --session <id>`.
+Anonymous clones use plain `acquire` and `release`. The session-aware library
+methods are `RepoPool::allocate_for_session` and `AllocatedClone::release_for_session`.
+
+Run `clone-pool sessions <id>` to find outstanding clones across pools.
+Use the same `$CLONE_POOL_STATE_DIR` (default `~/.clone-pool/sessions`)
+for acquisition and listing. See [session ownership](docs/design.md#session-ownership)
+for ID rules, recovery and migration.
 
 `plugin/` bundles this into an agent plugin for Claude Code and Codex: a
 skill teaching the acquire/commit/release workflow, plus hooks that give

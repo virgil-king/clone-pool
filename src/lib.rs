@@ -41,7 +41,7 @@
 //!
 //! ## Session ownership
 //!
-//! [`record_ownership`], [`clear_ownership`], and [`list_ownership`]
+//! [`RepoPool::allocate_for_session`], [`AllocatedClone::release_for_session`], and [`list_ownership`]
 //! durably track which clones a caller-supplied session id has acquired
 //! but not yet released, independently of process liveness; see
 //! `docs/design.md` ("Session ownership").
@@ -72,7 +72,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io;
-use std::io::{Read, Seek, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -194,11 +193,8 @@ impl PoolLock {
         Ok(lock)
     }
 
-    /// Acquire the session-ownership-registry lock for `state_file`.
-    /// Blocks until available. Creates the parent directory and the file
-    /// itself if needed. Locks a file under the session-registry's own
-    /// state directory (entirely outside any pool's directory tree) — it
-    /// never nests with the pool lock or the retain lock.
+    /// Lock a stable sibling of the replaceable index. When nested,
+    /// always acquire the pool lock first.
     fn acquire_session(state_file: &Path) -> io::Result<Self> {
         debug!(
             target: "clone_pool::lock",
@@ -208,7 +204,7 @@ impl PoolLock {
         if let Some(parent) = state_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let lock = Self::acquire_file(state_file, "session")?;
+        let lock = Self::acquire_file(&state_file.with_extension("lock"), "session")?;
         debug!(target: "clone_pool::lock", "PoolLock: session flock acquired");
         Ok(lock)
     }
@@ -275,11 +271,6 @@ impl PoolLock {
             );
         }
         Ok(Self { file })
-    }
-
-    /// Access the locked file for reading/writing its contents.
-    fn file(&mut self) -> &mut File {
-        &mut self.file
     }
 }
 
@@ -1751,7 +1742,7 @@ enum AllocationClaim {
 #[tracing::instrument(
     level = "info",
     name = "allocate",
-    skip(repo_dir, dest, base_commit, upstream),
+    skip(repo_dir, dest, base_commit, upstream, session),
     fields(
         repo_dir = %repo_dir.display(),
         dest = %dest.display(),
@@ -1764,6 +1755,7 @@ fn allocate_from(
     dest: &Path,
     base_commit: &str,
     upstream: Option<&str>,
+    session: Option<Session<'_>>,
 ) -> Result<(PathBuf, String), CloneError> {
     let physical = destination(dest)?;
     let dest = physical.as_path();
@@ -1807,6 +1799,7 @@ fn allocate_from(
             base_commit,
             &token,
             &mut reserved,
+            session,
         );
         if let Err(e) = &claimed {
             // Failure during the claim phase (anchor / reservation /
@@ -1853,6 +1846,7 @@ fn claim_destination(
     base_commit: &str,
     token: &str,
     reserved: &mut bool,
+    session: Option<Session<'_>>,
 ) -> Result<AllocationClaim, CloneError> {
     // A mirror built without the push refusal gets it before the clone
     // this call hands out can push.
@@ -1870,7 +1864,7 @@ fn claim_destination(
     // creates `dest` empty: from here on, `dest` and its record are this
     // call's own, and the claim-failure cleanup in `allocate_from` removes
     // only those.
-    reserve_destination(repo_dir, dest, base_commit, token)?;
+    reserve_destination(repo_dir, dest, base_commit, token, session)?;
     *reserved = true;
 
     let cd = clones_dir(repo_dir);
@@ -2439,7 +2433,7 @@ fn commit_by_object_id(dir: &Path, input: &str) -> io::Result<Option<String>> {
 /// [`allocate_from`] for an unbound handle. Test shorthand.
 #[cfg(test)]
 fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Result<(), CloneError> {
-    allocate_from(repo_dir, dest, base_commit.as_ref(), None).map(drop)
+    allocate_from(repo_dir, dest, base_commit.as_ref(), None, None).map(drop)
 }
 
 /// Resolve an allocation's `input` the way its handle resolves names:
@@ -4173,6 +4167,8 @@ struct AllocationRecord {
     /// allocated it whenever another adopts it, so that process's liveness
     /// says nothing about whether the clone is in use.
     pid: u32,
+    #[serde(default)]
+    owner: Owner,
     dest_path: PathBuf,
     #[serde(default)]
     directory: Option<DirectoryId>,
@@ -4205,9 +4201,17 @@ fn record_without_finished_flag() -> bool {
     true
 }
 
-/// Version 2 requires a physical key and records directory identity.
-/// A version 1 reservation can still protect a path or be cleared if absent.
-const ALLOCATION_RECORD_SCHEMA_VERSION: u32 = 2;
+/// An absent owner field cannot prove that a clone was acquired anonymously.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Owner {
+    #[default]
+    Unknown,
+    Anonymous,
+    Session(String),
+}
+
+/// Version 3 distinguishes anonymous and session acquisitions.
+const ALLOCATION_RECORD_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AllocationEnvelope {
@@ -4372,6 +4376,7 @@ fn reserve_destination(
     dest: &Path,
     base_commit: &str,
     token: &str,
+    session: Option<Session<'_>>,
 ) -> Result<(), CloneError> {
     match read_allocation_record(&allocation_record_path(repo_dir, dest)) {
         Ok(record) if !dest_exists(dest)? => {
@@ -4402,10 +4407,16 @@ fn reserve_destination(
     if destination(dest)? != dest {
         return Err(io::Error::other("allocation parent changed during reservation").into());
     }
-    // The record goes first, so a process killed before or after `dest`
-    // is made leaves an unfinished record for reclaim or `discard` to
-    // resolve, never a directory nothing accounts for.
-    write_allocation_record(repo_dir, dest, base_commit, token)?;
+    // Publish the index first. A reader must take this pool lock before
+    // deciding that the new token is stale.
+    let owner = match session {
+        Some(session) => {
+            session.publish(repo_dir, dest, base_commit, token)?;
+            Owner::Session(session.id.to_owned())
+        }
+        None => Owner::Anonymous,
+    };
+    write_allocation_record(repo_dir, dest, base_commit, token, owner)?;
     match std::fs::create_dir(dest) {
         Ok(()) => bind_directory(repo_dir, dest, DirectoryId::read(dest)?).map_err(Into::into),
         Err(e) => {
@@ -4439,10 +4450,12 @@ fn write_allocation_record(
     dest: &Path,
     base_commit: &str,
     token: &str,
+    owner: Owner,
 ) -> io::Result<()> {
     write_allocation_record_file(
         repo_dir,
         &AllocationRecord {
+            owner,
             pid: std::process::id(),
             dest_path: dest.to_path_buf(),
             directory: None,
@@ -4474,12 +4487,12 @@ fn allocation_token() -> String {
     format!("{}-{nanos}-{n}", std::process::id())
 }
 
-fn validate_allocation(repo_dir: &Path, dest: &Path, token: &str) -> io::Result<()> {
+fn validate_allocation(repo_dir: &Path, dest: &Path, token: &str) -> io::Result<AllocationRecord> {
     let record = read_allocation_record(&allocation_record_path(repo_dir, dest))?;
     if record.token.as_deref() != Some(token) || !record.validate(dest)? {
         return Err(io::Error::other("stale allocation"));
     }
-    Ok(())
+    Ok(record)
 }
 
 /// Whether the record for `dest` is the one the allocation `token` names
@@ -4638,6 +4651,8 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
     })?;
     if env.schema_version == 1 {
         env.record.directory = None;
+    } else if env.schema_version == 2 {
+        env.record.owner = Owner::Unknown;
     } else if env.schema_version != ALLOCATION_RECORD_SCHEMA_VERSION {
         return Err(io::Error::other(format!(
             "allocation record {} has schema_version {} (expected {})",
@@ -5599,11 +5614,37 @@ impl RepoPool {
         dest: &Path,
         base_commit: impl AsRef<str>,
     ) -> Result<AllocatedClone, CloneError> {
+        self.allocate_inner(dest, base_commit.as_ref(), None)
+    }
+
+    /// Like [`Self::allocate`], with an owner required at release. Use
+    /// [`list_ownership`] with the same state directory to find live clones.
+    /// The id must be 1–250 ASCII letters, digits, underscores or hyphens,
+    /// without a leading hyphen. Invalid ids and index write failures
+    /// precede reservation. Callers supply ids on trust.
+    pub fn allocate_for_session(
+        &self,
+        dest: &Path,
+        base_commit: impl AsRef<str>,
+        state_dir: &Path,
+        id: &str,
+    ) -> Result<AllocatedClone, CloneError> {
+        validate_session_id(id)?;
+        self.allocate_inner(dest, base_commit.as_ref(), Some(Session { state_dir, id }))
+    }
+
+    fn allocate_inner(
+        &self,
+        dest: &Path,
+        base_commit: &str,
+        session: Option<Session<'_>>,
+    ) -> Result<AllocatedClone, CloneError> {
         let (dest, token) = allocate_from(
             &self.root,
             dest,
-            base_commit.as_ref(),
+            base_commit,
             self.upstream.as_deref(),
+            session,
         )?;
         Ok(AllocatedClone {
             path: dest,
@@ -6419,7 +6460,8 @@ impl RepoPool {
 /// clone; it is a typed wrapper for `path()` plus a recorded path back
 /// to the originating repo pool.
 ///
-/// Dropping without [`Self::release`] leaves an allocation record, which
+/// Dropping without [`Self::release`] or [`Self::release_for_session`]
+/// leaves an allocation record, which
 /// reserves the path until [`RepoPool::discard`] or
 /// [`RepoPool::reclaim_in`] recovers it.
 /// `release` is intentionally not run on drop because it can fail in
@@ -6488,14 +6530,17 @@ fn check_worktree(path: &Path) -> io::Result<()> {
 }
 
 impl AllocatedClone {
-    fn validate(&self) -> io::Result<()> {
-        if !self.synthetic {
+    fn validate(&self) -> io::Result<Option<AllocationRecord>> {
+        let record = if !self.synthetic {
             let token = self.token.as_deref().ok_or_else(|| {
                 io::Error::other("missing allocation token, adopt the clone again")
             })?;
-            validate_allocation(&self.repo_root, &self.path, token)?;
-        }
-        check_worktree(&self.path)
+            Some(validate_allocation(&self.repo_root, &self.path, token)?)
+        } else {
+            None
+        };
+        check_worktree(&self.path)?;
+        Ok(record)
     }
 
     /// Absolute clone path. Allocation and adoption resolve parent symlinks.
@@ -6690,7 +6735,8 @@ impl AllocatedClone {
         status(&self.path).map_err(CloneError::from)
     }
 
-    /// Return the clone to the pool's recycled slots. Consumes the
+    /// Return an anonymous clone to the pool. Session allocations require
+    /// [`Self::release_for_session`]. Consumes the
     /// handle. Fails if the clone has tracked-file changes or if the
     /// anchor check rejects it (misrouted clone).
     ///
@@ -6700,8 +6746,38 @@ impl AllocatedClone {
     /// artifacts, generated files), not tracked changes; for pools
     /// backed by repos with large build trees this can be seconds.
     pub fn release(self) -> Result<(), CloneError> {
+        self.release_as(Owner::Anonymous)
+    }
+
+    /// Release only if this handle still names the allocation and `id`
+    /// matches its owner. The session index is pruned on the next listing.
+    pub fn release_for_session(self, id: &str) -> Result<(), CloneError> {
+        validate_session_id(id)?;
+        self.release_as(Owner::Session(id.to_owned()))
+    }
+
+    fn release_as(self, owner: Owner) -> Result<(), CloneError> {
         let lock = PoolLock::acquire(&self.repo_root)?;
-        self.validate()?;
+        if self.synthetic && allocation_record_path(&self.repo_root, &self.path).try_exists()? {
+            return Err(io::Error::other("test handle cannot release a live allocation").into());
+        }
+        if let Some(record) = self.validate()? {
+            if !record.finished {
+                return Err(CloneError::UnfinishedAllocation { path: self.path });
+            }
+            if record.owner == Owner::Unknown {
+                return Err(io::Error::other(
+                    "unknown allocation owner: save work and abandon the verified clone",
+                )
+                .into());
+            }
+            if record.owner != owner {
+                return Err(io::Error::other(
+                    "session mismatch: --session must match acquire, including omission",
+                )
+                .into());
+            }
+        }
         release_locked(&self.path, &self.repo_root, &lock).map_err(CloneError::from)
     }
 }
@@ -6770,12 +6846,10 @@ pub struct OwnershipRecord {
     pub pool_dir: PathBuf,
     /// Name of the repo within the pool.
     pub name: String,
-    /// Absolute path to the allocated clone. Must be absolute: this is
-    /// what lets `list_ownership`'s self-heal recognize the clone as
-    /// gone (and prune the record) once it's released — a relative
-    /// path resolved against the wrong working directory would never
-    /// be recognized as stale, so it would linger forever instead of
-    /// self-healing.
+    /// Allocation identity. Tokenless legacy rows cannot establish ownership.
+    #[serde(default)]
+    token: Option<String>,
+    /// Absolute destination of the allocated clone.
     pub dest: PathBuf,
     /// Commit SHA the clone was checked out to at acquisition time.
     pub commit: String,
@@ -6783,114 +6857,130 @@ pub struct OwnershipRecord {
     pub acquired_at: u64,
 }
 
-impl OwnershipRecord {
-    /// Stamps `acquired_at` as the current Unix time.
-    pub fn new(pool_dir: PathBuf, name: String, dest: PathBuf, commit: String) -> Self {
-        Self {
-            pool_dir,
-            name,
-            dest,
-            commit,
-            acquired_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        }
-    }
+struct Session<'a> {
+    state_dir: &'a Path,
+    id: &'a str,
 }
 
-fn validate_session_id(session_id: &str) -> io::Result<()> {
-    if session_id.is_empty() || session_id.contains(['/', '\\']) || session_id.contains("..") {
+fn validate_session_id(id: &str) -> io::Result<()> {
+    if id.is_empty()
+        || id.len() > 250
+        || id.starts_with('-')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid session id: {session_id:?}"),
+            format!("invalid session id: {id:?}"),
         ));
     }
     Ok(())
 }
 
-fn session_file(state_dir: &Path, session_id: &str) -> PathBuf {
-    state_dir.join(format!("{session_id}.json"))
-}
-
-/// Read all records for the locked session file, pruning (and persisting
-/// the removal of) any whose `dest` is an absolute path that no longer
-/// exists on disk. A relative `dest` is never pruned.
-fn read_ownership_pruned(lock: &mut PoolLock) -> io::Result<Vec<OwnershipRecord>> {
-    let mut contents = String::new();
-    lock.file().read_to_string(&mut contents)?;
-    let records: Vec<OwnershipRecord> = if contents.trim().is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_str(&contents)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-    };
-    let (kept, pruned): (Vec<_>, Vec<_>) = records
-        .into_iter()
-        .partition(|r| !r.dest.is_absolute() || r.dest.exists());
-    if !pruned.is_empty() {
-        write_ownership_all(lock, &kept)?;
+impl Session<'_> {
+    fn path(&self) -> PathBuf {
+        self.state_dir.join(format!("{}.json", self.id))
     }
-    Ok(kept)
-}
 
-fn write_ownership_all(lock: &mut PoolLock, records: &[OwnershipRecord]) -> io::Result<()> {
-    let json = serde_json::to_string_pretty(records)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let file = lock.file();
-    file.seek(std::io::SeekFrom::Start(0))?;
-    file.set_len(0)?;
-    file.write_all(json.as_bytes())?;
-    file.flush()
-}
-
-/// Record that `session_id` now owns `record`.
-pub fn record_ownership(
-    state_dir: &Path,
-    session_id: &str,
-    record: OwnershipRecord,
-) -> Result<(), CloneError> {
-    validate_session_id(session_id)?;
-    let mut lock = PoolLock::acquire_session(&session_file(state_dir, session_id))?;
-    let mut records = read_ownership_pruned(&mut lock)?;
-    records.push(record);
-    write_ownership_all(&mut lock, &records)?;
-    Ok(())
-}
-
-/// Clear the ownership record for `dest` under `session_id`, if any.
-/// No-op (not an error) if `session_id` has no such record — and does not
-/// create a session file that didn't already exist.
-pub fn clear_ownership(state_dir: &Path, session_id: &str, dest: &Path) -> Result<(), CloneError> {
-    validate_session_id(session_id)?;
-    let path = session_file(state_dir, session_id);
-    if !path.exists() {
-        return Ok(());
+    fn read(&self) -> io::Result<Vec<OwnershipRecord>> {
+        match std::fs::read(self.path()) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
-    let mut lock = PoolLock::acquire_session(&path)?;
-    let mut records = read_ownership_pruned(&mut lock)?;
-    let before = records.len();
-    records.retain(|r| r.dest != dest);
-    if records.len() != before {
-        write_ownership_all(&mut lock, &records)?;
+
+    fn update(&self, change: impl FnOnce(&mut Vec<OwnershipRecord>)) -> io::Result<()> {
+        let path = self.path();
+        let _lock = PoolLock::acquire_session(&path)?;
+        let mut records = self.read()?;
+        change(&mut records);
+        let mut tmp = tempfile::NamedTempFile::new_in(self.state_dir)?;
+        serde_json::to_writer_pretty(&mut tmp, &records)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        Ok(())
     }
-    Ok(())
+
+    fn publish(&self, repo_dir: &Path, dest: &Path, commit: &str, token: &str) -> io::Result<()> {
+        let root = repo_dir.canonicalize()?;
+        let (Some(pool), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err(io::Error::other("invalid repo directory"));
+        };
+        self.update(|records| {
+            records.retain(|r| r.dest != dest || r.pool_dir != pool || r.name != name);
+            records.push(OwnershipRecord {
+                pool_dir: pool.to_owned(),
+                name: name.into(),
+                dest: dest.to_owned(),
+                commit: commit.into(),
+                acquired_at: now_unix_secs(),
+                token: Some(token.into()),
+            });
+        })
+    }
 }
 
-/// List outstanding ownership records for `session_id`. Self-heals: any
-/// record whose absolute `dest` no longer exists is dropped and the file
-/// rewritten. Does not create a session file that didn't already exist.
+impl OwnershipRecord {
+    fn live(&self, id: &str) -> io::Result<bool> {
+        let Some(token) = &self.token else {
+            return Ok(false);
+        };
+        if !self.pool_dir.is_absolute()
+            || !self.dest.is_absolute()
+            || Path::new(&self.name).file_name() != Some(self.name.as_ref())
+        {
+            return Ok(false);
+        }
+        let repo = self.pool_dir.join(&self.name);
+        if !repo.try_exists()? {
+            return Ok(false);
+        }
+        let _lock = PoolLock::acquire(&repo)?;
+        let record = match read_allocation_record(&allocation_record_path(&repo, &self.dest)) {
+            Ok(record) => record,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if record.token.as_ref() != Some(token)
+            || !matches!(record.owner, Owner::Session(ref owner) if owner == id)
+        {
+            return Ok(false);
+        }
+        record.validate(&self.dest)
+    }
+}
+
+/// List allocations whose owner, token and physical destination match this
+/// session's index. Prune stale and tokenless entries on read. An unfinished
+/// reservation with a verified directory stays visible until recovery.
 pub fn list_ownership(
     state_dir: &Path,
     session_id: &str,
 ) -> Result<Vec<OwnershipRecord>, CloneError> {
     validate_session_id(session_id)?;
-    let path = session_file(state_dir, session_id);
-    if !path.exists() {
-        return Ok(Vec::new());
+    let session = Session {
+        state_dir,
+        id: session_id,
+    };
+    // Atomic replacement gives us a snapshot without holding a session
+    // lock across pool locks. Merge deletions into the latest index so
+    // another allocation at the same path survives concurrent pruning.
+    let mut live = Vec::new();
+    let mut stale = Vec::new();
+    for record in session.read()? {
+        if record.live(session_id)? {
+            live.push(record);
+        } else {
+            stale.push(record);
+        }
     }
-    let mut lock = PoolLock::acquire_session(&path)?;
-    Ok(read_ownership_pruned(&mut lock)?)
+    if !stale.is_empty() {
+        session.update(|records| records.retain(|r| !stale.contains(r)))?;
+    }
+    Ok(live)
 }
 
 /// Test-only entry points.
@@ -10345,6 +10435,7 @@ mod tests {
         let envelope = AllocationEnvelope {
             schema_version: ALLOCATION_RECORD_SCHEMA_VERSION,
             record: AllocationRecord {
+                owner: Owner::Anonymous,
                 pid,
                 dest_path: dest.to_path_buf(),
                 directory: DirectoryId::read(dest).ok(),
@@ -10655,7 +10746,17 @@ mod tests {
         let pool = RepoPool::open(&rd);
 
         let dest = tmp.path().join("reserved");
-        reserve_destination(&rd, &dest, commit.as_str(), "killed").unwrap();
+        let session = Session {
+            state_dir: tmp.path(),
+            id: "Alice",
+        };
+        {
+            let _lock = PoolLock::acquire(&rd).unwrap();
+            reserve_destination(&rd, &dest, commit.as_str(), "killed", Some(session)).unwrap();
+        }
+        let outstanding = list_ownership(tmp.path(), "Alice").unwrap();
+        assert_eq!(outstanding.len(), 1);
+        assert_eq!(outstanding[0].dest, dest);
 
         let err = pool.adopt(&dest).unwrap_err();
         assert!(
@@ -10664,6 +10765,7 @@ mod tests {
         );
         pool.discard(&dest).unwrap();
         allocate(&rd, &dest, &commit).unwrap();
+        assert!(list_ownership(tmp.path(), "Alice").unwrap().is_empty());
         pool.adopt(&dest).unwrap();
     }
 
@@ -11600,7 +11702,8 @@ mod tests {
         // `create_dir_all`.
         std::fs::write(clones_dir(&repo_dir), b"not a directory").unwrap();
         // The allocation's own record, so the restore gets as far as `clones/`.
-        write_allocation_record(&repo_dir, &dest, "8f2e0f2", "test-token").unwrap();
+        write_allocation_record(&repo_dir, &dest, "8f2e0f2", "test-token", Owner::Anonymous)
+            .unwrap();
         bind_directory(&repo_dir, &dest, DirectoryId::read(&dest).unwrap()).unwrap();
 
         let err = materialize_allocation(
@@ -11631,47 +11734,6 @@ mod tests {
         );
     }
 
-    fn ownership_record_for(dest: &Path) -> OwnershipRecord {
-        OwnershipRecord::new(
-            PathBuf::from("/pool"),
-            "myrepo".to_string(),
-            dest.to_path_buf(),
-            "deadbeef".to_string(),
-        )
-    }
-
-    #[test]
-    fn ownership_record_then_list_round_trips() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dest = tmp.path().join("dest");
-        std::fs::create_dir(&dest).unwrap();
-        record_ownership(tmp.path(), "sess1", ownership_record_for(&dest)).unwrap();
-
-        let records = list_ownership(tmp.path(), "sess1").unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].dest, dest);
-        assert_eq!(records[0].name, "myrepo");
-    }
-
-    #[test]
-    fn ownership_clear_removes_matching_record() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dest = tmp.path().join("dest");
-        std::fs::create_dir(&dest).unwrap();
-        record_ownership(tmp.path(), "sess1", ownership_record_for(&dest)).unwrap();
-
-        clear_ownership(tmp.path(), "sess1", &dest).unwrap();
-
-        assert!(list_ownership(tmp.path(), "sess1").unwrap().is_empty());
-    }
-
-    #[test]
-    fn ownership_clear_is_noop_when_absent_and_creates_no_file() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        clear_ownership(tmp.path(), "sess1", Path::new("/nope")).unwrap();
-        assert!(!tmp.path().join("sess1.json").exists());
-    }
-
     #[test]
     fn ownership_list_on_unknown_session_creates_no_file() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -11680,60 +11742,29 @@ mod tests {
     }
 
     #[test]
-    fn ownership_list_prunes_records_whose_absolute_dest_no_longer_exists() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dest = tmp.path().join("dest");
-        std::fs::create_dir(&dest).unwrap();
-        record_ownership(tmp.path(), "sess1", ownership_record_for(&dest)).unwrap();
-
-        std::fs::remove_dir(&dest).unwrap();
-
-        assert!(list_ownership(tmp.path(), "sess1").unwrap().is_empty());
-    }
-
-    #[test]
-    fn ownership_list_never_prunes_a_relative_dest() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let relative = PathBuf::from("relative/path/does/not/exist");
-        record_ownership(tmp.path(), "sess1", ownership_record_for(&relative)).unwrap();
-
-        let records = list_ownership(tmp.path(), "sess1").unwrap();
-        assert_eq!(records.len(), 1, "a relative dest must never be pruned");
-    }
-
-    #[test]
     fn ownership_rejects_invalid_session_id() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dest = tmp.path().join("dest");
-        std::fs::create_dir(&dest).unwrap();
-        assert!(record_ownership(tmp.path(), "", ownership_record_for(&dest)).is_err());
-        assert!(record_ownership(tmp.path(), "../escape", ownership_record_for(&dest)).is_err());
-        assert!(record_ownership(tmp.path(), "a/b", ownership_record_for(&dest)).is_err());
+        for id in ["", "../escape", "a/b", "-option", "a b"] {
+            assert!(validate_session_id(id).is_err());
+        }
     }
 
     #[test]
-    fn ownership_concurrent_record_calls_do_not_corrupt_the_file() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().to_path_buf();
-        let dests: Vec<PathBuf> = (0..8)
-            .map(|i| {
-                let d = tmp.path().join(format!("dest{i}"));
-                std::fs::create_dir(&d).unwrap();
-                d
-            })
-            .collect();
-
-        std::thread::scope(|scope| {
-            for dest in &dests {
-                let state_dir = state_dir.clone();
-                scope.spawn(move || {
-                    record_ownership(&state_dir, "sess1", ownership_record_for(dest)).unwrap();
-                });
-            }
-        });
-
-        let records = list_ownership(&state_dir, "sess1").unwrap();
-        assert_eq!(records.len(), 8);
+    fn ownership_index_without_reservation_is_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = root.join("repo");
+        let dest = root.join("dest");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        let session = Session {
+            state_dir: root,
+            id: "Alice",
+        };
+        session
+            .publish(&repo, &dest, "base", "interrupted")
+            .unwrap();
+        assert!(list_ownership(root, "Alice").unwrap().is_empty());
+        assert!(session.read().unwrap().is_empty());
     }
 }
 

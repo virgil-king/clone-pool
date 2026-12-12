@@ -278,3 +278,191 @@ fn abandon_frees_the_path_of_a_deleted_clone() {
     ok(acquire("sess3"));
     assert!(dest.join(".git").exists());
 }
+
+#[test]
+fn release_requires_the_current_owner_before_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let state = root.join("state");
+    let run = |args: &[&str]| cli(&state, root, args);
+    std::fs::create_dir(root.join("src")).unwrap();
+    let sha = init_source_repo(&root.join("src"));
+    assert!(
+        run(&["add", "pool", "repo", root.join("src").to_str().unwrap()])
+            .status
+            .success()
+    );
+    let acquire = |id| {
+        run(&[
+            "acquire",
+            "pool",
+            "repo",
+            "work",
+            "--commit",
+            &sha,
+            "--session",
+            id,
+        ])
+    };
+    let release = |id| run(&["release", "work", "pool", "repo", "--session", id]);
+    let empty = |id| {
+        let out = run(&["sessions", id, "--json"]);
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "[]");
+    };
+    assert!(acquire("Alice").status.success());
+    let marker = root.join("work/untracked");
+    std::fs::write(&marker, "keep").unwrap();
+    assert!(
+        !release("Bob").status.success(),
+        "Bob released Alice's clone"
+    );
+    assert!(!run(&["release", "work", "pool", "repo"]).status.success());
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+    let index = state.join("Alice.json");
+    let snapshot = std::fs::read(&index).unwrap();
+    assert!(release("Alice").status.success());
+    std::fs::write(&index, &snapshot).unwrap();
+    assert!(acquire("Carol").status.success());
+    empty("Alice");
+    assert!(!release("Alice").status.success());
+    assert!(release("Carol").status.success());
+    assert!(acquire("Alice").status.success());
+    assert!(run(&["abandon", "work", "pool", "repo"]).status.success());
+    assert!(acquire("Carol").status.success());
+    empty("Alice");
+    assert!(!release("Alice").status.success());
+    assert!(release("Carol").status.success());
+    assert!(!acquire("../bad").status.success());
+    assert!(!root.join("work").exists());
+    assert!(run(&["acquire", "pool", "repo", "work", "--commit", &sha])
+        .status
+        .success());
+    assert!(!release("Alice").status.success());
+    assert!(run(&["release", "work", "pool", "repo"]).status.success());
+}
+
+#[test]
+fn stale_handle_and_index_cannot_follow_same_owner_to_new_allocation() {
+    let h = common::Harness::setup(0);
+    let repo = h.pool().repo("alpha");
+    let state = h.work_dir.join("state");
+    let dest = h.work_dir.join("work");
+    let acquire = || {
+        repo.allocate_for_session(&dest, h.anchor(), &state, "Alice")
+            .unwrap()
+    };
+    let stale = acquire();
+    let index = state.join("Alice.json");
+    let snapshot = std::fs::read(&index).unwrap();
+    repo.adopt(&dest)
+        .unwrap()
+        .release_for_session("Alice")
+        .unwrap();
+    let current = acquire();
+    assert!(stale.release_for_session("Alice").is_err());
+    assert!(repo.adopt(&dest).unwrap().release().is_err());
+    let live = std::fs::read(&index).unwrap();
+    std::fs::write(&index, snapshot).unwrap();
+    assert!(clone_pool::list_ownership(&state, "Alice")
+        .unwrap()
+        .is_empty());
+    std::fs::write(state.join("Bob.json"), live).unwrap();
+    assert!(clone_pool::list_ownership(&state, "Bob")
+        .unwrap()
+        .is_empty());
+    // An index can be lost. The pool still knows who can recover.
+    current.release_for_session("Alice").unwrap();
+}
+
+#[test]
+fn concurrent_pools_preserve_each_others_rows_and_replace_json_atomically() {
+    use std::os::unix::fs::MetadataExt;
+    let h = common::Harness::setup(0);
+    let state = h.work_dir.join("state");
+    let index = state.join("Alice.json");
+    let lock = state.join("Alice.lock");
+    let acquire = |name: &str, i| {
+        h.pool()
+            .repo(name)
+            .allocate_for_session(
+                &h.work_dir.join(format!("work-{i}")),
+                h.anchor(),
+                &state,
+                "Alice",
+            )
+            .unwrap()
+    };
+    let first = acquire("alpha", 0);
+    let old = std::fs::File::open(&index).unwrap();
+    let inode = lock.metadata().unwrap().ino();
+    first.release_for_session("Alice").unwrap();
+    std::thread::scope(|threads| {
+        for i in 1..=6 {
+            let acquire = &acquire;
+            threads.spawn(move || acquire(common::REPO_NAMES[i % 2], i));
+        }
+        clone_pool::list_ownership(&state, "Alice").unwrap();
+    });
+    assert_eq!(
+        clone_pool::list_ownership(&state, "Alice").unwrap().len(),
+        6
+    );
+    assert_eq!(inode, lock.metadata().unwrap().ino());
+    assert_ne!(
+        old.metadata().unwrap().ino(),
+        index.metadata().unwrap().ino()
+    );
+    assert_eq!(
+        serde_json::from_reader::<_, Vec<serde_json::Value>>(old)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn failed_index_write_and_legacy_ownership_require_safe_recovery() {
+    let h = common::Harness::setup(0);
+    let repo = h.pool().repo("alpha");
+    let state = h.work_dir.join("state");
+    let dest = h.work_dir.join("work");
+    std::fs::create_dir(&state).unwrap();
+    let index = state.join("Alice.json");
+    std::fs::write(&index, "[").unwrap();
+    let acquire = || repo.allocate_for_session(&dest, h.anchor(), &state, "Alice");
+    assert!(acquire().is_err());
+    assert!(!dest.exists());
+    assert_eq!(std::fs::read_to_string(&index).unwrap(), "[");
+    std::fs::write(&index, "[]").unwrap();
+    acquire().unwrap();
+    let path = repo
+        .root()
+        .join("allocated")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut allocation: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    allocation["schema_version"] = 2.into();
+    allocation.as_object_mut().unwrap().remove("owner");
+    std::fs::write(path, allocation.to_string()).unwrap();
+    let mut rows: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    rows[0].as_object_mut().unwrap().remove("token");
+    std::fs::write(index, rows.to_string()).unwrap();
+    assert!(clone_pool::list_ownership(&state, "Alice")
+        .unwrap()
+        .is_empty());
+    assert!(repo
+        .adopt(&dest)
+        .unwrap()
+        .release_for_session("Alice")
+        .is_err());
+    assert!(repo.adopt(&dest).unwrap().release().is_err());
+    repo.discard(&dest).unwrap();
+    acquire().unwrap().release_for_session("Alice").unwrap();
+}

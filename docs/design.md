@@ -369,9 +369,10 @@ directory or redirected parent at the recorded path fails verification.
 The pool lock coordinates pool operations. Callers must keep the filesystem
 layout stable during a call, including while Git runs.
 
-**Migration.** Use one binary version per pool. Version 2 records bind the
-directory to the reservation. Version 1 records cannot verify an existing
-directory. Before upgrading, release live clones or save their work and
+**Migration.** Use one binary version per pool. Version 3 records bind the
+directory and [owner](#session-ownership) to the reservation. Version 2
+records have directory identity but lack verified ownership. Version 1
+records cannot verify an existing directory. Before upgrading, release live clones or save their work and
 move them aside with all users stopped. For a missing clone with a matching
 absolute physical key, `discard` or scoped reclaim can clear the record.
 Inspect relative or aliased records offline and archive the corresponding
@@ -567,7 +568,8 @@ with two file locks where it must.
   use the pool until a mirror exists.
 
 The two locks never nest, so they cannot deadlock. Session ownership
-records (below) use a third lock that never nests with either.
+uses a third lock. Acquisition takes the pool lock first, then the
+session lock. Listing releases each pool lock before pruning the index.
 
 ## Garbage collection
 
@@ -614,12 +616,36 @@ failed local lookup as "not known locally" and go on to ask upstream.
 
 ## Session ownership
 
-`record_ownership`, `clear_ownership` and `list_ownership` track which
-clones a caller-supplied session id has acquired and not yet released,
-one JSON file per session under a state directory the caller chooses. A
-record whose clone directory no longer exists is pruned whenever records
-are read. This is separate from allocation records: a session can outlive
-any one process, so process liveness cannot say whether it still owns a
-clone. The CLI exposes it as `acquire --session`, `release --session` and
-`sessions`, and the agent plugin builds on it to hold each coding agent to
-releasing its own clones; see [`plugin/README.md`](../plugin/README.md).
+A session ID labels a caller across processes. It contains 1–250 ASCII
+letters, digits, underscores or hyphens and cannot start with a hyphen.
+The ID is a coordination aid among trusted callers. Anyone with access
+can supply it. Only release enforces the owner. Callers must independently
+ensure that a clone is theirs to edit, discard, abandon or reclaim.
+
+`RepoPool::allocate_for_session` validates the ID before allocation.
+Under the pool lock it publishes an entry in `<state>/<id>.json` with the
+physical pool and destination paths and a fresh token. It then reserves
+the destination with that token and owner. A failed index write leaves
+the path free. Interruption between writes leaves a stale index entry.
+Once reserved, a verified unfinished clone remains visible for recovery
+with `abandon`. See [crash recovery](#records-adoption-and-crash-recovery)
+for missing or unverifiable directories.
+
+`AllocatedClone::release_for_session` verifies the handle token, directory
+and owner under the pool lock before cleanup. Plain `release` requires
+an explicitly anonymous allocation. A matching owner can release even
+if the index was lost. After release, abandonment or reclaim, a stale
+index entry cannot confer ownership of a new clone at the same path.
+
+`list_ownership` reads a snapshot and checks each entry against the
+allocation under its pool lock. It prunes missing and stale entries by
+removing only exact matches from the latest index. Writers serialize
+on `<id>.lock` and atomically replace the JSON with a synced file from
+the same directory. A malformed index raises an error. Preserve it for
+inspection and recover known clones using their allocation records.
+
+Before upgrading, resolve outstanding sessions with the matching binary.
+Tokenless index entries are pruned on read. An allocation with unknown
+ownership (including version 2) refuses both forms of release. Save work
+and use `abandon` for verified idle clones. The [agent plugin](../plugin/README.md)
+uses the same listing for its Stop hooks.
