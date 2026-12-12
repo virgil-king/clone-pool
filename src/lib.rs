@@ -151,7 +151,7 @@ fn retain_lock_path(repo_dir: &Path) -> PathBuf {
 /// RAII exclusive `flock(2)` lock on a single lock file.
 ///
 /// The pool variant ([`PoolLock::acquire`]) is taken by [`allocate_from`],
-/// [`release`], and [`clean_clones`] to serialize their scan-and-rename
+/// [`release_locked`], and [`clean_clones`] to serialize their scan-and-rename
 /// work; the retain variant ([`PoolLock::acquire_retain`]) serializes
 /// operations on retain namespaces. They lock different files, and no code
 /// holds one while taking the other, so the pair cannot deadlock. Advisory
@@ -1650,11 +1650,11 @@ fn ensure_pool_mirror(
 }
 
 /// Read the pool anchor — a commit that every clone allocated from this
-/// pool's template must contain. Used by [`release`] to detect a clone that
+/// pool's template must contain. Used by [`release_locked`] to detect a clone that
 /// was misrouted to the wrong pool. Returns `None` if no anchor file exists.
 ///
 /// Crate-private: the anchor is internal pool state managed by
-/// [`allocate_from`] and [`release`], both of which hold the pool lock.
+/// [`allocate_from`] and [`release_locked`], both of which hold the pool lock.
 /// Exposing read/write externally would make correctness depend on
 /// callers following the locking protocol.
 fn read_pool_anchor(repo_dir: &Path) -> io::Result<Option<String>> {
@@ -1764,7 +1764,9 @@ fn allocate_from(
     dest: &Path,
     base_commit: &str,
     upstream: Option<&str>,
-) -> Result<(), CloneError> {
+) -> Result<(PathBuf, String), CloneError> {
+    let physical = destination(dest)?;
+    let dest = physical.as_path();
     // Slots clone/fetch/resolve from the pool source repo (the mirror).
     // The local variable keeps the name `template` since it threads
     // through the materialize helpers' `template` parameter unchanged.
@@ -1821,7 +1823,7 @@ fn allocate_from(
                 reserved,
                 "allocate: failed in claim phase"
             );
-            if reserved {
+            if reserved && owns_allocation_record(repo_dir, dest, &token).unwrap_or(false) {
                 let _ = std::fs::remove_dir_all(dest);
                 remove_allocation_record(repo_dir, dest);
             }
@@ -1837,7 +1839,8 @@ fn allocate_from(
         &token,
         &claim,
         upstream,
-    )
+    )?;
+    Ok((physical, token))
 }
 
 /// The claim phase of [`allocate_from`], run under the pool lock: set up the
@@ -1862,9 +1865,7 @@ fn claim_destination(
     }
     // Reserve the destination first so a crash during materialization
     // leaves a record that `discard` or `reclaim_in` can resolve. The record
-    // is keyed by `slot_id_for(dest)`, a hash of the lexically
-    // normalized path, so any spelling of `dest` finds it again;
-    // `RepoPool::allocate` passes `dest` absolute. Reserving refuses a
+    // uses the physical parent and leaf as its key. Reserving refuses a
     // path that a record holds or where anything exists, and
     // creates `dest` empty: from here on, `dest` and its record are this
     // call's own, and the claim-failure cleanup in `allocate_from` removes
@@ -1886,7 +1887,9 @@ fn claim_destination(
                 "allocate: claim resolved (recycled slot)"
             );
             // Replaces the empty directory `reserve_destination` made.
+            let id = DirectoryId::read(&slot_path)?;
             std::fs::rename(&slot_path, dest)?;
+            bind_directory(repo_dir, dest, id)?;
             Ok(AllocationClaim::RecycledSlot)
         }
         None => {
@@ -2436,7 +2439,7 @@ fn commit_by_object_id(dir: &Path, input: &str) -> io::Result<Option<String>> {
 /// [`allocate_from`] for an unbound handle. Test shorthand.
 #[cfg(test)]
 fn allocate(repo_dir: &Path, dest: &Path, base_commit: impl AsRef<str>) -> Result<(), CloneError> {
-    allocate_from(repo_dir, dest, base_commit.as_ref(), None)
+    allocate_from(repo_dir, dest, base_commit.as_ref(), None).map(drop)
 }
 
 /// Resolve an allocation's `input` the way its handle resolves names:
@@ -2822,7 +2825,7 @@ fn parse_ls_remote_line(line: &str) -> Option<(String, String)> {
 /// namespace that only shares a name prefix (`proj2` beside `proj`) is never
 /// matched. The fetch writes no `FETCH_HEAD`, does not recurse into
 /// submodules, and lands objects in the clone only — the mirror is read,
-/// never written. The refs live under `refs/retained/**`, which [`release`]
+/// never written. The refs live under `refs/retained/**`, which [`release_locked`]
 /// and [`reuse_at`] strip, so they never reach the clone's next user or
 /// outlive the commit it is moved off. It takes no lock: a retain or drop
 /// running at the same moment may be only partly visible, and the next call
@@ -3003,6 +3006,9 @@ fn materialize_allocation(
     claim: &AllocationClaim,
     upstream: Option<&str>,
 ) -> Result<(), CloneError> {
+    // Resolution may contact a remote. Check again before writing to the
+    // destination, even when the claim was valid before resolution.
+    let validate = || validate_allocation(repo_dir, dest, token);
     let claim_kind: &str = match claim {
         AllocationClaim::RecycledSlot => "RecycledSlot",
         AllocationClaim::FreshClone => "FreshClone",
@@ -3077,7 +3083,10 @@ fn materialize_allocation(
                 // `try_fetch_retain_only_commit_into` resolves to a full sha
                 // itself before fetching.
                 let retain_probe = match is_local_sha_input(repo_dir, base_commit, upstream) {
-                    Ok(true) => try_fetch_retain_only_commit_into(repo_dir, dest, base_commit),
+                    Ok(true) => {
+                        validate()?;
+                        try_fetch_retain_only_commit_into(repo_dir, dest, base_commit)
+                    }
                     Ok(false) => Ok(false),
                     Err(e) => Err(e),
                 };
@@ -3088,6 +3097,7 @@ fn materialize_allocation(
                             sha = %base_commit,
                             "materialize: retain-fast-path hit; staging from retain"
                         );
+                        validate()?;
                         return reset_to(dest, base_commit).map_err(Into::into);
                     }
                     Ok(false) => {}
@@ -3115,6 +3125,7 @@ fn materialize_allocation(
                     resolved_sha = %resolved,
                     "materialize: prepare_clone"
                 );
+                validate()?;
                 prepare_clone(dest, template, &resolved).map_err(Into::into)
             })();
             if let Err(e) = finish {
@@ -3275,6 +3286,7 @@ fn materialize_allocation(
                     sha = %base_commit,
                     "materialize: retain-fast-path used (FreshClone)"
                 );
+                validate()?;
                 clone_local(template, dest)?;
                 let retain_repo_str = retain_repo.to_str().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 retain-repo path")
@@ -3301,6 +3313,7 @@ fn materialize_allocation(
                 // always work (no `uploadpack.allowAnySHA1InWant`
                 // needed for local-path remotes).
                 run_git(dest, &["fetch", "--no-tags", retain_repo_str, &full_sha])?;
+                validate()?;
                 return reset_to(dest, base_commit).map_err(Into::into);
             }
             // No recycled clones and no retain repo hit — clone fresh
@@ -3316,6 +3329,7 @@ fn materialize_allocation(
                 "materialize: FreshClone - resolving and cloning from template"
             );
             let resolved = resolve_for_allocation(template, base_commit, upstream)?;
+            validate()?;
             clone_local(template, dest)?;
             debug!(
                 target: "clone_pool::materialize",
@@ -3331,6 +3345,7 @@ fn materialize_allocation(
             // not guaranteed to run. Probing and sha-direct fetching from
             // the template covers both cases, and is what the
             // recycled-slot arm already does.
+            validate()?;
             let res = prepare_clone(dest, template, &resolved);
             if res.is_ok() {
                 debug!(
@@ -3544,7 +3559,7 @@ fn has_uncommitted_changes(dir: &Path) -> io::Result<bool> {
 
 /// Delete every `refs/retained/**` ref from a clone's local refs.
 ///
-/// Called from [`release`] before a clone is renamed into a recycled slot,
+/// Called from [`release_locked`] before a clone is renamed into a recycled slot,
 /// so retained refs from one job never leak into the next allocator that
 /// claims the slot. The mirror is the authoritative store for retained
 /// commits — clones should never carry `refs/retained/**` of their own
@@ -3560,6 +3575,11 @@ fn strip_retained_refs(clone_dir: &Path) -> io::Result<()> {
         run_git(clone_dir, &["update-ref", "-d", &refname])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
+    release_locked(clone_dir, repo_dir, &PoolLock::acquire(repo_dir)?)
 }
 
 /// Release a repo clone back to the pool for reuse.
@@ -3581,8 +3601,7 @@ fn strip_retained_refs(clone_dir: &Path) -> io::Result<()> {
 /// scales with the *untracked* footprint of the clone (build artifacts,
 /// generated files) — not by tracked-file changes. For pools backed by
 /// repos with large build trees this can be seconds, not milliseconds.
-fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
-    let _lock = PoolLock::acquire(repo_dir)?;
+fn release_locked(clone_dir: &Path, repo_dir: &Path, _lock: &PoolLock) -> io::Result<()> {
     if let Some(anchor) = read_pool_anchor(repo_dir)? {
         if !has_commit(clone_dir, &anchor)? {
             return Err(io::Error::new(
@@ -3645,7 +3664,7 @@ fn release(clone_dir: &Path, repo_dir: &Path) -> io::Result<()> {
 /// **Destructive.** Like [`reset_to`], this discards all uncommitted
 /// work and any commits not reachable from `new_commit`. Callers that
 /// need to preserve WIP must [`retain_commits`] first (exactly as they
-/// would before [`release`]).
+/// would before [`release_locked`]).
 ///
 /// Lock scoping mirrors [`allocate_from`]: the pool lock guards only the
 /// brief check against shared pool state, and the slow git work runs
@@ -4155,6 +4174,8 @@ struct AllocationRecord {
     /// says nothing about whether the clone is in use.
     pid: u32,
     dest_path: PathBuf,
+    #[serde(default)]
+    directory: Option<DirectoryId>,
     allocated_at: u64,
     /// The commit-ish the clone was last asked for: by the allocation, or
     /// by the latest [`reuse_at`].
@@ -4168,9 +4189,7 @@ struct AllocationRecord {
     /// an unfinished clone, and [`RepoPool::discard`] and [`reclaim_in`]
     /// remove one.
     ///
-    /// A record without the field was written before it existed and is
-    /// read as finished, so a clone a live caller holds stays adoptable
-    /// across an upgrade. An older binary ignores the field.
+    /// A missing flag defaults to finished. Identity is checked separately.
     #[serde(default = "record_without_finished_flag")]
     finished: bool,
     /// Names the allocation that wrote the record ([`allocation_token`]),
@@ -4186,9 +4205,9 @@ fn record_without_finished_flag() -> bool {
     true
 }
 
-/// Schema version embedded in every written record. Bumped if the
-/// envelope structure changes; a mismatch on read yields an error.
-const ALLOCATION_RECORD_SCHEMA_VERSION: u32 = 1;
+/// Version 2 requires a physical key and records directory identity.
+/// A version 1 reservation can still protect a path or be cleared if absent.
+const ALLOCATION_RECORD_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct AllocationEnvelope {
@@ -4197,55 +4216,97 @@ struct AllocationEnvelope {
     record: AllocationRecord,
 }
 
-/// Derive the per-allocation slot id from the destination path. Hash
-/// Hash the destination path as the record's slot id.
-///
-/// Input is lexically normalized first via [`normalize_path`] so
-/// callers can pass relative (`./foo`), absolute (`/abs/foo`),
-/// dot-prefixed (`foo/./bar`), or trailing-slash (`foo/`) variants
-/// and have them all hash to the same id. Symlinks are not resolved
-/// (no filesystem I/O), so distinct paths that point through symlinks
-/// to the same directory still hash differently.
-///
-/// `canonicalize` is deliberately not used — it requires the path to
-/// exist, but [`allocate_from`] writes the record *before* materializing
-/// `dest`. Lexical normalization stays consistent across allocate /
-/// release / adopt regardless of whether `dest` exists yet.
+/// Hash only resolved destinations. A key locates a record, never authorizes it.
 fn slot_id_for(dest: &Path) -> String {
     let mut hasher = DefaultHasher::new();
-    normalize_path(dest).hash(&mut hasher);
+    dest.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
-/// Lexically normalize `p`: make absolute (resolving relatives through
-/// the current working directory), collapse `./`, resolve `..`, strip
-/// trailing slashes. No filesystem I/O — symlinks are *not* resolved.
-///
-/// Used by [`slot_id_for`] so input variations map to a single slot
-/// id. A relative path is resolved against the calling process's
-/// cwd, so a caller adopting from a different cwd than it allocated
-/// from should pass an absolute path.
-fn normalize_path(p: &Path) -> PathBuf {
-    let mut out = if p.is_absolute() {
-        PathBuf::new()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
-    };
-    for comp in p.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
+/// Resolve existing components in filesystem order. A missing suffix is
+/// safe to append only if it contains ordinary names (no dangling link or
+/// unresolved parent traversal).
+fn physical_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut prefix = absolute.as_path();
+    loop {
+        match prefix.canonicalize() {
+            Ok(real) if prefix == absolute => return Ok(real),
+            Ok(real) => return Ok(real.join(absolute.strip_prefix(prefix).unwrap())),
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && !dest_exists(prefix)?
+                    && prefix.file_name().is_some() =>
+            {
+                prefix = prefix.parent().unwrap();
             }
-            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
-                out.push(comp.as_os_str());
-            }
-            std::path::Component::Normal(name) => {
-                out.push(name);
-            }
+            Err(e) => return Err(e),
         }
     }
-    out
+}
+
+/// Keep the leaf opaque so even a dangling symlink occupies the destination.
+fn destination(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let name = absolute.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "allocation requires a directory name",
+        )
+    })?;
+    Ok(physical_path(absolute.parent().unwrap())?.join(name))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DirectoryId {
+    device: u64,
+    inode: u64,
+    created: SystemTime,
+}
+
+impl DirectoryId {
+    fn read(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir() {
+            return Err(io::Error::other(format!(
+                "expected a directory at {}",
+                path.display()
+            )));
+        }
+        // Inodes can be reused immediately after deletion.
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            created: meta.created()?,
+        })
+    }
+}
+
+impl AllocationRecord {
+    /// A missing destination permits record cleanup only. Never infer
+    /// ownership of a present directory from its name or Git history.
+    fn validate(&self, dest: &Path) -> io::Result<bool> {
+        if !self.dest_path.is_absolute()
+            || self.dest_path.as_os_str() != dest.as_os_str()
+            || destination(dest)?.as_os_str() != dest.as_os_str()
+        {
+            return Err(io::Error::other(format!(
+                "allocation path mismatch at {}",
+                dest.display()
+            )));
+        }
+        if !dest_exists(dest)? {
+            return Ok(false);
+        }
+        if self.token.is_none() || self.directory.as_ref() != Some(&DirectoryId::read(dest)?) {
+            return Err(io::Error::other(format!(
+                "missing or mismatched allocation identity at {}",
+                dest.display()
+            )));
+        }
+        Ok(true)
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -4260,7 +4321,7 @@ fn allocation_record_path(repo_dir: &Path, dest: &Path) -> PathBuf {
     allocated_dir(repo_dir).join(format!("{}.json", slot_id_for(dest)))
 }
 
-/// [`RepoPool::discard`]: under the pool lock, remove whatever is at
+/// [`RepoPool::discard`]: under the pool lock, remove the verified clone at
 /// `clone_dir`, then its allocation record. The record goes last, so a
 /// process killed part way leaves at worst a record whose clone is gone,
 /// which a second `discard` removes.
@@ -4282,21 +4343,8 @@ fn discard(repo_dir: &Path, clone_dir: &Path) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     };
-    // The path the pool made, as reclaim removes it: `clone_dir` found the
-    // record by its lexical spelling, which a `..` through a symlink can
-    // make name another directory.
-    // A record from a binary that stored a relative path names nothing
-    // reliable; fall back to the caller's.
-    let path = if record.dest_path.is_absolute() {
-        &record.dest_path
-    } else {
-        clone_dir
-    };
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path)?,
-        Ok(_) => std::fs::remove_file(path)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if record.validate(clone_dir)? {
+        std::fs::remove_dir_all(clone_dir)?;
     }
     std::fs::remove_file(&record_path)
 }
@@ -4306,8 +4354,7 @@ fn discard(repo_dir: &Path, clone_dir: &Path) -> io::Result<()> {
 /// ([`CloneError::DestinationAllocated`]) or if anything exists there
 /// ([`CloneError::DestinationExists`]), and otherwise write its unfinished
 /// record and create it as an empty directory, making its missing parents
-/// first. On success both are this allocation's own; on failure nothing is
-/// left.
+/// first. If identity cannot be persisted, leave the reservation for inspection.
 ///
 /// `create_dir` is the final existence check, so the answer cannot go
 /// stale between checking and creating.
@@ -4348,15 +4395,19 @@ fn reserve_destination(
     if dest_exists(dest)? {
         return Err(exists());
     }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
+    let parent = dest.parent().unwrap();
+    std::fs::create_dir_all(parent)?;
+    // Fail before claiming anything on filesystems without birth times.
+    DirectoryId::read(parent)?;
+    if destination(dest)? != dest {
+        return Err(io::Error::other("allocation parent changed during reservation").into());
     }
     // The record goes first, so a process killed before or after `dest`
     // is made leaves an unfinished record for reclaim or `discard` to
     // resolve, never a directory nothing accounts for.
     write_allocation_record(repo_dir, dest, base_commit, token)?;
     match std::fs::create_dir(dest) {
-        Ok(()) => Ok(()),
+        Ok(()) => bind_directory(repo_dir, dest, DirectoryId::read(dest)?).map_err(Into::into),
         Err(e) => {
             // Something outside the pool made `dest` since the check, or
             // it cannot be made: the record just written is the only
@@ -4394,12 +4445,21 @@ fn write_allocation_record(
         &AllocationRecord {
             pid: std::process::id(),
             dest_path: dest.to_path_buf(),
+            directory: None,
             allocated_at: now_unix_secs(),
             base_commit: base_commit.to_string(),
             finished: false,
             token: Some(token.to_string()),
         },
     )
+}
+
+/// Persist the identity while the claim lock is held, before Git runs.
+fn bind_directory(repo_dir: &Path, dest: &Path, id: DirectoryId) -> io::Result<()> {
+    if !update_allocation_record(repo_dir, dest, |r| r.directory = Some(id))? {
+        return Err(io::Error::other("allocation record vanished during claim"));
+    }
+    Ok(())
 }
 
 /// A token naming one allocation, unique across the processes sharing a
@@ -4414,12 +4474,24 @@ fn allocation_token() -> String {
     format!("{}-{nanos}-{n}", std::process::id())
 }
 
+fn validate_allocation(repo_dir: &Path, dest: &Path, token: &str) -> io::Result<()> {
+    let record = read_allocation_record(&allocation_record_path(repo_dir, dest))?;
+    if record.token.as_deref() != Some(token) || !record.validate(dest)? {
+        return Err(io::Error::other("stale allocation"));
+    }
+    Ok(())
+}
+
 /// Whether the record for `dest` is the one the allocation `token` names
 /// wrote. Call with the pool lock held, so the answer stays true while the
 /// caller acts on it.
 fn owns_allocation_record(repo_dir: &Path, dest: &Path, token: &str) -> io::Result<bool> {
     match read_allocation_record(&allocation_record_path(repo_dir, dest)) {
-        Ok(record) => Ok(record.token.as_deref() == Some(token)),
+        Ok(record) if record.token.as_deref() == Some(token) => {
+            record.validate(dest)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
@@ -4477,6 +4549,9 @@ fn finish_allocation_record(repo_dir: &Path, dest: &Path, token: Option<&str>) -
     let _lock = PoolLock::acquire(repo_dir)?;
     match read_allocation_record(&allocation_record_path(repo_dir, dest)) {
         Ok(mut record) if token.is_none() || record.token.as_deref() == token => {
+            if !record.validate(dest)? {
+                return Err(io::Error::other("allocation directory vanished"));
+            }
             record.finished = true;
             write_allocation_record_file(repo_dir, &record)
         }
@@ -4558,10 +4633,12 @@ fn remove_allocation_record(repo_dir: &Path, dest: &Path) {
 /// or surface the failure.
 fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
     let bytes = std::fs::read(path)?;
-    let env: AllocationEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
+    let mut env: AllocationEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
         io::Error::other(format!("parsing allocation record {}: {e}", path.display()))
     })?;
-    if env.schema_version != ALLOCATION_RECORD_SCHEMA_VERSION {
+    if env.schema_version == 1 {
+        env.record.directory = None;
+    } else if env.schema_version != ALLOCATION_RECORD_SCHEMA_VERSION {
         return Err(io::Error::other(format!(
             "allocation record {} has schema_version {} (expected {})",
             path.display(),
@@ -4581,18 +4658,16 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 ///   finish, `dest_path` is force-removed.
 /// - Otherwise, if `dest_path` is a valid clone, it is force-cleaned
 ///   (`git reset --hard HEAD` + `git clean -fd`) and renamed into a
-///   fresh recycled slot under `<repo_dir>/clones/`; if it is not a
-///   valid git tree, it is force-removed.
+///   fresh recycled slot under `<repo_dir>/clones/`. A missing `.git`
+///   permits removal, a redirected or unverifiable worktree stops the pass.
 /// - If `dest_path` is gone (record outlived its clone), nothing on
 ///   disk changes.
 ///
-/// In every case the allocation record itself is removed. Records whose
+/// Successfully processed records are removed. Records whose
 /// `dest_path` is outside `scope` are left untouched.
 ///
-/// `scope` is matched lexically: both it and each record's `dest_path`
-/// are run through [`normalize_path`] (no filesystem I/O, no symlink
-/// resolution), then `dest_path.starts_with(scope)`. Pass an absolute
-/// `scope`; a relative one is resolved against the current directory.
+/// Scope and destinations use physical paths. An unverifiable directory
+/// stops the pass with its record intact.
 ///
 /// Returns the number of in-scope records *processed*, regardless of
 /// whether they corresponded to a reclaimable slot, a half-formed
@@ -4600,7 +4675,7 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
 /// possible (earlier records processed before a later failure).
 ///
 /// Safe to call multiple times; holds the same exclusive `flock` as
-/// [`allocate_from`] and [`release`] so it never races their claims. What
+/// [`allocate_from`] and [`release_locked`] so it never races their claims. What
 /// happens to an allocation or [`reuse_at`] still running in scope,
 /// contrary to the caller's assertion, is described at
 /// [`RepoPool::reclaim_in`].
@@ -4618,7 +4693,7 @@ fn read_allocation_record(path: &Path) -> io::Result<AllocationRecord> {
     fields(repo_dir = %repo_dir.display(), scope = %scope.display())
 )]
 fn reclaim_in(repo_dir: &Path, scope: &Path) -> Result<usize, CloneError> {
-    let scope = normalize_path(scope);
+    let scope = physical_path(scope)?;
     info!(
         target: "clone_pool::reclaim",
         scope = %scope.display(),
@@ -4664,7 +4739,16 @@ fn reclaim_in(repo_dir: &Path, scope: &Path) -> Result<usize, CloneError> {
         scanned += 1;
         // Only touch records whose destination is under `scope`: the
         // caller vouches for that subtree and no other.
-        if !normalize_path(&record.dest_path).starts_with(&scope) {
+        if !record.dest_path.is_absolute()
+            || path != allocation_record_path(repo_dir, &record.dest_path)
+        {
+            return Err(io::Error::other(format!(
+                "ambiguous allocation record {}",
+                path.display()
+            ))
+            .into());
+        }
+        if !record.dest_path.starts_with(&scope) {
             debug!(
                 target: "clone_pool::reclaim",
                 dest = %record.dest_path.display(),
@@ -4683,7 +4767,7 @@ fn reclaim_in(repo_dir: &Path, scope: &Path) -> Result<usize, CloneError> {
             "reclaim_in: reclaiming record in scope"
         );
         reclaim_one(repo_dir, &record)?;
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path)?;
         processed += 1;
     }
     info!(
@@ -5486,7 +5570,8 @@ impl RepoPool {
     /// Allocate a clone at `dest` checked out to `base_commit`. Tries
     /// recycled slots, then a fresh clone of the mirror. A relative `dest`
     /// is made absolute against the current directory, and the handle and
-    /// allocation record hold the absolute path.
+    /// allocation record hold the path with its parent symlinks resolved.
+    /// Directory identity requires a filesystem reporting creation time.
     ///
     /// Nothing may exist at `dest`: a directory (empty or not, including a
     /// live clone), a file or a symlink there is refused with
@@ -5495,8 +5580,8 @@ impl RepoPool {
     /// release, is refused with [`CloneError::DestinationAllocated`],
     /// whichever process wrote the record: the pool cannot tell whether
     /// anything still uses it. Give such a path up with [`Self::discard`].
-    /// Missing parent directories are created. A failed allocation removes only the directory and record it
-    /// made.
+    /// Missing parent directories are created. If identity cannot be
+    /// verified, cleanup leaves the directory and record for inspection.
     ///
     /// A `base_commit` shaped like an *abbreviated* sha is checked against
     /// origin first, since a branch origin advertises under that name takes
@@ -5514,15 +5599,16 @@ impl RepoPool {
         dest: &Path,
         base_commit: impl AsRef<str>,
     ) -> Result<AllocatedClone, CloneError> {
-        let dest = absolute_root(dest);
-        allocate_from(
+        let (dest, token) = allocate_from(
             &self.root,
-            &dest,
+            dest,
             base_commit.as_ref(),
             self.upstream.as_deref(),
         )?;
         Ok(AllocatedClone {
             path: dest,
+            token: Some(token),
+            synthetic: false,
             repo_root: self.root.clone(),
             upstream: self.upstream.clone(),
         })
@@ -5535,32 +5621,18 @@ impl RepoPool {
     /// the clone path to a database and want to operate on it later,
     /// or your CLI receives the path as an argument).
     ///
-    /// Validates that `clone_dir` corresponds to an allocation record
-    /// in this pool: the path must exist, be a directory, contain a
-    /// `.git` entry (any kind: subdir for normal repos, gitfile for
-    /// worktrees), and have a matching allocation record under
-    /// `<repo_dir>/allocated/`. Returns `NotFound` if any of those
-    /// conditions fails — adopting a path the pool never allocated is
-    /// almost certainly a bug, and the handle's destructive methods
-    /// (`discard_changes`, `reset_to`) would otherwise blast an
-    /// unrelated directory.
+    /// Requires the recorded physical directory and its own Git worktree
+    /// with a local `.git` directory. Refuses replacements, leaf symlinks
+    /// and records without directory identity. Relative and absolute paths
+    /// through the same physical parent address the same allocation.
     ///
     /// Returns [`CloneError::UnfinishedAllocation`] when the record says
     /// the allocation, or a later [`AllocatedClone::reuse_at`], did not
     /// finish: a process killed part way can leave a clone that holds the
     /// commit it was asked for while `HEAD` is somewhere else, or an empty
-    /// directory not yet cloned into. It does so before checking what is on
-    /// disk, so whatever such a process left is reported as unfinished.
-    ///
-    /// A relative `clone_dir` is made absolute against the current
-    /// directory, as [`Self::allocate`] makes `dest`.
-    /// Paths are lexically normalized before hashing the record key,
-    /// so relative vs absolute, dot-prefix, trailing slash, and `..`
-    /// variants all map to the same slot id (see [`normalize_path`]).
-    /// Symlinks are *not* resolved — distinct paths that point through
-    /// symlinks to the same directory still mismatch.
+    /// directory not yet cloned into. Identity is checked before this flag.
     pub fn adopt(&self, clone_dir: impl AsRef<Path>) -> Result<AllocatedClone, CloneError> {
-        let path = absolute_root(clone_dir.as_ref());
+        let path = destination(clone_dir.as_ref())?;
         if !path.exists() {
             return Err(CloneError::Other(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -5578,9 +5650,7 @@ impl RepoPool {
                     io::ErrorKind::NotFound,
                     format!(
                         "adopt: no allocation record for {} in pool {} \
-                         (was it allocated from this pool? paths are matched \
-                         lexically, so a path reached through a different \
-                         symlink names a different record)",
+                         (was it allocated from this pool?)",
                         path.display(),
                         self.root.display()
                     ),
@@ -5588,26 +5658,15 @@ impl RepoPool {
             }
             Err(e) => return Err(e.into()),
         };
+        record.validate(&path)?;
         if !record.finished {
             return Err(CloneError::UnfinishedAllocation { path });
         }
-        if !path.is_dir() {
-            return Err(CloneError::Other(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("adopt: path {} is not a directory", path.display()),
-            )));
-        }
-        if !path.join(".git").exists() {
-            return Err(CloneError::Other(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "adopt: {} does not contain a .git entry (not a git repo)",
-                    path.display()
-                ),
-            )));
-        }
+        check_worktree(&path)?;
         Ok(AllocatedClone {
             path,
+            token: record.token,
+            synthetic: false,
             repo_root: self.root.clone(),
             upstream: self.upstream.clone(),
         })
@@ -5616,20 +5675,20 @@ impl RepoPool {
     /// Throw away the clone at `clone_dir` and its allocation record, for a
     /// clone that cannot be released: one [`Self::adopt`] refuses as
     /// unfinished, one too broken for git to release, or a path whose
-    /// clone was already removed. Whatever is at the path is removed, then
+    /// clone was already removed. Removes the verified directory, then
     /// the record, both under the pool lock, so the path can be allocated
     /// again at once: removing only the directory would leave a record that
     /// still reserves the path ([`CloneError::DestinationAllocated`]).
     ///
-    /// Refuses, touching nothing, a path this pool holds no allocation
-    /// record for: it is not a clone of this pool. Unlike `release`, it
+    /// Refuses a missing or mismatched record, a replacement directory,
+    /// or a present destination without identity evidence. Unlike `release`, it
     /// keeps nothing and checks for no uncommitted work. Call it only for a
     /// clone nothing is using: an allocation or `reuse_at` still running on
     /// the path would go on working on whatever is allocated there next.
     /// A relative `clone_dir` is made absolute against the current
     /// directory, as [`Self::adopt`] makes it.
     pub fn discard(&self, clone_dir: impl AsRef<Path>) -> Result<(), CloneError> {
-        let path = absolute_root(clone_dir.as_ref());
+        let path = destination(clone_dir.as_ref())?;
         discard(&self.root, &path).map_err(CloneError::from)
     }
 
@@ -5695,6 +5754,7 @@ impl RepoPool {
         clone: &AllocatedClone,
         commit: &Sha,
     ) -> Result<bool, CloneError> {
+        clone.validate()?;
         try_fetch_retain_only_commit_into(&self.root, &clone.path, commit.as_str())
             .map_err(CloneError::from)
     }
@@ -6303,9 +6363,8 @@ impl RepoPool {
 
     /// Reclaim every clone this pool allocated whose destination lies
     /// within `scope`: recycle each one that is a finished, valid clone,
-    /// remove the rest — one whose allocation or last
-    /// [`AllocatedClone::reuse_at`] did not finish, or one too broken for
-    /// git — and drop every in-scope allocation record, including one whose
+    /// remove verified unfinished directories and those missing `.git`,
+    /// and drop each processed record, including one whose
     /// clone is already gone. Returns the number of in-scope records
     /// processed.
     ///
@@ -6327,13 +6386,10 @@ impl RepoPool {
     /// Structure your layout so each workflow/session owns a dedicated
     /// directory, then reclaim against that directory once it is done.
     ///
-    /// `scope` is matched lexically (see the module's path-normalization
-    /// note): a record is in scope when its normalized `dest_path`
-    /// starts with the normalized `scope`. Pass an absolute path. To
-    /// sweep a whole managed subtree, pass its root; passing the
-    /// filesystem root matches every absolute destination (rarely what
-    /// you want — that is the unscoped behavior this API exists to
-    /// avoid).
+    /// Resolves `scope` against the current directory and follows existing
+    /// symlinks. Only recorded physical destinations at or below that
+    /// root qualify. An unverifiable identity or ambiguous path stops the
+    /// pass with that record intact. Earlier records may already be processed.
     pub fn reclaim_in(&self, scope: &Path) -> Result<usize, CloneError> {
         reclaim_in(&self.root, scope)
     }
@@ -6373,11 +6429,16 @@ impl RepoPool {
 /// typed handle through durable boundaries (workflow journals, IPC,
 /// on-disk state) instead of degrading it to a raw path and
 /// reconstructing via [`RepoPool::adopt`] on the other side. The wire
-/// format encodes the clone path, the originating pool's umbrella, and
+/// format encodes the clone path, allocation token, originating pool and
 /// the pool handle's upstream binding if it has one, so a deserialized
-/// handle keeps its pool and its source.
+/// handle keeps its pool and its source. Mutations verify the token and
+/// directory identity. Re-adopt handles serialized without a token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllocatedClone {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(skip)]
+    synthetic: bool,
     /// Absolute: made so by [`RepoPool::allocate`] and [`RepoPool::adopt`],
     /// and when read back.
     #[serde(deserialize_with = "deserialize_absolute_root")]
@@ -6394,10 +6455,50 @@ pub struct AllocatedClone {
     upstream: Option<String>,
 }
 
+/// Git can discover a containing repository or follow a redirected worktree.
+fn check_worktree(path: &Path) -> io::Result<()> {
+    if !path
+        .join(".git")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} has no local .git directory", path.display()),
+        ));
+    }
+    // Preserve whitespace in the path, including trailing newlines.
+    use std::os::unix::ffi::OsStrExt;
+    let root = run_git_logged(
+        git_command()
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(path),
+        "rev-parse",
+        Some(path),
+    )?;
+    if !root.status.success()
+        || root.stdout.strip_suffix(b"\n") != Some(path.as_os_str().as_bytes())
+    {
+        return Err(io::Error::other(format!(
+            "unexpected Git worktree at {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 impl AllocatedClone {
-    /// Path to the materialized clone on disk: the path it was allocated,
-    /// adopted or read back at, made absolute against the current directory
-    /// when relative.
+    fn validate(&self) -> io::Result<()> {
+        if !self.synthetic {
+            let token = self.token.as_deref().ok_or_else(|| {
+                io::Error::other("missing allocation token, adopt the clone again")
+            })?;
+            validate_allocation(&self.repo_root, &self.path, token)?;
+        }
+        check_worktree(&self.path)
+    }
+
+    /// Absolute clone path. Allocation and adoption resolve parent symlinks.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -6420,6 +6521,7 @@ impl AllocatedClone {
     /// Discard all uncommitted changes (tracked + untracked) in place.
     /// Clone stays at its current HEAD.
     pub fn discard_changes(&self) -> Result<(), CloneError> {
+        self.validate()?;
         discard_changes(&self.path).map_err(CloneError::from)
     }
 
@@ -6437,6 +6539,7 @@ impl AllocatedClone {
     /// commit the clone may not have yet — recycling the clone for a new
     /// job — use [`Self::reuse_at`].
     pub fn reset_to(&self, commit: impl AsRef<str>) -> Result<(), CloneError> {
+        self.validate()?;
         reset_to(&self.path, commit.as_ref()).map_err(CloneError::from)
     }
 
@@ -6470,6 +6573,7 @@ impl AllocatedClone {
     /// A commit found in neither the clone nor the mirror fails before
     /// anything moves.
     pub fn reuse_at(&self, commit: impl AsRef<str>) -> Result<(), CloneError> {
+        self.validate()?;
         let input = commit.as_ref();
         let mirror = source_repo(&self.repo_root);
         let commit = match &self.upstream {
@@ -6527,6 +6631,7 @@ impl AllocatedClone {
     /// commit the mirror retains into the clone without moving `HEAD`,
     /// use [`Self::stage_retained_commit`].
     pub fn fetch(&self, remote: &str, refspec: &str) -> Result<(), CloneError> {
+        self.validate()?;
         run_git(&self.path, &["fetch", remote, refspec]).map_err(CloneError::from)
     }
 
@@ -6541,6 +6646,7 @@ impl AllocatedClone {
     /// method is kept for callers that already have a pool reference
     /// and want the symmetry with `retain_commits` / `drop_retained`.
     pub fn stage_retained_commit(&self, commit: &Sha) -> Result<bool, CloneError> {
+        self.validate()?;
         try_fetch_retain_only_commit_into(&self.repo_root, &self.path, commit.as_str())
             .map_err(CloneError::from)
     }
@@ -6562,6 +6668,7 @@ impl AllocatedClone {
     /// [`RepoPool::retain_commits`]), when the pool has no mirror yet, or when
     /// the fetch fails.
     pub fn stage_retained_namespace(&self, namespace: &str) -> Result<usize, CloneError> {
+        self.validate()?;
         stage_retained_namespace(&self.repo_root, &self.path, namespace).map_err(CloneError::from)
     }
 
@@ -6593,7 +6700,9 @@ impl AllocatedClone {
     /// artifacts, generated files), not tracked changes; for pools
     /// backed by repos with large build trees this can be seconds.
     pub fn release(self) -> Result<(), CloneError> {
-        release(&self.path, &self.repo_root).map_err(CloneError::from)
+        let lock = PoolLock::acquire(&self.repo_root)?;
+        self.validate()?;
+        release_locked(&self.path, &self.repo_root, &lock).map_err(CloneError::from)
     }
 }
 
@@ -6617,7 +6726,7 @@ impl AllocatedClone {
 ///   and rename into the next free slot.
 fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneError> {
     let dest = &record.dest_path;
-    if !dest.exists() {
+    if !record.validate(dest)? {
         return Ok(());
     }
     // An allocation or `reuse_at` that never finished may have stopped
@@ -6629,10 +6738,11 @@ fn reclaim_one(repo_dir: &Path, record: &AllocationRecord) -> Result<(), CloneEr
     }
     // Without its own `.git`, git run in `dest` would find and reset
     // whatever repository encloses it; and it is no clone to recycle.
-    if !dest.join(".git").exists() {
+    if !dest_exists(&dest.join(".git"))? {
         std::fs::remove_dir_all(dest)?;
         return Ok(());
     }
+    check_worktree(dest)?;
     // Match `release`'s sanitization. We bypass the
     // `has_uncommitted_changes` check because the clone might be
     // dirty — that's the whole point of reclaim. If either step fails,
@@ -6802,6 +6912,8 @@ pub mod testing {
     pub fn allocated_clone_for_tests(path: PathBuf, repo_root: PathBuf) -> AllocatedClone {
         AllocatedClone {
             path,
+            token: None,
+            synthetic: true,
             repo_root,
             upstream: None,
         }
@@ -10235,10 +10347,11 @@ mod tests {
             record: AllocationRecord {
                 pid,
                 dest_path: dest.to_path_buf(),
+                directory: DirectoryId::read(dest).ok(),
                 allocated_at: now_unix_secs(),
                 base_commit: commit.to_string(),
                 finished: true,
-                token: None,
+                token: Some(allocation_token()),
             },
         };
         std::fs::write(&target, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
@@ -10500,10 +10613,7 @@ mod tests {
         RepoPool::open(&rd).adopt(&dest).unwrap();
     }
 
-    /// `discard` removes the directory the pool made, which the record
-    /// names, not whatever the caller's spelling of the path reaches: a
-    /// `..` after a symlink names different directories lexically and on
-    /// disk.
+    /// A lexical collision cannot authorize discard.
     #[test]
     fn discard_removes_the_path_the_record_names() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -10523,7 +10633,8 @@ mod tests {
         std::fs::create_dir(&lexical).unwrap();
         std::fs::write(lexical.join("keep.txt"), "not the pool's").unwrap();
 
-        RepoPool::open(&rd).discard(&lexical).unwrap();
+        assert!(RepoPool::open(&rd).discard(&lexical).is_err());
+        RepoPool::open(&rd).discard(&spelled).unwrap();
         assert!(!real.join("x").exists(), "the clone is gone");
         assert_eq!(
             std::fs::read_to_string(lexical.join("keep.txt")).unwrap(),
@@ -10544,8 +10655,7 @@ mod tests {
         let pool = RepoPool::open(&rd);
 
         let dest = tmp.path().join("reserved");
-        write_allocation_record(&rd, &dest, commit.as_str(), "killed").unwrap();
-        std::fs::create_dir(&dest).unwrap();
+        reserve_destination(&rd, &dest, commit.as_str(), "killed").unwrap();
 
         let err = pool.adopt(&dest).unwrap_err();
         assert!(
@@ -11491,6 +11601,7 @@ mod tests {
         std::fs::write(clones_dir(&repo_dir), b"not a directory").unwrap();
         // The allocation's own record, so the restore gets as far as `clones/`.
         write_allocation_record(&repo_dir, &dest, "8f2e0f2", "test-token").unwrap();
+        bind_directory(&repo_dir, &dest, DirectoryId::read(&dest).unwrap()).unwrap();
 
         let err = materialize_allocation(
             &source_repo(&repo_dir),

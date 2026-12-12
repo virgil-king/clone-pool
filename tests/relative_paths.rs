@@ -300,3 +300,143 @@ fn a_retained_commit_pushes_to_a_relative_remote() {
     assert_eq!(git(&remote, &["rev-parse", "pushed"]), sha.as_str());
     clone.release().unwrap();
 }
+
+#[test]
+fn physical_discard_does_not_reset_a_lexical_alias() {
+    let f = Fixture::new();
+    let allocated = f.dir.join("job");
+    f.pool.allocate(&allocated, &f.base).unwrap();
+    let external = f.dir.join("external");
+    std::fs::create_dir_all(external.join("sub")).unwrap();
+    std::os::unix::fs::symlink(external.join("sub"), f.dir.join("link")).unwrap();
+    git(&external, &["clone", f.upstream.to_str().unwrap(), "job"]);
+    let edit = external.join("job/file");
+    std::fs::write(&edit, "private").unwrap();
+    let alias = relative_to_cwd(&f.dir).join("link/../job");
+    let result = f.pool.adopt(&alias).and_then(|c| c.discard_changes());
+    assert_eq!(std::fs::read_to_string(edit).unwrap(), "private");
+    assert!(result.is_err());
+    assert!(f.pool.discard(&alias).is_err());
+    f.pool.adopt(allocated).unwrap().release().unwrap();
+}
+
+#[test]
+fn physical_reclaim_skips_a_symlink_escape() {
+    let f = Fixture::new();
+    let scope = f.dir.join("scope");
+    std::fs::create_dir(&scope).unwrap();
+    std::os::unix::fs::symlink(&f.dir, scope.join("link")).unwrap();
+    let dest = scope.join("link/nested/job");
+    f.pool.allocate(&dest, &f.base).unwrap();
+    let edit = f.dir.join("nested/job/file");
+    std::fs::write(&edit, "private").unwrap();
+    let count = f.pool.reclaim_in(&scope).unwrap();
+    assert_eq!(std::fs::read_to_string(edit).unwrap(), "private");
+    assert_eq!(count, 0);
+    assert_eq!(
+        f.pool
+            .reclaim_in(&relative_to_cwd(&scope).join("link/nested"))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn physical_replacement_is_never_cleaned_or_removed() {
+    for swap in ["directory", "leaf", "parent"] {
+        let f = Fixture::new();
+        let jobs = f.dir.join("jobs");
+        let dest = jobs.join("job");
+        let held = f.pool.allocate(&dest, &f.base).unwrap();
+        let saved = f.dir.join("saved");
+        std::fs::rename(&jobs, &saved).unwrap();
+        let external = f.dir.join("external");
+        std::fs::create_dir(&external).unwrap();
+        match swap {
+            "directory" => std::fs::create_dir(&jobs).unwrap(),
+            "leaf" => {
+                std::fs::create_dir(&jobs).unwrap();
+                std::os::unix::fs::symlink(external.join("job"), &dest).unwrap();
+            }
+            _ => std::os::unix::fs::symlink(&external, &jobs).unwrap(),
+        }
+        let replacement = if swap == "directory" {
+            &jobs
+        } else {
+            &external
+        };
+        git(replacement, &["clone", f.upstream.to_str().unwrap(), "job"]);
+        let edit = replacement.join("job/file");
+        std::fs::write(&edit, "private").unwrap();
+        assert!(held.discard_changes().is_err());
+        assert!(held.reset_to(&f.base).is_err());
+        assert!(held.reuse_at(&f.base).is_err());
+        assert!(held.release().is_err());
+        assert!(f.pool.adopt(&dest).is_err());
+        assert!(f.pool.discard(&dest).is_err());
+        assert!(f.pool.reclaim_in(&f.dir).is_err());
+        assert_eq!(std::fs::read_to_string(edit).unwrap(), "private");
+        std::fs::rename(jobs, f.dir.join("replacement")).unwrap();
+        std::fs::rename(saved, f.dir.join("jobs")).unwrap();
+        f.pool.adopt(dest).unwrap().release().unwrap();
+    }
+}
+
+#[test]
+fn physical_missing_destination_and_recycled_handle() {
+    let f = Fixture::new();
+    let alias = f.dir.join("alias");
+    std::os::unix::fs::symlink(&f.dir, &alias).unwrap();
+    let relative = relative_to_cwd(&alias).join("nested/job");
+    let dest = f.dir.join("nested/job");
+    let old = f.pool.allocate(&relative, &f.base).unwrap();
+    assert_eq!(old.path(), dest);
+    f.pool.adopt(&dest).unwrap().release().unwrap();
+    f.pool.allocate(&dest, &f.base).unwrap();
+    std::fs::write(dest.join("file"), "new job").unwrap();
+    assert!(old.discard_changes().is_err());
+    assert_eq!(
+        std::fs::read_to_string(dest.join("file")).unwrap(),
+        "new job"
+    );
+    std::fs::remove_dir_all(f.dir.join("nested")).unwrap();
+    assert!(f.pool.allocate(&relative, &f.base).is_err());
+    f.pool.discard(&relative).unwrap();
+    f.pool.allocate(&dest, &f.base).unwrap();
+    std::fs::remove_dir_all(&dest).unwrap();
+    assert_eq!(f.pool.reclaim_in(&relative).unwrap(), 1);
+}
+
+#[test]
+fn physical_legacy_records_cannot_authorize_an_existing_directory() {
+    let f = Fixture::new();
+    let dest = f.dir.join("job");
+    f.pool.allocate(&dest, &f.base).unwrap();
+    let record = std::fs::read_dir(f.pool.root().join("allocated"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    json["schema_version"] = 1.into();
+    json.as_object_mut().unwrap().remove("directory");
+    std::fs::write(dest.join("file"), "private").unwrap();
+    for path in [relative_to_cwd(&dest), dest.clone()] {
+        json["dest_path"] = serde_json::to_value(path).unwrap();
+        let bytes = serde_json::to_vec(&json).unwrap();
+        std::fs::write(&record, &bytes).unwrap();
+        assert!(f.pool.adopt(&dest).is_err());
+        assert!(f.pool.discard(&dest).is_err());
+        assert!(f.pool.reclaim_in(&f.dir).is_err());
+        assert_eq!(std::fs::read(&record).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read_to_string(dest.join("file")).unwrap(),
+            "private"
+        );
+    }
+    std::fs::remove_dir_all(&dest).unwrap();
+    f.pool.discard(&dest).unwrap();
+    assert!(!record.exists());
+}

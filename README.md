@@ -152,11 +152,11 @@ Other surface highlights:
   commit (`Held`) or not (`NotHeld`), and returns an error when it cannot
   tell.
 - `RepoPool::resolve(refspec)`, `RepoPool::ensure_branch(branch)`,
-  `RepoPool::reclaim_in(scope)`, `RepoPool::clean()`.
-- `RepoPool::reclaim_in(scope)` recycles every clone whose destination
-  is under `scope`, matched lexically, on the caller's word that nothing
-  there is in use; there is no unscoped variant (see
-  [crash recovery](docs/design.md#records-adoption-and-crash-recovery)).
+  `RepoPool::clean()`.
+- `RepoPool::reclaim_in(scope)` recovers verified allocations physically
+  within a directory the caller knows is idle. See
+  [crash recovery and record migration](docs/design.md#records-adoption-and-crash-recovery)
+  for symlink handling and identity checks.
 - `RepoPool::retain_commits(clone, namespace, &shas)` /
   `RepoPool::drop_retained(namespace)` — preserve in-progress commits
   across `release`. `retain_commits` requires an `AllocatedClone`
@@ -185,8 +185,7 @@ Other surface highlights:
   may not exist yet; use `push_retained_to_upstream` for the FF-onto-
   existing-default-branch merge workflow.
 - `RepoPool::adopt(path)` reconstructs an `AllocatedClone` handle from
-  a path — useful when the original handle was lost across a process
-  boundary (e.g. you persisted the path to a database). It refuses a
+  a verified allocation path across a process boundary. It refuses a
   clone whose allocation or `reuse_at` did not finish (see
   [crash recovery](docs/design.md#records-adoption-and-crash-recovery)).
 - `RepoPool::discard(path)` throws away a clone that cannot be released
@@ -219,8 +218,8 @@ Other surface highlights:
 
 Dropping an `AllocatedClone` without calling `release` leaves the
 allocation record on disk, reserving the path; a later
-`RepoPool::reclaim_in(scope)` covering its destination will sanitize the
-clone and recycle it.
+`RepoPool::reclaim_in(scope)` covering its destination can sanitize and
+recycle a verified clone.
 Auto-release on Drop is intentionally not used because release can fail
 (anchor mismatch, dirty tracked files) and callers should not ignore
 those errors.

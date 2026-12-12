@@ -325,9 +325,9 @@ per clone.
 `AllocatedClone::release` returns a clone to `clones/` as a new slot. In
 one pool-lock hold, it:
 
-1. checks the **anchor**: the clone must contain the commit that was the
-   mirror's `HEAD` at the pool's first allocation, so a clone handed to the
-   wrong pool is rejected before anything touches it;
+1. verifies the allocation identity and checks that the clone contains
+   the **anchor**, the commit at the mirror's `HEAD` at first allocation.
+   This rejects a clone handed to the wrong pool before cleanup.
 2. refuses a clone with uncommitted changes to tracked files;
 3. resets and removes untracked files (`reset --hard`, `clean -fd`);
 4. strips any `refs/retained/**` refs from the clone, so one user's
@@ -350,9 +350,38 @@ of an allocation. `reuse_at` marks it unfinished again before it moves
 leaves a record that says so, which matters because such a clone can
 hold the commit it was asked for while `HEAD` is elsewhere: a fresh
 clone killed right after `git clone`, for one, sits at the mirror's
-`HEAD`. A record written before the flag existed reads as finished.
+`HEAD`. A missing completion flag defaults to finished.
 
-The record says that a path is the pool's clone, not who is using it.
+**Destination identity.** The pool resolves relative paths against the
+current directory and follows parent symlinks before interpreting `..`.
+It appends missing ordinary directory names and the final name to the
+resolved parent. A dangling parent link or `..` through a missing directory
+is ambiguous and fails. A symlink at the destination itself occupies the
+path, even if dangling. The record and handle store the physical path.
+The hash locates a record. The stored path must also match.
+
+During the claim, the pool records the directory's device, inode and
+creation time, updating them when a recycled slot replaces the reservation.
+Allocation requires a filesystem that reports creation time because an
+inode can be reused. A mutating handle must also present its allocation
+token, even when a recycled directory returns to the same path. A replaced
+directory or redirected parent at the recorded path fails verification.
+The pool lock coordinates pool operations. Callers must keep the filesystem
+layout stable during a call, including while Git runs.
+
+**Migration.** Use one binary version per pool. Version 2 records bind the
+directory to the reservation. Version 1 records cannot verify an existing
+directory. Before upgrading, release live clones or save their work and
+move them aside with all users stopped. For a missing clone with a matching
+absolute physical key, `discard` or scoped reclaim can clear the record.
+Inspect relative or aliased records offline and archive the corresponding
+JSON outside `allocated/` after accounting for the clone. The same manual
+check applies if a crash interrupts the identity write after creation or
+rename. The pool never infers ownership from the directory it finds.
+Reconstruct a serialized handle lacking a token with `adopt` against a
+verified allocation.
+
+**Ownership.** The record identifies the allocation.
 The process it names is there for diagnostics; nothing asks whether it is
 alive. A clone routinely outlives that process: `adopt` exists to carry a
 clone from one process to another, a caller may drop its handle and adopt
@@ -371,26 +400,21 @@ The record makes these things possible:
   with no matching record, since the handle's destructive methods would
   otherwise act on an unrelated directory, and refuses an unfinished
   clone with `CloneError::UnfinishedAllocation`. A caller that gets that
-  error discards the clone and allocates the path again. Paths are normalized lexically, so relative and
-  absolute spellings match; symlinks are not resolved.
-- **`RepoPool::reclaim_in(scope)`** recovers every clone whose
-  destination lies under `scope`, on the caller's word that nothing there
-  is in use: a finished, valid clone is cleaned and recycled; an
-  unfinished or half-formed one is removed; and a record whose clone is
-  gone is dropped. A caller gives each workflow or session its own
-  directory and reclaims it once that workflow is done, or after a crash
-  it knows ended it. There is deliberately no unscoped variant, so every
-  caller names the subtree it vouches for. Reclaiming a scope where an
-  allocation or `reuse_at` is still running breaks that promise, and
-  nothing is guaranteed: the operation may fail, may leave a clone with
-  no record (which only removing the directory frees), or, once the path
-  is allocated again, may run git in the new clone or in the repository
-  enclosing its still-empty directory. A finished record whose directory
-  has no `.git` of its own is removed, not cleaned, so git never runs in
-  an enclosing repository.
+  error discards the clone and allocates the path again.
+- **`RepoPool::reclaim_in(scope)`** resolves the scope itself, including
+  symlinks, and compares whole path components with the recorded physical
+  destinations. A link inside a session directory pointing outside it
+  cannot bring the target into the session's sweep. Passing that link as
+  the scope explicitly selects its target. A missing scope can still match
+  vanished clones. The caller must ensure the entire selected subtree is
+  idle, including allocations and `reuse_at` operations.
+  Reclaim cleans and recycles finished clones, removes verified unfinished
+  directories and those missing `.git`, and drops records for missing
+  clones. A redirected Git worktree or ambiguous identity stops the pass
+  with the affected record intact. Earlier records may have been processed.
 - **`RepoPool::discard(path)`** throws away a clone that cannot be
   released (unfinished, too broken for git, or already removed): under
-  the pool lock it removes whatever is at the path, then the record, so
+  the pool lock it removes the verified directory, then the record, so
   the path can be allocated again at once. Removing only the directory
   would leave a record that still reserves the path. It refuses a path
   the pool holds no record for, and keeps nothing: no slot, no check for
