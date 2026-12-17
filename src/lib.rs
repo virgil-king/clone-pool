@@ -936,11 +936,14 @@ impl RepoPool {
     }
 
     /// Where this handle's upstream operations go: the bound source, or the
-    /// mirror's `origin` URL.
-    fn upstream_url(&self) -> io::Result<String> {
+    /// mirror's `origin` URL. Pass it to
+    /// [`Self::push_retained_branch_to_remote`] to create a branch on the
+    /// upstream itself. Errors when the mirror does not exist or has no
+    /// `origin`.
+    pub fn upstream_url(&self) -> Result<String, CloneError> {
         match &self.upstream {
             Some(upstream) => Ok(upstream.clone()),
-            None => template_origin_url(&self.root),
+            None => template_origin_url(&self.root).map_err(CloneError::from),
         }
     }
 

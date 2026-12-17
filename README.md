@@ -98,6 +98,11 @@ clone-pool status /tmp/mypool
 | `discard <clone-dir> <pool-dir> <name>` | Hard-reset and clean to throw away in-progress work. |
 | `abandon <clone-dir> <pool-dir> <name>` | Remove a clone and its allocation record, keeping nothing, so the path can be acquired again: for a clone that cannot be released (unfinished, broken, or its directory already deleted, which leaves the path reserved). The next session listing prunes this allocation. |
 | `validate <clone-dir> <pool-dir> <name> --commit <sha>` | Check the clone is clean and contains `<sha>`. Exits 1 on problems. |
+| `retain <clone-dir> <pool-dir> <name> --namespace <ns> [--commit <rev>]...` | Retain commits from the clone (default its `HEAD`) under namespace `<ns>`, so they outlive its release. Prints each retained SHA. Fails on a commit the clone lacks; warns that uncommitted changes are not kept. |
+| `stage <clone-dir> <pool-dir> <name> (--namespace <ns> \| --commit <sha>...)` | Bring retained commits into the clone without moving its `HEAD`: each full `<sha>` (printed back; fails if the pool does not hold it), or every commit retained under `<ns>` and the namespaces nested in it (prints how many). |
+| `push <pool-dir> <name> --commit <sha> --branch <b>` | Push a commit the pool holds to upstream branch `<b>`: create it if missing, otherwise fast-forward it under a lease. On success records `<sha>` in the merge ledger. Prints one line, `<outcome> branch=<b> ...`; `created`, `pushed` and `already-at-tip` exit 0, while `not-fast-forward`, `lease-stale`, `ref-already-exists`, `target-branch-missing` and `other-git-error` exit 1. |
+| `drop <pool-dir> <name> --namespace <ns>` | Drop every commit retained under `<ns>` and the namespaces nested in it. Ledger entries stay. |
+| `reachable <pool-dir> <name> <sha>` | Print `held` (exit 0) if the pool durably holds `<sha>` — retained or in the ledger — or `not-held` (exit 1). |
 | `status <pool-dir>` | Show each mirror's HEAD and recycled slot count. |
 | `clean <pool-dir> [<name>]` | Remove recycled slots for one repo or all repos. Mirrors are kept. |
 | `sessions <session-id> [--json]` | List clones a session still owns (acquired but not released). Empty output means nothing outstanding. |
@@ -176,6 +181,8 @@ Other surface highlights:
   allocated, and no ref in the mirror changes. See
   [Pushing](docs/design.md#pushing) for the outcomes concurrent mergers
   see.
+- `RepoPool::upstream_url()` — where the handle's upstream operations
+  go: the bound source, or the mirror's `origin`.
 - `RepoPool::push_retained_branch_to_remote(sha, remote_url, target_branch)`
   — companion to `push_retained_to_upstream` for *creating* a per-PR-
   head ref on an arbitrary remote (e.g. a fork, for a PR-publication
@@ -248,7 +255,8 @@ it.
 mirror, which refuses pushes so that nothing enters it outside clone-pool's
 guarantees (see
 [Present means complete](docs/design.md#present-means-complete)). Send work
-upstream with the push primitives above.
+upstream through the pool instead: `retain` it, then `push` it (or use the
+push primitives above).
 
 **Recycled slots aren't auto-evicted.** Their number tracks the peak of
 concurrent allocations; when load drops for good, call
@@ -262,7 +270,8 @@ origin, so it needs origin reachable. See
 [Names and commits](docs/design.md#names-and-commits).
 
 **Retained refs accumulate.** Retained commits stay in the mirror until
-their namespace is dropped (`RepoPool::drop_retained`, at job teardown)
+their namespace is dropped (`clone-pool drop` or
+`RepoPool::drop_retained`, at job teardown)
 and a `git -C <repo_dir>/pool.git gc --prune=now` runs. Run that only
 while no clone-pool call is in flight against the pool; clone-pool does
 not coordinate with an external `gc`. A gc also deletes any upstream

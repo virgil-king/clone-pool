@@ -1,6 +1,6 @@
 ---
 name: using-clone-pool
-description: This skill should be used when an agent (in Claude Code or Codex, main agent or subagent) needs its own isolated, ADDITIONAL scratch git working copy to make changes in without touching its real checkout - e.g. to test a change, build in a sandbox, or give a parallel worker its own copy - and clone-pool is available on PATH. Do not use this to re-acquire a working directory an external orchestrator already handed you, and never share one clone between agents. Also use this skill when a Stop or SubagentStop hook blocks you from finishing because a clone-pool clone is still acquired: it explains how to commit or discard changes and release the clone.
+description: This skill should be used when an agent (in Claude Code or Codex, main agent or subagent) needs its own isolated, ADDITIONAL scratch git working copy to make changes in without touching its real checkout - e.g. to test a change, build in a sandbox, or give a parallel worker its own copy - and clone-pool is available on PATH. Also use it when a task tells you to work from a clone-pool pool (a pool, repo and sha), to keep work across turns or sessions, or to hand commits to or receive them from another agent through a pool (retain, stage, merge, push). Do not use this to re-acquire a working directory an external orchestrator already handed you, and never share one clone between agents. Also use this skill when a Stop or SubagentStop hook blocks you from finishing because a clone-pool clone is still acquired: it explains how to commit, retain or discard changes and release the clone.
 ---
 
 Use `clone-pool` to get a disposable, commit-addressed git clone to work in, then release it back to the pool when done. You cannot finish (end your turn, or as a subagent, return your result) while you still own an unreleased clone — release promptly, not at the end of a long task, to avoid getting blocked later.
@@ -49,15 +49,29 @@ clone-pool acquire <pool-dir> <name> <dest> --commit <sha> --session '<owner-id>
 
 `<dest>` must not already exist (acquire refuses it and leaves it alone); missing parent directories are created. Work inside `<dest>` exactly as in a normal checkout.
 
-## Commit before releasing
+## Keep your work: commit, then retain
 
-Release **deletes untracked files** as part of returning the clone to the pool. Before releasing, `git add` anything worth keeping and commit it — otherwise it is gone.
+Release returns the clone to the pool for someone else: it **deletes untracked files**, and your commits go with the clone. A commit survives a release only once it is **retained** in the pool. Before releasing work you or anyone else will need again, `git add` it, commit it, and retain it:
 
 ```bash
 cd <dest>
 git add -A
 git commit -m "..."
+clone-pool retain <dest> <pool-dir> <name> --namespace <namespace>
 ```
+
+`retain` keeps the clone's `HEAD` (or each `--commit <rev>` you pass) under `<namespace>` and prints the full sha of each commit kept. Uncommitted changes are not kept; it warns if there are any. Use the namespace your task gave you; if it gave none, use one that names your task. Anyone can later `clone-pool acquire ... --commit <sha>` at a retained sha.
+
+`clone-pool reachable <pool-dir> <name> <sha>` prints `held` if the pool holds a commit, and `not-held` (exit 1) if not.
+
+## Keeping work across turns
+
+The stop hook makes you release every clone before your turn ends, so a clone lasts one turn. To continue the work next turn, or in a later session:
+
+1. Before releasing, commit and `retain` as above.
+2. Note the pool directory, repo name and sha where you, or a later session, will find them: in your task notes (an issue comment, a pause summary, or whatever record your task keeps). Within one session the sha is also in your conversation; the note covers a later session.
+3. Release.
+4. Next turn, `clone-pool acquire <pool-dir> <name> <dest> --commit <sha> --session '<owner-id>'` and carry on.
 
 ## Release
 
@@ -90,9 +104,37 @@ clone-pool abandon <dest> <pool-dir> <name>
 
 One agent may acquire from several pools/repos — each call with the same `--session '<owner-id>'` is tracked independently, and all of them must be released before you can finish.
 
+## Handing work between agents
+
+Agents pass commits through a shared pool, never by sharing a clone or by pushing branches to each other. Retained commits are named by sha and namespace only; a branch name appears only when the work is pushed upstream.
+
+**Giving work** (you were told a pool, repo, starting sha and a namespace to deliver into):
+
+1. Acquire at the starting sha, work, and commit.
+2. When done, retain your final commit under the namespace you were given: `clone-pool retain <dest> <pool-dir> <name> --namespace <namespace>`.
+3. Release the clone, and report the sha, e.g. "done; retained `<sha>` under `<namespace>`".
+
+**Receiving work** (another agent reported a sha):
+
+1. Acquire a clone at the commit you are integrating into: your own last retained sha, or an upstream topic branch's tip, which `clone-pool ensure <pool-dir> <name> --branch <topic>` prints.
+2. Bring the reported commit in: `clone-pool stage <dest> <pool-dir> <name> --commit <sha>`. It fails if the pool does not hold that sha: ask the sender to retain it. `--namespace <namespace>` instead stages everything retained under a namespace and the namespaces nested in it, and prints how many commits that is. Staging does not move `HEAD`.
+3. Review it (`git log HEAD..<sha>`, `git diff HEAD...<sha>`), then merge it: `git merge <sha>`.
+4. Retain the result under your own namespace: `clone-pool retain <dest> <pool-dir> <name> --namespace <your-namespace>`, which prints the merged sha.
+5. Push it to a topic branch: `clone-pool push <pool-dir> <name> --commit <merged-sha> --branch <topic>`. **Never push to `main` or the repository's default branch**; landing work there is the user's call.
+6. Release the clone.
+
+`push` creates the branch if it is missing and otherwise only fast-forwards it, then records the commit in the pool's merge ledger. It prints one line starting with the outcome:
+
+- `created`, `pushed`, `already-at-tip`: done (exit 0).
+- `not-fast-forward`: the branch has commits yours lacks. Get its tip with `clone-pool ensure <pool-dir> <name> --branch <topic>`, stage that sha into a clone holding your work, merge, retain, and push again.
+- `lease-stale`, `ref-already-exists`, `target-branch-missing`: the branch moved while you pushed. Push again.
+- `other-git-error`: the line carries git's reason (network, credentials, a server-side rule).
+
+When the whole piece of work has landed, whoever coordinates it drops the namespaces: `clone-pool drop <pool-dir> <name> --namespace <namespace>` drops a namespace and every namespace nested in it. Pushed commits stay in the ledger.
+
 ## If a hook blocks you from finishing
 
-The plugin's `Stop` hook fires whenever a main agent is about to yield control back to the user (the end of every turn, not only when the whole session ends); its `SubagentStop` hook fires whenever a subagent is about to return its result. Either lists every clone *you* still own, identified by `<dest>` (and its `<pool-dir>`/`<name>`), along with the exact release command for your owner id. For each one listed: commit or discard as above, then release it. This is enforcement, not a suggestion — you cannot finish with an outstanding clone, and a blocked finish repeats the same message until every listed clone is released. If a listed clone cannot be released, `abandon` it as above. If a listed `<dest>` was deleted by other means, run `clone-pool abandon <dest> <pool-dir> <name>` to free the path; outstanding records pointing at a missing absolute `<dest>` are pruned automatically the next time they're read.
+The plugin's `Stop` hook fires whenever a main agent is about to yield control back to the user (the end of every turn, not only when the whole session ends); its `SubagentStop` hook fires whenever a subagent is about to return its result. Either lists every clone *you* still own, identified by `<dest>` (and its `<pool-dir>`/`<name>`), along with the exact release command for your owner id. For each one listed: commit and retain, or discard, as above, then release it. This is enforcement, not a suggestion — you cannot finish with an outstanding clone, and a blocked finish repeats the same message until every listed clone is released. If a listed clone cannot be released, `abandon` it as above. If a listed `<dest>` was deleted by other means, run `clone-pool abandon <dest> <pool-dir> <name>` to free the path; outstanding records pointing at a missing absolute `<dest>` are pruned automatically the next time they're read.
 
 ## Checking what you own
 

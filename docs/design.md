@@ -549,7 +549,12 @@ the mirror, through the quarantine, but write no ref there.
 - **`push_retained_branch_to_remote`** creates a branch on any remote,
   such as a fork; `force_push_retained_branch_to_remote` moves one.
 - **`upstream_tip` and `ensure_upstream_branch`** read and create branches
-  on upstream.
+  on upstream; **`upstream_url`** names the upstream itself, the target to
+  give `push_retained_branch_to_remote` to create a branch there.
+
+The CLI's `push` composes these: a preflight, then a create when the branch
+is missing or a leased fast-forward when it exists, then `record_merged` once
+upstream holds the commit.
 
 ## Concurrency
 

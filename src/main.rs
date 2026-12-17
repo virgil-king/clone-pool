@@ -1,11 +1,11 @@
 //! CLI for managing a clone pool.
 
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clone_pool::{list_ownership, Pool};
+use clone_pool::{list_ownership, Pool, PushOutcome, Reachable, RemotePushOutcome, RepoPool, Sha};
 
 #[derive(Parser)]
 #[command(
@@ -88,6 +88,68 @@ enum Command {
         pool_dir: PathBuf,
         name: String,
         #[arg(long)]
+        commit: String,
+    },
+
+    /// Retain commits from a clone in the pool under a namespace, so they outlive the clone's
+    /// release. Prints each retained SHA.
+    Retain {
+        clone_dir: PathBuf,
+        pool_dir: PathBuf,
+        name: String,
+        /// Namespace to retain under, e.g. `lead/child`. `drop` releases it.
+        #[arg(long)]
+        namespace: String,
+        /// Commit to retain, resolved in the clone (a SHA, `HEAD`, ...). Repeatable.
+        /// Defaults to the clone's HEAD.
+        #[arg(long = "commit", value_name = "REV")]
+        commits: Vec<String>,
+    },
+
+    /// Bring retained commits into a clone without moving its HEAD. With --commit, prints each
+    /// SHA staged; with --namespace, prints how many retained commits the clone then holds.
+    #[command(group(ArgGroup::new("what").required(true).args(["namespace", "commits"])))]
+    Stage {
+        clone_dir: PathBuf,
+        pool_dir: PathBuf,
+        name: String,
+        /// Stage every commit retained under this namespace and the namespaces nested in it.
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Full SHA of a commit the pool holds. Repeatable.
+        #[arg(long = "commit", value_name = "SHA")]
+        commits: Vec<String>,
+    },
+
+    /// Push a commit the pool holds to an upstream branch, creating the branch if it does not
+    /// exist and otherwise only fast-forwarding it, then record it in the pool's merge ledger.
+    /// Prints the outcome: created, pushed, already-at-tip, not-fast-forward, lease-stale,
+    /// ref-already-exists, target-branch-missing or other-git-error.
+    Push {
+        pool_dir: PathBuf,
+        name: String,
+        /// Full SHA of the commit to push. Retain it first.
+        #[arg(long)]
+        commit: String,
+        /// Upstream branch to create or fast-forward.
+        #[arg(long)]
+        branch: String,
+    },
+
+    /// Drop every commit retained under a namespace and the namespaces nested in it.
+    Drop {
+        pool_dir: PathBuf,
+        name: String,
+        #[arg(long)]
+        namespace: String,
+    },
+
+    /// Report whether the pool durably holds a commit: prints `held` (exit 0) or `not-held`
+    /// (exit 1).
+    Reachable {
+        pool_dir: PathBuf,
+        name: String,
+        /// Full SHA of the commit.
         commit: String,
     },
 
@@ -177,6 +239,36 @@ fn run(cmd: Command) -> Result<(), CliError> {
             name,
             commit,
         } => cmd_validate(&clone_dir, &pool_dir, &name, &commit),
+        Command::Retain {
+            clone_dir,
+            pool_dir,
+            name,
+            namespace,
+            commits,
+        } => cmd_retain(&clone_dir, &pool_dir, &name, &namespace, &commits),
+        Command::Stage {
+            clone_dir,
+            pool_dir,
+            name,
+            namespace,
+            commits,
+        } => cmd_stage(&clone_dir, &pool_dir, &name, namespace.as_deref(), &commits),
+        Command::Push {
+            pool_dir,
+            name,
+            commit,
+            branch,
+        } => cmd_push(&pool_dir, &name, &commit, &branch),
+        Command::Drop {
+            pool_dir,
+            name,
+            namespace,
+        } => cmd_drop(&pool_dir, &name, &namespace),
+        Command::Reachable {
+            pool_dir,
+            name,
+            commit,
+        } => cmd_reachable(&pool_dir, &name, &commit),
         Command::Status { pool_dir } => cmd_status(&pool_dir),
         Command::Clean { pool_dir, name } => cmd_clean(&pool_dir, name.as_deref()),
         Command::Sessions { session_id, json } => cmd_sessions(&session_id, json),
@@ -313,6 +405,219 @@ fn cmd_validate(
             "{} problem(s) found",
             problems.len()
         )))
+    }
+}
+
+/// The repo's handle, or an error naming the missing mirror.
+fn initialized_repo(pool_dir: &Path, name: &str) -> Result<RepoPool, CliError> {
+    let repo = Pool::open(pool_dir).repo(name);
+    if !repo.is_initialized() {
+        return Err(CliError::Operation(format!(
+            "mirror does not exist for {} in {} — use `add` first",
+            name,
+            pool_dir.display()
+        )));
+    }
+    Ok(repo)
+}
+
+/// A full commit id, lowercased. Abbreviations are refused: a commit
+/// handed between agents is named in full, and the pool would otherwise
+/// have to guess which object a prefix means.
+fn full_sha(commit: &str) -> Result<Sha, CliError> {
+    let full = matches!(commit.len(), 40 | 64) && commit.chars().all(|c| c.is_ascii_hexdigit());
+    if !full {
+        return Err(CliError::Operation(format!(
+            "{commit:?} is not a full commit SHA (40 or 64 hex digits)"
+        )));
+    }
+    Ok(Sha::new(commit.to_ascii_lowercase()))
+}
+
+fn cmd_retain(
+    clone_dir: &Path,
+    pool_dir: &Path,
+    name: &str,
+    namespace: &str,
+    commits: &[String],
+) -> Result<(), CliError> {
+    let repo = initialized_repo(pool_dir, name)?;
+    let clone = repo.adopt(clone_dir)?;
+    let revs: Vec<&str> = if commits.is_empty() {
+        vec!["HEAD"]
+    } else {
+        commits.iter().map(String::as_str).collect()
+    };
+    // Resolve in the clone first: the library skips a commit the clone
+    // lacks, and a typo must not read as success.
+    let mut shas = Vec::with_capacity(revs.len());
+    for rev in revs {
+        let sha = clone.resolve(rev).map_err(|e| {
+            CliError::Operation(format!("cannot resolve {rev:?} in the clone: {e}"))
+        })?;
+        shas.push(sha);
+    }
+    if !clone.is_clean()? {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: {} has uncommitted changes; only commits are retained",
+            clone.path().display()
+        );
+    }
+    repo.retain_commits(&clone, namespace, &shas)?;
+    for sha in &shas {
+        if !repo.retain_reachable_in_namespace(namespace, sha)? {
+            return Err(CliError::Operation(format!(
+                "{sha} was not retained under {namespace:?}"
+            )));
+        }
+        println!("{sha}");
+    }
+    Ok(())
+}
+
+fn cmd_stage(
+    clone_dir: &Path,
+    pool_dir: &Path,
+    name: &str,
+    namespace: Option<&str>,
+    commits: &[String],
+) -> Result<(), CliError> {
+    let shas = commits
+        .iter()
+        .map(|c| full_sha(c))
+        .collect::<Result<Vec<_>, _>>()?;
+    let repo = initialized_repo(pool_dir, name)?;
+    let clone = repo.adopt(clone_dir)?;
+    if let Some(namespace) = namespace {
+        let count = clone.stage_retained_namespace(namespace)?;
+        println!("{count}");
+        return Ok(());
+    }
+    for sha in &shas {
+        if !clone.stage_retained_commit(sha)? {
+            return Err(CliError::Operation(format!(
+                "the pool does not hold {sha}: retain it first"
+            )));
+        }
+        println!("{sha}");
+    }
+    Ok(())
+}
+
+/// What a push came to: the line to print, and whether it landed.
+struct PushReport {
+    line: String,
+    landed: bool,
+}
+
+fn cmd_push(pool_dir: &Path, name: &str, commit: &str, branch: &str) -> Result<(), CliError> {
+    let sha = full_sha(commit)?;
+    let repo = initialized_repo(pool_dir, name)?;
+    let report = push_report(&repo, &sha, branch)?;
+    println!("{}", report.line);
+    if !report.landed {
+        return Err(CliError::Operation(format!(
+            "{sha} was not pushed to {branch}"
+        )));
+    }
+    // Idempotent, so a failure here is fixed by running the push again: it
+    // reports already-at-tip and records the commit.
+    repo.record_merged(&sha).map_err(|e| {
+        CliError::Operation(format!(
+            "{branch} is at {sha}, but recording it in the merge ledger failed \
+             (run the push again to retry): {e}"
+        ))
+    })?;
+    Ok(())
+}
+
+fn push_report(repo: &RepoPool, sha: &Sha, branch: &str) -> Result<PushReport, CliError> {
+    let preflight = repo.preflight_push_retained(sha, branch)?;
+    let Some(target_at) = preflight.target_at else {
+        let url = repo.upstream_url()?;
+        return Ok(
+            match repo.push_retained_branch_to_remote(sha, &url, branch)? {
+                RemotePushOutcome::Pushed { sha } => PushReport {
+                    line: format!("created branch={branch} sha={sha}"),
+                    landed: true,
+                },
+                RemotePushOutcome::AlreadyAtTarget { sha } => PushReport {
+                    line: format!("already-at-tip branch={branch} sha={sha}"),
+                    landed: true,
+                },
+                RemotePushOutcome::RefAlreadyExists { current_sha } => PushReport {
+                    line: format!("ref-already-exists branch={branch} current={current_sha}"),
+                    landed: false,
+                },
+                RemotePushOutcome::OtherGitError { reason } => PushReport {
+                    line: format!("other-git-error branch={branch} reason={reason}"),
+                    landed: false,
+                },
+            },
+        );
+    };
+    if preflight.already_at_tip {
+        return Ok(PushReport {
+            line: format!("already-at-tip branch={branch} sha={sha}"),
+            landed: true,
+        });
+    }
+    if preflight.fast_forward_ok == Some(false) {
+        return Ok(PushReport {
+            line: format!("not-fast-forward branch={branch} current={target_at}"),
+            landed: false,
+        });
+    }
+    Ok(
+        match repo.push_retained_to_upstream(sha, branch, &target_at)? {
+            PushOutcome::Pushed {
+                merged_sha,
+                previous_tip,
+            } => PushReport {
+                line: format!("pushed branch={branch} sha={merged_sha} previous={previous_tip}"),
+                landed: true,
+            },
+            PushOutcome::AlreadyAtTip { tip } => PushReport {
+                line: format!("already-at-tip branch={branch} sha={tip}"),
+                landed: true,
+            },
+            PushOutcome::LeaseStale { current_tip, .. } => PushReport {
+                line: format!("lease-stale branch={branch} current={current_tip}"),
+                landed: false,
+            },
+            PushOutcome::NotFastForward { current_tip } => PushReport {
+                line: format!("not-fast-forward branch={branch} current={current_tip}"),
+                landed: false,
+            },
+            PushOutcome::TargetBranchMissing => PushReport {
+                line: format!("target-branch-missing branch={branch}"),
+                landed: false,
+            },
+            PushOutcome::OtherGitError { reason } => PushReport {
+                line: format!("other-git-error branch={branch} reason={reason}"),
+                landed: false,
+            },
+        },
+    )
+}
+
+fn cmd_drop(pool_dir: &Path, name: &str, namespace: &str) -> Result<(), CliError> {
+    initialized_repo(pool_dir, name)?.drop_retained(namespace)?;
+    Ok(())
+}
+
+fn cmd_reachable(pool_dir: &Path, name: &str, commit: &str) -> Result<(), CliError> {
+    let sha = full_sha(commit)?;
+    match initialized_repo(pool_dir, name)?.reachable(&sha)? {
+        Reachable::Held => {
+            println!("held");
+            Ok(())
+        }
+        Reachable::NotHeld => {
+            println!("not-held");
+            Err(CliError::Operation(format!("the pool does not hold {sha}")))
+        }
     }
 }
 
