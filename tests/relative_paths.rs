@@ -168,14 +168,86 @@ fn a_clone_read_back_with_a_relative_path_retains_a_commit() {
     let fx = Fixture::new();
     let path = fx.dir.join("clone");
     let clone = fx.pool.allocate(&path, &fx.base).unwrap();
-    let mut saved = serde_json::to_value(&clone).unwrap();
-    saved["path"] = serde_json::to_value(relative_to_cwd(&path)).unwrap();
-    let read_back: AllocatedClone = serde_json::from_value(saved).unwrap();
+    // A `..` in the spelling, wherever the temporary directory sits
+    // relative to the current directory.
+    std::fs::create_dir(fx.dir.join("sub")).unwrap();
+    let relative = relative_to_cwd(&fx.dir).join("sub/../clone");
+    let read_back = read_back_at(&clone, &relative);
     assert!(read_back.path().is_absolute());
     assert_eq!(same_place(read_back.path()), path);
 
     let sha = fx.commit_and_retain(&fx.pool, &read_back);
     assert!(fx.mirror_has(&sha));
+    read_back.release().unwrap();
+}
+
+/// `clone` written out with `path` in place of its own, and read back.
+fn read_back_at(clone: &AllocatedClone, path: &Path) -> AllocatedClone {
+    let mut saved = serde_json::to_value(clone).unwrap();
+    saved["path"] = serde_json::to_value(path).unwrap();
+    serde_json::from_value(saved).unwrap()
+}
+
+#[test]
+fn a_clone_read_back_through_a_symlinked_parent_holds_its_physical_path() {
+    let fx = Fixture::new();
+    let path = fx.dir.join("nested/clone");
+    let clone = fx.pool.allocate(&path, &fx.base).unwrap();
+    std::os::unix::fs::symlink(fx.dir.join("nested"), fx.dir.join("alias")).unwrap();
+    let read_back = read_back_at(&clone, &relative_to_cwd(&fx.dir).join("alias/clone"));
+    assert_eq!(read_back.path(), path);
+    assert_eq!(read_back, clone);
+    read_back.release().unwrap();
+}
+
+#[test]
+fn a_clone_read_back_through_a_relative_alias_abandons_its_allocation() {
+    let fx = Fixture::new();
+    let path = fx.dir.join("clone");
+    let clone = fx.pool.allocate(&path, &fx.base).unwrap();
+    std::os::unix::fs::symlink(&fx.dir, fx.dir.join("alias")).unwrap();
+    let read_back = read_back_at(&clone, &relative_to_cwd(&fx.dir).join("alias/clone"));
+    std::fs::remove_dir_all(&path).unwrap();
+    read_back.abandon().unwrap();
+    fx.pool
+        .allocate(&path, &fx.base)
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn a_clone_read_back_with_an_unresolvable_path_says_to_adopt_it_again() {
+    let fx = Fixture::new();
+    let path = fx.dir.join("clone");
+    let clone = fx.pool.allocate(&path, &fx.base).unwrap();
+    let read_back = read_back_at(&clone, &relative_to_cwd(&path).join("sub/.."));
+    let err = read_back.clone().release().unwrap_err().to_string();
+    assert!(err.contains("adopt the clone again"), "{err}");
+    let err = read_back.abandon().unwrap_err().to_string();
+    assert!(err.contains("adopt the clone again"), "{err}");
+    fx.pool.adopt(&path).unwrap().release().unwrap();
+}
+
+#[test]
+fn a_clone_read_back_after_its_parent_moved_keeps_its_recorded_path() {
+    let fx = Fixture::new();
+    let jobs = fx.dir.join("jobs");
+    let path = jobs.join("job");
+    let clone = fx.pool.allocate(&path, &fx.base).unwrap();
+    let saved = fx.dir.join("saved");
+    std::fs::rename(&jobs, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &jobs).unwrap();
+    let read_back = read_back_at(&clone, &path);
+    assert_eq!(read_back.path(), path);
+    let err = read_back.clone().release().unwrap_err().to_string();
+    assert!(err.contains("allocation path mismatch"), "{err}");
+    let err = read_back.clone().abandon().unwrap_err().to_string();
+    assert!(err.contains("allocation path mismatch"), "{err}");
+    let err = clone.clone().release().unwrap_err().to_string();
+    assert!(err.contains("allocation path mismatch"), "{err}");
+    std::fs::remove_file(&jobs).unwrap();
+    std::fs::rename(&saved, &jobs).unwrap();
     read_back.release().unwrap();
 }
 

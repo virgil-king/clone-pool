@@ -2035,33 +2035,97 @@ impl RepoPool {
 /// reconstructing via [`RepoPool::adopt`] on the other side. The wire
 /// format encodes the clone path, allocation token, originating pool and
 /// the pool handle's upstream binding if it has one, so a deserialized
-/// handle keeps its pool and its source. Mutations verify the token and
-/// directory identity. Re-adopt handles serialized without a token.
+/// handle keeps its pool and its source. Reading back keeps a clone path
+/// that names its allocation record and otherwise resolves it as
+/// [`RepoPool::adopt`] does, so any spelling of the clone's place —
+/// relative, or through a symlinked parent — reads back as the same handle.
+/// Mutations verify the token and directory identity. Re-adopt handles
+/// serialized without a token or with a path that does not resolve.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "AllocatedCloneWire")]
 pub struct AllocatedClone {
     #[serde(default)]
     token: Option<String>,
     #[serde(skip)]
     synthetic: bool,
-    /// Absolute: made so by [`RepoPool::allocate`] and [`RepoPool::adopt`],
-    /// and when read back.
-    #[serde(deserialize_with = "deserialize_absolute_root")]
+    /// The path the clone's allocation record is keyed by: the physical
+    /// path, resolved by [`RepoPool::allocate`] and [`RepoPool::adopt`].
+    /// Read back as [`AllocatedCloneWire`] says.
     path: PathBuf,
     /// Made absolute when read back, as [`RepoPool::open`] makes a root.
-    #[serde(deserialize_with = "deserialize_absolute_root")]
     repo_root: PathBuf,
     /// Read back as [`RepoPool::with_upstream`] binds it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_absolute_upstream"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     upstream: Option<String>,
 }
 
+/// The wire form an [`AllocatedClone`] is read back from.
+///
+/// A path that keys an allocation record in the handle's pool is kept as
+/// written: it is the physical path the clone had when allocated, and if a
+/// parent has been redirected since, the handle's methods report the
+/// mismatch instead of following the redirect. Any other path is resolved as
+/// [`RepoPool::adopt`] resolves one, with [`destination`], so a relative or
+/// symlinked spelling written out by a caller reads back as the same handle.
+/// A path that does not resolve is kept, and the handle's mutating methods
+/// refuse it ([`AllocatedClone::check_record_key`]). Reading back looks at
+/// the current directory and the filesystem as they are then.
+#[derive(Deserialize)]
+struct AllocatedCloneWire {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(deserialize_with = "deserialize_absolute_root")]
+    path: PathBuf,
+    #[serde(deserialize_with = "deserialize_absolute_root")]
+    repo_root: PathBuf,
+    #[serde(default, deserialize_with = "deserialize_absolute_upstream")]
+    upstream: Option<String>,
+}
+
+impl From<AllocatedCloneWire> for AllocatedClone {
+    fn from(wire: AllocatedCloneWire) -> Self {
+        let recorded = allocation_record_path(&wire.repo_root, &wire.path)
+            .try_exists()
+            .unwrap_or(false);
+        let path = if recorded {
+            wire.path
+        } else {
+            destination(&wire.path).unwrap_or(wire.path)
+        };
+        Self {
+            token: wire.token,
+            synthetic: false,
+            path,
+            repo_root: wire.repo_root,
+            upstream: wire.upstream,
+        }
+    }
+}
+
 impl AllocatedClone {
+    /// Refuse a path that keys no allocation record and is not physical,
+    /// such as one read back from a spelling that did not resolve: looked up
+    /// as written, its record would not be found. A path that keys a record
+    /// passes, and the record's own check reports a parent redirected since.
+    fn check_record_key(&self) -> io::Result<()> {
+        if allocation_record_path(&self.repo_root, &self.path).try_exists()? {
+            return Ok(());
+        }
+        let reason = match destination(&self.path) {
+            Ok(physical) if physical == self.path => return Ok(()),
+            Ok(physical) => format!("it resolves to {}", physical.display()),
+            Err(e) => e.to_string(),
+        };
+        Err(io::Error::other(format!(
+            "clone path {} is not the physical path an allocation is recorded \
+             under ({reason}): adopt the clone again by its physical path",
+            self.path.display()
+        )))
+    }
+
     fn validate(&self) -> io::Result<Option<AllocationRecord>> {
         let record = if !self.synthetic {
+            self.check_record_key()?;
             let token = self.token.as_deref().ok_or_else(|| {
                 io::Error::other("missing allocation token, adopt the clone again")
             })?;
@@ -2073,7 +2137,10 @@ impl AllocatedClone {
         Ok(record)
     }
 
-    /// Absolute clone path. Allocation and adoption resolve parent symlinks.
+    /// Absolute clone path, the physical path its allocation is recorded
+    /// under. Allocation, adoption and reading a handle back resolve parent
+    /// symlinks and `..` in it; a handle read back keeps a path that already
+    /// names its allocation record as it was written.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -2291,6 +2358,7 @@ impl AllocatedClone {
             .token
             .as_deref()
             .ok_or_else(|| io::Error::other("missing allocation token"))?;
+        self.check_record_key()?;
         discard(&self.repo_root, &self.path, DiscardGuard::Allocation(token))?;
         Ok(())
     }

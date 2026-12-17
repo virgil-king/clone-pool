@@ -362,7 +362,12 @@ It appends missing ordinary directory names and the final name to the
 resolved parent. A dangling parent link or `..` through a missing directory
 is ambiguous and fails. A symlink at the destination itself occupies the
 path, even if dangling. The record and handle store the physical path.
-The hash locates a record. The stored path must also match.
+A clone handle read back from its serialized form keeps a path that keys
+its record, so a parent redirected since fails verification as it does for
+a held handle, and resolves any other path the same way. The hash locates
+a record. The stored path must also match. A handle whose path keys no
+record and does not resolve to itself is refused before the lookup, with
+an error that says to adopt the clone again.
 
 During the claim, the pool records the directory's device, inode and
 creation time, updating them when a recycled slot replaces the reservation.
