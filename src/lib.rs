@@ -2084,13 +2084,16 @@ struct AllocatedCloneWire {
 
 impl From<AllocatedCloneWire> for AllocatedClone {
     fn from(wire: AllocatedCloneWire) -> Self {
-        let recorded = allocation_record_path(&wire.repo_root, &wire.path)
+        // Separators normalized, `..` kept: the spelling a record key has
+        // if this path is one.
+        let path: PathBuf = wire.path.components().collect();
+        let recorded = allocation_record_path(&wire.repo_root, &path)
             .try_exists()
             .unwrap_or(false);
         let path = if recorded {
-            wire.path
+            path
         } else {
-            destination(&wire.path).unwrap_or(wire.path)
+            destination(&path).unwrap_or(path)
         };
         Self {
             token: wire.token,
@@ -2103,16 +2106,17 @@ impl From<AllocatedCloneWire> for AllocatedClone {
 }
 
 impl AllocatedClone {
-    /// Refuse a path that keys no allocation record and is not physical,
-    /// such as one read back from a spelling that did not resolve: looked up
-    /// as written, its record would not be found. A path that keys a record
-    /// passes, and the record's own check reports a parent redirected since.
-    fn check_record_key(&self) -> io::Result<()> {
+    /// Whether an allocation record is keyed by this handle's path. A path
+    /// that keys none and is not physical, such as one read back from a
+    /// spelling that did not resolve, is refused: looked up as written, its
+    /// record would not be found. A path that keys a record passes, and the
+    /// record's own check reports a parent redirected since.
+    fn check_record_key(&self) -> io::Result<bool> {
         if allocation_record_path(&self.repo_root, &self.path).try_exists()? {
-            return Ok(());
+            return Ok(true);
         }
         let reason = match destination(&self.path) {
-            Ok(physical) if physical == self.path => return Ok(()),
+            Ok(physical) if physical == self.path => return Ok(false),
             Ok(physical) => format!("it resolves to {}", physical.display()),
             Err(e) => e.to_string(),
         };
@@ -2125,7 +2129,19 @@ impl AllocatedClone {
 
     fn validate(&self) -> io::Result<Option<AllocationRecord>> {
         let record = if !self.synthetic {
-            self.check_record_key()?;
+            if !self.check_record_key()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "no allocation record for {} in pool {}: the clone was \
+                         released or discarded, or the path it was read back \
+                         from now resolves elsewhere; adopt the clone again by \
+                         its physical path",
+                        self.path.display(),
+                        self.repo_root.display()
+                    ),
+                ));
+            }
             let token = self.token.as_deref().ok_or_else(|| {
                 io::Error::other("missing allocation token, adopt the clone again")
             })?;

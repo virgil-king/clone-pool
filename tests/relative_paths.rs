@@ -251,6 +251,27 @@ fn a_clone_read_back_after_its_parent_moved_keeps_its_recorded_path() {
     read_back.release().unwrap();
 }
 
+#[test]
+fn a_clone_read_back_with_a_trailing_slash_releases() {
+    let fx = Fixture::new();
+    let path = fx.dir.join("clone");
+    let clone = fx.pool.allocate(&path, &fx.base).unwrap();
+    let read_back = read_back_at(&clone, Path::new(&format!("{}/", path.display())));
+    assert_eq!(read_back.path().as_os_str(), path.as_os_str());
+    read_back.release().unwrap();
+}
+
+#[test]
+fn a_handle_without_an_allocation_record_says_to_adopt_the_clone_again() {
+    let fx = Fixture::new();
+    let path = fx.dir.join("clone");
+    let clone = fx.pool.allocate(&path, &fx.base).unwrap();
+    let stale = clone.clone();
+    clone.release().unwrap();
+    let err = stale.reset_to(&fx.base).unwrap_err().to_string();
+    assert!(err.contains("adopt the clone again"), "{err}");
+}
+
 /// A second bare repository a step ahead of the pool's origin.
 fn ahead_upstream(fx: &Fixture) -> (PathBuf, Sha) {
     let ahead = fx.dir.join("ahead.git");
