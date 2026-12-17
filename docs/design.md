@@ -368,7 +368,8 @@ a held handle, and resolves any other path the same way. The hash locates
 a record. The stored path must also match. A mutating call on a handle
 whose path keys no record — released, discarded, or read back from a
 spelling that now resolves elsewhere or not at all — fails with an error
-that says to adopt the clone again.
+that says to adopt the clone again. `abandon` is the exception: with
+neither record nor directory at the path, it is a no-op.
 
 During the claim, the pool records the directory's device, inode and
 creation time, updating them when a recycled slot replaces the reservation.

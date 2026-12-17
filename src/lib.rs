@@ -2062,7 +2062,7 @@ pub struct AllocatedClone {
 /// The wire form an [`AllocatedClone`] is read back from.
 ///
 /// A path that keys an allocation record in the handle's pool is kept as
-/// written: it is the physical path the clone had when allocated, and if a
+/// written, with its separators normalized: it is the physical path the clone had when allocated, and if a
 /// parent has been redirected since, the handle's methods report the
 /// mismatch instead of following the redirect. Any other path is resolved as
 /// [`RepoPool::adopt`] resolves one, with [`destination`], so a relative or
@@ -2156,7 +2156,8 @@ impl AllocatedClone {
     /// Absolute clone path, the physical path its allocation is recorded
     /// under. Allocation, adoption and reading a handle back resolve parent
     /// symlinks and `..` in it; a handle read back keeps a path that already
-    /// names its allocation record as it was written.
+    /// names its allocation record as it was written, with its separators
+    /// normalized.
     pub fn path(&self) -> &Path {
         &self.path
     }
