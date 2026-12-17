@@ -41,6 +41,10 @@ git config core.hooksPath .githooks
 `pre-commit` then runs formatting, build and lint checks, and `pre-push`
 runs the full test suite.
 
+Hooks are a local convenience. The gate is CI: `.github/workflows/ci.yml`
+runs formatting, Clippy and the full test suite on every push, and `main`
+only accepts commits whose `check` job has passed.
+
 The tests build throwaway git repositories as fixtures, which would
 otherwise inherit your own `core.hooksPath` and let a personal hook decide
 whether the suite passes. `.cargo/config.toml` overrides that for every git
