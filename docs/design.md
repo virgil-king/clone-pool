@@ -529,7 +529,9 @@ the mirror yet — a merge commit made by a hosting service, for instance —
 it is fetched by sha from upstream (or the bound source) first; if it
 still cannot be landed, the call fails rather than writing a ref to a
 missing object. Recording the same sha again is a no-op, so a caller that
-retries after a crash is safe.
+retries after a crash is safe. The CLI's `push` records every commit it
+lands on any upstream branch, topic branches included, so an entry means
+upstream received the commit, not that it reached a default branch.
 
 ## Pushing
 

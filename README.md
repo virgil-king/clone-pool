@@ -98,9 +98,9 @@ clone-pool status /tmp/mypool
 | `discard <clone-dir> <pool-dir> <name>` | Hard-reset and clean to throw away in-progress work. |
 | `abandon <clone-dir> <pool-dir> <name>` | Remove a clone and its allocation record, keeping nothing, so the path can be acquired again: for a clone that cannot be released (unfinished, broken, or its directory already deleted, which leaves the path reserved). The next session listing prunes this allocation. |
 | `validate <clone-dir> <pool-dir> <name> --commit <sha>` | Check the clone is clean and contains `<sha>`. Exits 1 on problems. |
-| `retain <clone-dir> <pool-dir> <name> --namespace <ns> [--commit <rev>]...` | Retain commits from the clone (default its `HEAD`) under namespace `<ns>`, so they outlive its release. Prints each retained SHA. Fails on a commit the clone lacks; warns that uncommitted changes are not kept. |
-| `stage <clone-dir> <pool-dir> <name> (--namespace <ns> \| --commit <sha>...)` | Bring retained commits into the clone without moving its `HEAD`: each full `<sha>` (printed back; fails if the pool does not hold it), or every commit retained under `<ns>` and the namespaces nested in it (prints how many). |
-| `push <pool-dir> <name> --commit <sha> --branch <b>` | Push a commit the pool holds to upstream branch `<b>`: create it if missing, otherwise fast-forward it under a lease. On success records `<sha>` in the merge ledger. Prints one line, `<outcome> branch=<b> ...`; `created`, `pushed` and `already-at-tip` exit 0, while `not-fast-forward`, `lease-stale`, `ref-already-exists`, `target-branch-missing` and `other-git-error` exit 1. |
+| `retain <clone-dir> <pool-dir> <name> --namespace <ns> [--commit <rev>]...` | Retain commits from the clone (default its `HEAD`) under namespace `<ns>`, so they outlive its release. Prints each retained SHA. Fails on a commit neither the clone nor the pool's mirror has; warns that uncommitted changes are not kept. |
+| `stage <clone-dir> <pool-dir> <name> (--namespace <ns> \| --commit <sha>...)` | Bring commits from the pool's mirror into the clone without moving its `HEAD`: each full `<sha>` (printed back; fails if the mirror does not have it), or every commit retained under `<ns>` and the namespaces nested in it (prints how many retained refs that is, warning when none). Success does not mean the commit is retained; `reachable` answers that. |
+| `push <pool-dir> <name> --commit <sha> --branch <b>` | Push a commit the pool's mirror has to upstream branch `<b>`: create it if missing, otherwise fast-forward it under a lease. On success records `<sha>` in the merge ledger. Once it has read upstream's branch, prints one line, `<outcome> branch=<b> ...`; `created`, `pushed` and `already-at-tip` exit 0, while `not-fast-forward`, `lease-stale`, `ref-already-exists`, `target-branch-missing` and `other-git-error` exit 1. A failure before that (the mirror lacks `<sha>`, upstream cannot be read) prints only an error and exits 1. |
 | `drop <pool-dir> <name> --namespace <ns>` | Drop every commit retained under `<ns>` and the namespaces nested in it. Ledger entries stay. |
 | `reachable <pool-dir> <name> <sha>` | Print `held` (exit 0) if the pool durably holds `<sha>` — retained or in the ledger — or `not-held` (exit 1). |
 | `status <pool-dir>` | Show each mirror's HEAD and recycled slot count. |
@@ -243,7 +243,8 @@ for acquisition and listing. See [session ownership](docs/design.md#session-owne
 for ID rules, recovery and migration.
 
 `plugin/` bundles this into an agent plugin for Claude Code and Codex: a
-skill teaching the acquire/commit/release workflow, plus hooks that give
+skill teaching the acquire/commit/retain/release workflow and how agents
+hand commits to each other through a pool, plus hooks that give
 every agent (and every subagent) its own owner id and block each one from
 finishing while it still owns an unreleased clone. See
 [`plugin/README.md`](plugin/README.md) for how it works and how to install

@@ -106,8 +106,9 @@ enum Command {
         commits: Vec<String>,
     },
 
-    /// Bring retained commits into a clone without moving its HEAD. With --commit, prints each
-    /// SHA staged; with --namespace, prints how many retained commits the clone then holds.
+    /// Bring commits from the pool's mirror into a clone without moving its HEAD. With --commit,
+    /// prints each SHA staged; with --namespace, prints how many retained refs the clone then
+    /// has under it.
     #[command(group(ArgGroup::new("what").required(true).args(["namespace", "commits"])))]
     Stage {
         clone_dir: PathBuf,
@@ -116,12 +117,12 @@ enum Command {
         /// Stage every commit retained under this namespace and the namespaces nested in it.
         #[arg(long)]
         namespace: Option<String>,
-        /// Full SHA of a commit the pool holds. Repeatable.
+        /// Full SHA of a commit the pool's mirror has. Repeatable.
         #[arg(long = "commit", value_name = "SHA")]
         commits: Vec<String>,
     },
 
-    /// Push a commit the pool holds to an upstream branch, creating the branch if it does not
+    /// Push a commit the pool's mirror has to an upstream branch, creating the branch if it does not
     /// exist and otherwise only fast-forwarding it, then record it in the pool's merge ledger.
     /// Prints the outcome: created, pushed, already-at-tip, not-fast-forward, lease-stale,
     /// ref-already-exists, target-branch-missing or other-git-error.
@@ -491,13 +492,19 @@ fn cmd_stage(
     let clone = repo.adopt(clone_dir)?;
     if let Some(namespace) = namespace {
         let count = clone.stage_retained_namespace(namespace)?;
+        if count == 0 {
+            let _ = writeln!(
+                io::stderr(),
+                "warning: nothing is retained under {namespace:?}"
+            );
+        }
         println!("{count}");
         return Ok(());
     }
     for sha in &shas {
         if !clone.stage_retained_commit(sha)? {
             return Err(CliError::Operation(format!(
-                "the pool does not hold {sha}: retain it first"
+                "the pool's mirror does not have {sha}: it must be retained first"
             )));
         }
         println!("{sha}");
@@ -536,6 +543,9 @@ fn push_report(repo: &RepoPool, sha: &Sha, branch: &str) -> Result<PushReport, C
     let preflight = repo.preflight_push_retained(sha, branch)?;
     let Some(target_at) = preflight.target_at else {
         let url = repo.upstream_url()?;
+        // `Pushed` also covers a branch another writer created at an
+        // ancestor of `sha` after the preflight, which this push then
+        // fast-forwarded; either way the branch is at `sha`.
         return Ok(
             match repo.push_retained_branch_to_remote(sha, &url, branch)? {
                 RemotePushOutcome::Pushed { sha } => PushReport {

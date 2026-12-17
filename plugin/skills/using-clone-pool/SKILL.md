@@ -62,7 +62,7 @@ clone-pool retain <dest> <pool-dir> <name> --namespace <namespace>
 
 `retain` keeps the clone's `HEAD` (or each `--commit <rev>` you pass) under `<namespace>` and prints the full sha of each commit kept. Uncommitted changes are not kept; it warns if there are any. Use the namespace your task gave you; if it gave none, use one that names your task. Anyone can later `clone-pool acquire ... --commit <sha>` at a retained sha.
 
-`clone-pool reachable <pool-dir> <name> <sha>` prints `held` if the pool holds a commit, and `not-held` (exit 1) if not.
+`clone-pool reachable <pool-dir> <name> <sha>` prints `held` if the commit is retained (or was pushed through the pool), and `not-held` (exit 1) if not. Use it to confirm a sha someone reported is retained.
 
 ## Keeping work across turns
 
@@ -117,7 +117,7 @@ Agents pass commits through a shared pool, never by sharing a clone or by pushin
 **Receiving work** (another agent reported a sha):
 
 1. Acquire a clone at the commit you are integrating into: your own last retained sha, or an upstream topic branch's tip, which `clone-pool ensure <pool-dir> <name> --branch <topic>` prints.
-2. Bring the reported commit in: `clone-pool stage <dest> <pool-dir> <name> --commit <sha>`. It fails if the pool does not hold that sha: ask the sender to retain it. `--namespace <namespace>` instead stages everything retained under a namespace and the namespaces nested in it, and prints how many commits that is. Staging does not move `HEAD`.
+2. Bring the reported commit in: `clone-pool stage <dest> <pool-dir> <name> --commit <sha>`. It fails if the pool's mirror does not have that sha: ask the sender to retain it. (Success alone does not prove the sender retained it; `reachable` does.) `--namespace <namespace>` instead stages everything retained under a namespace and the namespaces nested in it, and prints how many retained refs that is, warning when there are none. Staging does not move `HEAD`.
 3. Review it (`git log HEAD..<sha>`, `git diff HEAD...<sha>`), then merge it: `git merge <sha>`.
 4. Retain the result under your own namespace: `clone-pool retain <dest> <pool-dir> <name> --namespace <your-namespace>`, which prints the merged sha.
 5. Push it to a topic branch: `clone-pool push <pool-dir> <name> --commit <merged-sha> --branch <topic>`. **Never push to `main` or the repository's default branch**; landing work there is the user's call.
@@ -128,7 +128,8 @@ Agents pass commits through a shared pool, never by sharing a clone or by pushin
 - `created`, `pushed`, `already-at-tip`: done (exit 0).
 - `not-fast-forward`: the branch has commits yours lacks. Get its tip with `clone-pool ensure <pool-dir> <name> --branch <topic>`, stage that sha into a clone holding your work, merge, retain, and push again.
 - `lease-stale`, `ref-already-exists`, `target-branch-missing`: the branch moved while you pushed. Push again.
-- `other-git-error`: the line carries git's reason (network, credentials, a server-side rule).
+- `other-git-error`: the push itself failed; the line carries git's reason (network, credentials, a server-side rule).
+- No outcome line, only `error: ...`: push stopped before pushing, because the pool's mirror lacks the commit (retain it) or upstream could not be read (network, credentials).
 
 When the whole piece of work has landed, whoever coordinates it drops the namespaces: `clone-pool drop <pool-dir> <name> --namespace <namespace>` drops a namespace and every namespace nested in it. Pushed commits stay in the ledger.
 

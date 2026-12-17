@@ -564,3 +564,77 @@ fn a_push_that_lost_to_another_recovers_by_merging_the_branch_tip() {
     assert_eq!(f.upstream_tip("topic").as_deref(), Some(merged.as_str()));
     f.release(&mine);
 }
+
+/// A branch someone advanced outside the pool: `ensure` lands its tip in
+/// the mirror, unretained, and `stage` can still bring it into a clone.
+#[test]
+fn a_branch_tip_landed_by_ensure_can_be_staged_though_not_retained() {
+    let f = Fixture::new();
+    let mine = f.acquire("mine", &f.base);
+
+    let outside = f.tmp.path().join("outside");
+    git(
+        f.tmp.path(),
+        &[
+            "clone",
+            "-q",
+            f.upstream.to_str().unwrap(),
+            outside.to_str().unwrap(),
+        ],
+    );
+    let tip = commit_file(&outside, "outside.txt", "o\n");
+    git(&outside, &["push", "-q", "origin", "HEAD:refs/heads/topic"]);
+
+    assert_eq!(
+        f.ok(&["ensure", &f.pool_str(), "repo", "--branch", "topic"]),
+        tip
+    );
+    assert_eq!(f.reachable(&tip).status.code(), Some(1), "not retained");
+    f.ok(&[
+        "stage",
+        mine.to_str().unwrap(),
+        &f.pool_str(),
+        "repo",
+        "--commit",
+        &tip,
+    ]);
+    assert!(git_ok(&mine, &["cat-file", "-e", &tip]));
+}
+
+#[test]
+fn staging_an_empty_namespace_warns() {
+    let f = Fixture::new();
+    let lead = f.acquire("lead", &f.base);
+    let out = f.run(&[
+        "stage",
+        lead.to_str().unwrap(),
+        &f.pool_str(),
+        "repo",
+        "--namespace",
+        "nobody",
+    ]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing is retained"));
+}
+
+#[test]
+fn push_to_an_unreachable_upstream_fails_without_an_outcome_line() {
+    let f = Fixture::new();
+    let clone = f.acquire("a", &f.base);
+    let work = commit_file(&clone, "a.txt", "a\n");
+    f.retain(&clone, "ns", &[]);
+    f.release(&clone);
+    std::fs::rename(&f.upstream, f.tmp.path().join("moved.git")).unwrap();
+    let (out, err) = f.fails(&[
+        "push",
+        &f.pool_str(),
+        "repo",
+        "--commit",
+        &work,
+        "--branch",
+        "topic",
+    ]);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.starts_with("error:"), "{err}");
+}
